@@ -111,9 +111,8 @@ def _servers_from_env() -> tuple[str, ...]:
 class Session:
     """A process-local LUPINE connection declaration.
 
-    Entering the session exports ``LUPINE_SERVER`` and loads the selected
-    native shims; both stay in effect for the process after exit (library
-    unloading is not possible once CUDA state references the shims).
+    Exit or failed startup restores ``LUPINE_SERVER``. Loaded native shims
+    remain in the process because CUDA state may still reference them.
     """
 
     servers: tuple[str, ...]
@@ -123,11 +122,7 @@ class Session:
     _loaded: bool = field(default=False, repr=False)
 
     def __enter__(self) -> Session:  # noqa: PYI034
-        if not self.servers:
-            return self
-        if self._loaded:
-            # Already active (e.g. connect() entered before returning the
-            # session); re-entering must not reload or reset state.
+        if not self.servers or self._loaded:
             return self
         configured = _servers_from_env()
         if configured and configured != self.servers:
@@ -138,15 +133,17 @@ class Session:
         self._previous_server = os.environ.get("LUPINE_SERVER")
         if not configured:
             os.environ["LUPINE_SERVER"] = ",".join(self.servers)
-        if sys.platform == "darwin":
-            from . import _backend
+        try:
+            if sys.platform == "darwin":
+                from . import _backend
 
-            _backend.start()
-            self.backend = "torch"
-        else:
-            from . import _native
-
-            _native.load(missing_ok=False)
+                _backend.start()
+                self.backend = "torch"
+            else:
+                load_native(missing_ok=False)
+        except BaseException:
+            self.__exit__(*sys.exc_info())
+            raise
         self._loaded = True
         return self
 
@@ -228,11 +225,8 @@ def connect(
         if not host:
             raise LupineError("pass host=... or set LUPINE_SERVER")
 
-    session = Session(servers=_normalize_hosts(host, port))
-    # Bind immediately: the caller may import torch right after connect()
-    # without using the context manager form.
-    session.__enter__()
-    return session
+    # Bind before the caller imports torch, even outside a with block.
+    return Session(servers=_normalize_hosts(host, port)).__enter__()
 
 
 def devices() -> list[Any]:

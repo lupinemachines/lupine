@@ -1,6 +1,7 @@
 import os
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 
@@ -102,14 +103,16 @@ def test_session_requires_host_or_env(monkeypatch):
 
 
 def test_session_configures_env_and_restores(monkeypatch):
+    monkeypatch.setattr(sys, "platform", "linux")
     monkeypatch.delenv("LUPINE_SERVER", raising=False)
-    calls = []
-    monkeypatch.setattr(
-        _native, "load", lambda missing_ok=True: calls.append(missing_ok) or {}
-    )
+    load = Mock(side_effect=[LupineError("unreachable"), {}])
+    monkeypatch.setattr(_native, "load", load)
+    with pytest.raises(LupineError, match="unreachable"):
+        connect(host="other:14833")
+    assert "LUPINE_SERVER" not in os.environ
     with connect(host="gpu.example:14833") as session:
         assert os.environ["LUPINE_SERVER"] == "gpu.example:14833"
-        assert calls == [False]
+        load.assert_called_with(missing_ok=False)
         assert session._loaded
     assert "LUPINE_SERVER" not in os.environ
 
