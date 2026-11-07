@@ -3870,60 +3870,56 @@ CUresult cuDeviceGetP2PAttribute(int *value, CUdevice_P2PAttribute attrib,
   CUresult return_value = LUPINE_GENERATED_CALL();
   return return_value;
 }
-/**
- * @param resource SEND_ONLY
- * @blocking - tearing it down can wait for the GPU, which a held ticket must not
- */
-CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource);
-/**
- * @param pArray SEND_RECV
- * @param resource SEND_ONLY
- * @param arrayIndex SEND_ONLY
- * @param mipLevel SEND_ONLY
- */
+// GL objects belong to the client's context. Remote routes stage their data.
+CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource) {
+  return graphics::UnregisterResource(resource);
+}
 CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
                                              CUgraphicsResource resource,
                                              unsigned int arrayIndex,
-                                             unsigned int mipLevel);
-/**
- * @param pMipmappedArray SEND_RECV
- * @param resource SEND_ONLY
- */
+                                             unsigned int mipLevel) {
+  return graphics::SubResourceGetMappedArray(pArray, resource, arrayIndex,
+                                             mipLevel);
+}
 CUresult
 cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray,
-                                          CUgraphicsResource resource);
-/**
- * @param pDevPtr SEND_RECV
- * @param pSize SEND_RECV
- * @param resource SEND_ONLY
- */
+                                          CUgraphicsResource resource) {
+  return graphics::ResourceGetMappedMipmappedArray(pMipmappedArray, resource);
+}
 CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
                                                size_t *pSize,
-                                               CUgraphicsResource resource);
-/**
- * @param resource SEND_ONLY
- * @param flags SEND_ONLY
- */
+                                               CUgraphicsResource resource) {
+  return graphics::ResourceGetMappedPointer(pDevPtr, pSize, resource);
+}
 CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
-                                          unsigned int flags);
-/**
- * @param count SEND_ONLY
- * @param resources SEND_ONLY LENGTH:count
- * @param hStream SEND_ONLY
- * @blocking - graphics access is ordered by the call returning
- */
+                                          unsigned int flags) {
+  return graphics::ResourceSetMapFlags(resource, flags);
+}
 CUresult cuGraphicsMapResources(unsigned int count,
                                 CUgraphicsResource *resources,
-                                CUstream hStream);
-/**
- * @param count SEND_ONLY
- * @param resources SEND_ONLY LENGTH:count
- * @param hStream SEND_ONLY
- * @blocking - graphics access is ordered by the call returning
- */
+                                CUstream hStream) {
+  return graphics::TransferResources(count, resources, hStream, true);
+}
 CUresult cuGraphicsUnmapResources(unsigned int count,
                                   CUgraphicsResource *resources,
-                                  CUstream hStream);
+                                  CUstream hStream) {
+  return graphics::TransferResources(count, resources, hStream, false);
+}
+CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
+                                    GLuint buffer, unsigned int Flags) {
+  return graphics::GLRegisterBuffer(pCudaResource, buffer, Flags);
+}
+CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
+                                   GLuint image, GLenum target,
+                                   unsigned int Flags) {
+  return graphics::GLRegisterImage(pCudaResource, image, target, Flags);
+}
+CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
+                           CUdevice *pCudaDevices, unsigned int cudaDeviceCount,
+                           CUGLDeviceList deviceList) {
+  return graphics::GLGetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
+                                deviceList);
+}
 /**
  * @guard CUDA_VERSION >= 12090
  * @disabled - manual persistent callback forwarding and handle routing

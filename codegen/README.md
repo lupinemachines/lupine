@@ -145,6 +145,17 @@ code after it on both the local and remote paths. It validates the result type,
 placeholder count, and final return. Functions without custom client code stay
 as ordinary declarations.
 
+For a CUDA driver call implemented entirely on the client, define the function
+without `LUPINE_GENERATED_CALL()` or `@param` directives. The generator still
+dispatches local routes to the native driver. The definition supplies the
+entire remote path, so there is no RPC ID or server handler. For example,
+
+```cpp
+CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource) {
+  return graphics::UnregisterResource(resource);
+}
+```
+
 `CUdeviceptr` values go on the wire unchanged: identity VA arenas place every
 client-visible alias at its server address, so no per-parameter translation is
 generated (connections that cannot reserve the identity arena fail at connect).
