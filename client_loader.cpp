@@ -62,7 +62,7 @@ void load_client() {
                      : reinterpret_cast<adopt_fn>(lupine_loader_dlsym(
                            loaded, "lupine_client_adopt_connection_v1"));
     if (adopt == nullptr || adopt(&connection) != 0) {
-      lupine_client_transport_close_bootstrap(connection);
+      lupine_client_transport_close_bootstrap(&connection);
     }
   }
   for (size_t i = 0; i < lupine_loader_symbol_count; ++i) {

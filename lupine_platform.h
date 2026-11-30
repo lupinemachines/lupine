@@ -567,6 +567,28 @@ inline ssize_t lupine_socket_recv(lupine_socket_t socket, void *data,
   int chunk = static_cast<int>(std::min<size_t>(size, INT_MAX));
   return recv(socket, static_cast<char *>(data), chunk, 0);
 }
+inline ssize_t lupine_socket_peek(lupine_socket_t socket, void *data,
+                                  size_t size) {
+  int chunk = static_cast<int>(std::min<size_t>(size, INT_MAX));
+  return recv(socket, static_cast<char *>(data), chunk, MSG_PEEK);
+}
+// Read and write deadlines for the socket, or none for 0 seconds.
+inline void lupine_socket_set_timeout(lupine_socket_t socket, int seconds) {
+  DWORD timeout = static_cast<DWORD>(seconds) * 1000;
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO,
+             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO,
+             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
+}
+// Waits up to timeout_ms for the socket to be readable or writable, returning
+// as poll does.
+inline int lupine_socket_wait(lupine_socket_t socket, bool writable,
+                              int timeout_ms) {
+  WSAPOLLFD descriptor = {};
+  descriptor.fd = socket;
+  descriptor.events = writable ? POLLWRNORM : POLLRDNORM;
+  return WSAPoll(&descriptor, 1, timeout_ms);
+}
 
 // Vectored send of up to `count` buffers in a single syscall. Returns the
 // number of bytes accepted by the socket (which may be fewer than the total
@@ -627,6 +649,7 @@ inline int lupine_fd_reopen(int fd) {
 #include <pthread.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -658,6 +681,25 @@ inline ssize_t lupine_socket_recv(lupine_socket_t socket, void *data,
                                   size_t size) {
   return recv(socket, data, size, 0);
 }
+inline ssize_t lupine_socket_peek(lupine_socket_t socket, void *data,
+                                  size_t size) {
+  return recv(socket, data, size, MSG_PEEK);
+}
+// Read and write deadlines for the socket, or none for 0 seconds.
+inline void lupine_socket_set_timeout(lupine_socket_t socket, int seconds) {
+  timeval timeout = {seconds, 0};
+  setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+  setsockopt(socket, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
+}
+// Waits up to timeout_ms for the socket to be readable or writable, returning
+// as poll does.
+inline int lupine_socket_wait(lupine_socket_t socket, bool writable,
+                              int timeout_ms) {
+  pollfd descriptor = {};
+  descriptor.fd = socket;
+  descriptor.events = writable ? POLLOUT : POLLIN;
+  return poll(&descriptor, 1, timeout_ms);
+}
 // Vectored send of up to `count` buffers in a single syscall. Returns the
 // number of bytes accepted by the socket (which may be fewer than the total
 // when the send buffer fills), or a negative value on error. Callers advance
@@ -687,6 +729,25 @@ inline int lupine_fd_reopen(int fd) {
 }
 
 #endif
+
+// Sends all of data, retrying short and interrupted sends.
+inline bool lupine_socket_send_all(lupine_socket_t socket, const void *data,
+                                   size_t size) {
+  const char *next = static_cast<const char *>(data);
+  while (size > 0) {
+    struct iovec chunk = {const_cast<char *>(next), size};
+    ssize_t sent = lupine_socket_sendv(socket, &chunk, 1);
+    if (sent < 0 && lupine_socket_error_is_intr()) {
+      continue;
+    }
+    if (sent <= 0) {
+      return false;
+    }
+    next += sent;
+    size -= static_cast<size_t>(sent);
+  }
+  return true;
+}
 
 // lupine_socket_apply_transport_options sets the TCP options every lupine
 // connection uses:

@@ -387,14 +387,12 @@ function(lupine_add_client_loader target client name source)
         ${CMAKE_CURRENT_SOURCE_DIR}/client_loader.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/client_loader_bundle.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/${source}
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/puff/puff.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib/contrib/puff/puff.c
         ${generated}_stubs.S
         ${generated}_stubs.cpp)
     target_include_directories(${target} PRIVATE
-        ${CMAKE_CURRENT_SOURCE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/puff)
-    target_link_libraries(${target} PRIVATE
-        lupine_client_transport Threads::Threads ${CMAKE_DL_LIBS})
+        ${CMAKE_CURRENT_SOURCE_DIR}/third_party/zlib/contrib/puff)
+    target_link_libraries(${target} PRIVATE lupine_client_transport)
     get_target_property(output ${client} OUTPUT_NAME)
     set_target_properties(${target} PROPERTIES
         OUTPUT_NAME ${output}
@@ -403,7 +401,6 @@ function(lupine_add_client_loader target client name source)
         LIBRARY_OUTPUT_DIRECTORY ${LUPINE_LOADER_DIR}
         C_VISIBILITY_PRESET hidden
         CXX_VISIBILITY_PRESET hidden
-        POSITION_INDEPENDENT_CODE ON
         LINK_DEPENDS ${generated}.exports)
     target_link_options(${target} PRIVATE
         "LINKER:--version-script=${generated}.exports")
@@ -625,8 +622,7 @@ if(LUPINE_BUILD_NVML)
     endif()
 endif()
 
-if(LUPINE_CLIENT_LOADERS AND BUILD_TESTING AND TARGET lupine_cuda_loader AND
-   TARGET lupine_nvml_loader)
+if(BUILD_TESTING AND TARGET lupine_cuda_loader AND TARGET lupine_nvml_loader)
     add_executable(client_loader_test_server
         ${CMAKE_CURRENT_SOURCE_DIR}/test/client_loader_test_server.cpp)
     target_include_directories(client_loader_test_server PRIVATE

@@ -37,4 +37,14 @@ lupine_client_bundle_lookup(const lupine_client_bundle_registry *registry,
 bool lupine_client_bundle_request_platform(const std::string &path,
                                            std::string *platform);
 
+// The status that answers a request for a client bundle, over HTTP/1.1 or a
+// bootstrap connection: 405 for a method other than GET or HEAD, 404 for a path
+// that names no platform, 503 when registry has no bundle for it, 304 when
+// if_none_match is the bundle's ETag, and 200. bundle is set for 304 and 200.
+int lupine_client_bundle_answer(const std::string &method,
+                                const std::string &path,
+                                const std::string &if_none_match,
+                                const lupine_client_bundle_registry *registry,
+                                const lupine_client_bundle_payload **bundle);
+
 #endif

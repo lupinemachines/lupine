@@ -14,16 +14,14 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
-#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
 #include <openssl/evp.h>
 #include <string>
-#include <sys/stat.h>
 #include <unistd.h>
 #include <vector>
 
@@ -55,61 +53,34 @@ std::string sha256_hex(const std::string &data) {
 }
 
 bool read_file(const std::string &path, std::string *contents) {
-  int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-  if (fd < 0) {
+  std::ifstream file(path, std::ios::binary | std::ios::ate);
+  if (!file) {
     return false;
   }
-  contents->clear();
-  char buffer[64 * 1024];
-  ssize_t received;
-  while ((received = ::read(fd, buffer, sizeof(buffer))) > 0) {
-    contents->append(buffer, static_cast<size_t>(received));
-  }
-  ::close(fd);
-  return received == 0;
+  contents->resize(static_cast<size_t>(file.tellg()));
+  file.seekg(0);
+  return static_cast<bool>(file.read(&(*contents)[0], contents->size()));
 }
 
 bool write_file(const std::string &path, const std::string &contents,
-                mode_t mode) {
-  int fd = ::open(path.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode);
-  if (fd < 0) {
-    return false;
-  }
-  size_t offset = 0;
-  while (offset < contents.size()) {
-    ssize_t written =
-        ::write(fd, contents.data() + offset, contents.size() - offset);
-    if (written <= 0) {
-      ::close(fd);
-      return false;
-    }
-    offset += static_cast<size_t>(written);
-  }
-  return ::fchmod(fd, mode) == 0 && ::close(fd) == 0;
+                std::filesystem::perms mode) {
+  std::ofstream file(path, std::ios::binary | std::ios::trunc);
+  file.write(contents.data(), contents.size());
+  file.close();
+  std::error_code error;
+  std::filesystem::permissions(path, mode, error);
+  return !file.fail() && !error;
 }
 
 bool make_directories(const std::string &path) {
-  for (size_t slash = path.find('/', 1);; slash = path.find('/', slash + 1)) {
-    std::string prefix = path.substr(0, slash);
-    if (::mkdir(prefix.c_str(), 0700) != 0 && errno != EEXIST) {
-      return false;
-    }
-    if (slash == std::string::npos) {
-      return true;
-    }
-  }
+  std::error_code error;
+  std::filesystem::create_directories(path, error);
+  return !error;
 }
 
 void remove_directory(const std::string &path) {
-  if (DIR *directory = ::opendir(path.c_str())) {
-    while (dirent *entry = ::readdir(directory)) {
-      if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
-        ::unlink((path + "/" + entry->d_name).c_str());
-      }
-    }
-    ::closedir(directory);
-  }
-  ::rmdir(path.c_str());
+  std::error_code error;
+  std::filesystem::remove_all(path, error);
 }
 
 std::string cache_root() {
@@ -140,17 +111,6 @@ std::string trim(std::string value) {
   value.erase(0, value.find_first_not_of(" \t\r\n"));
   value.erase(value.find_last_not_of(" \t\r\n") + 1);
   return value;
-}
-
-// A response's field, by its lowercase name.
-std::string response_field(const lupine_bootstrap_headers &response,
-                           const char *name) {
-  for (const auto &field : response) {
-    if (field.first == name) {
-      return field.second;
-    }
-  }
-  return {};
 }
 
 // The quoted string after "key": in json's [begin, end), or empty.
@@ -219,34 +179,27 @@ bool parse_manifest(const std::string &json, std::vector<bundle_file> *files) {
   return !files->empty();
 }
 
-// Whether directory holds the bundle etag names, every file as its manifest
-// hashes it.
-bool valid_directory(const std::string &directory, const std::string &etag) {
+// Whether directory holds the bundle etag names, with file among its files and
+// every file as its manifest hashes it.
+bool valid_directory(const std::string &directory, const std::string &etag,
+                     const char *file) {
   std::string stored, manifest, contents;
   std::vector<bundle_file> files;
   if (!read_file(directory + "/.etag", &stored) || trim(stored) != etag ||
       !read_file(directory + "/manifest.json", &manifest) ||
-      !parse_manifest(manifest, &files)) {
+      !parse_manifest(manifest, &files) ||
+      std::none_of(files.begin(), files.end(), [&](const bundle_file &listed) {
+        return listed.path == file;
+      })) {
     return false;
   }
-  for (const bundle_file &file : files) {
-    if (!read_file(directory + "/" + file.path, &contents) ||
-        sha256_hex(contents) != file.sha256) {
+  for (const bundle_file &listed : files) {
+    if (!read_file(directory + "/" + listed.path, &contents) ||
+        sha256_hex(contents) != listed.sha256) {
       return false;
     }
   }
-  return !files.empty();
-}
-
-// Whether a valid bundle's manifest lists file.
-bool lists(const std::string &directory, const char *file) {
-  std::string manifest;
-  std::vector<bundle_file> files;
-  return read_file(directory + "/manifest.json", &manifest) &&
-         parse_manifest(manifest, &files) &&
-         std::any_of(
-             files.begin(), files.end(),
-             [&](const bundle_file &listed) { return listed.path == file; });
+  return true;
 }
 
 uint32_t le32(const std::string &data, size_t at) {
@@ -323,7 +276,8 @@ bool extract(const std::string &zip, const std::string &directory,
       return false;
     }
     if (!write_file(directory + "/" + name, contents,
-                    name == "manifest.json" ? 0644 : 0755)) {
+                    name == "manifest.json" ? std::filesystem::perms(0644)
+                                            : std::filesystem::perms(0755))) {
       *error = "cannot write " + directory + "/" + name;
       return false;
     }
@@ -334,7 +288,7 @@ bool extract(const std::string &zip, const std::string &directory,
 // Unpacks a served bundle into the cache, unless it's there already, and
 // returns its directory.
 bool install(const std::string &cache, const std::string &body,
-             const std::string &etag, std::string *directory,
+             const std::string &etag, const char *file, std::string *directory,
              std::string *error) {
   const std::string digest = etag_digest(etag);
   if (digest.empty()) {
@@ -346,7 +300,7 @@ bool install(const std::string &cache, const std::string &body,
     return false;
   }
   *directory = cache + "/clients/" + digest;
-  if (valid_directory(*directory, etag)) {
+  if (valid_directory(*directory, etag, file)) {
     return true;
   }
   char staging[] = "/.tmp-XXXXXX";
@@ -357,17 +311,18 @@ bool install(const std::string &cache, const std::string &body,
     return false;
   }
   bool installed = extract(body, temporary, error) &&
-                   write_file(temporary + "/.etag", etag + "\n", 0644) &&
-                   valid_directory(temporary, etag);
+                   write_file(temporary + "/.etag", etag + "\n",
+                              std::filesystem::perms(0644)) &&
+                   valid_directory(temporary, etag, file);
   if (installed && ::rename(temporary.c_str(), directory->c_str()) != 0 &&
-      !valid_directory(*directory, etag)) {
+      !valid_directory(*directory, etag, file)) {
     // Not another process's install: a damaged one, which this replaces.
     remove_directory(*directory);
     installed = ::rename(temporary.c_str(), directory->c_str()) == 0;
   }
   remove_directory(temporary);
   if (!installed && error->empty()) {
-    *error = "the client bundle's files do not match its manifest";
+    *error = "the client bundle is damaged or has no " + std::string(file);
   }
   return installed;
 }
@@ -376,7 +331,7 @@ void write_selector(const std::string &path, const std::string &etag) {
   std::string temporary = path + ".tmp";
   temporary += std::to_string(::getpid());
   if (make_directories(path.substr(0, path.rfind('/'))) &&
-      write_file(temporary, etag + "\n", 0644)) {
+      write_file(temporary, etag + "\n", std::filesystem::perms(0644))) {
     ::rename(temporary.c_str(), path.c_str());
   }
   ::unlink(temporary.c_str());
@@ -390,54 +345,53 @@ bool lupine_loader_fetch_bundle(const char *file, std::string *directory,
                                 std::string *etag,
                                 lupine_client_connection_v1 *connection,
                                 std::string *server, std::string *error) {
-  std::string first;
-  if (!lupine_client_transport_server(&first)) {
+  lupine_client_endpoint endpoint;
+  if (!lupine_client_transport_first_endpoint(&endpoint)) {
     *error = "no server: set LUPINE_SERVER, or a LUPINE_CONNECTION_LIBRARY "
              "that names one";
     return false;
   }
+  *server = endpoint.entry;
   const std::string cache = cache_root();
   const std::string selector =
       cache + "/selectors/" +
-      sha256_hex(first + std::string(1, '\0') + kPlatform);
+      sha256_hex(*server + std::string(1, '\0') + kPlatform);
   std::string previous;
   read_file(selector, &previous);
   previous = trim(previous);
+  const std::string digest = etag_digest(previous);
+  const std::string cached = cache + "/clients/" + digest;
   lupine_bootstrap_headers headers = {
       {"accept", "application/vnd.lupine.client-bundle.v1+zip"}};
-  if (!etag_digest(previous).empty() &&
-      valid_directory(cache + "/clients/" + etag_digest(previous), previous)) {
+  if (!digest.empty() && valid_directory(cached, previous, file)) {
     headers.emplace_back("if-none-match", previous);
   } else {
     previous.clear();
   }
-  lupine_bootstrap_headers response;
-  std::string body;
-  const int status = lupine_client_transport_bootstrap(
-      std::string(kBundlePath) + kPlatform, headers, &response, &body,
-      connection, server);
+  lupine_bootstrap_response response;
+  if (!lupine_client_transport_bootstrap(endpoint,
+                                         std::string(kBundlePath) + kPlatform,
+                                         headers, &response, connection)) {
+    *error = "no response from " + *server;
+    return false;
+  }
+  connection->server = server->c_str();
   bool fetched = false;
-  if (status == 304 && !previous.empty()) {
-    *directory = cache + "/clients/" + etag_digest(previous);
+  if (response.status == 304 && !previous.empty()) {
+    *directory = cached;
     *etag = previous;
     fetched = true;
-  } else if (status == 200) {
-    *etag = response_field(response, "etag");
-    fetched = install(cache, body, *etag, directory, error);
+  } else if (response.status == 200) {
+    *etag = response.etag;
+    fetched = install(cache, response.body, *etag, file, directory, error);
     if (fetched) {
       write_selector(selector, *etag);
     }
   } else {
-    *error = status < 0 ? "no response from " + first
-                        : first + " answered " + std::to_string(status);
+    *error = *server + " answered " + std::to_string(response.status);
   }
-  if (fetched && !lists(*directory, file)) {
-    *error = "the client bundle has no " + std::string(file);
-    fetched = false;
-  }
-  if (!fetched && status >= 0) {
-    lupine_client_transport_close_bootstrap(*connection);
-    connection->fd = -1;
+  if (!fetched) {
+    lupine_client_transport_close_bootstrap(connection);
   }
   return fetched;
 }

@@ -63,24 +63,26 @@ struct lupine_client_transport_config {
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_open(const lupine_client_transport_config &config,
                              const char *servers = nullptr);
-// The server the client connects to first, as written: LUPINE_SERVER's first
-// entry, else the connection library's. False when there is none.
+// The server the client connects to first, with the connection library's
+// header function and the workload ID: LUPINE_SERVER's first entry, else the
+// connection library's. False when there is none.
 LUPINE_TRANSPORT_INTERNAL bool
-lupine_client_transport_server(std::string *server);
+lupine_client_transport_first_endpoint(lupine_client_endpoint *endpoint);
 // Sends a client loader's bootstrap request (bootstrap.h), a GET of path with
-// headers, to that server, on a connection dialed as the client dials it:
-// through the connection library's CONNECT when one is set, naming the
-// connection's workload ID. Returns the response's status, or -1 when none
-// came, with its headers and body. After a response the connection stays
-// open, in connection, for the client the loader loads to adopt; its server
-// string is server's.
-LUPINE_TRANSPORT_INTERNAL int lupine_client_transport_bootstrap(
-    const std::string &path, const lupine_bootstrap_headers &headers,
-    lupine_bootstrap_headers *response, std::string *body,
-    lupine_client_connection_v1 *connection, std::string *server);
+// headers, to endpoint, on a connection dialed as the client dials it: through
+// the connection library's CONNECT when one is set, naming the workload ID.
+// False when no response came. After one, the connection stays open in
+// connection, for the client the loader loads to adopt; its server is
+// endpoint's entry, so endpoint must outlive it.
+LUPINE_TRANSPORT_INTERNAL bool
+lupine_client_transport_bootstrap(const lupine_client_endpoint &endpoint,
+                                  const std::string &path,
+                                  const lupine_bootstrap_headers &headers,
+                                  lupine_bootstrap_response *response,
+                                  lupine_client_connection_v1 *connection);
 // Closes a connection lupine_client_transport_bootstrap left open.
 LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close_bootstrap(
-    const lupine_client_connection_v1 &connection);
+    lupine_client_connection_v1 *connection);
 LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close();
 LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_close_connection(conn_t *conn);

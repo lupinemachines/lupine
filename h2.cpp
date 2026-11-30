@@ -352,17 +352,8 @@ void h2_openssl_free(void *session) { SSL_free(static_cast<SSL *>(session)); }
 // Waits up to 100 ms for the socket to become readable or writable. Returns
 // false only when polling fails; the caller retries its TLS call either way.
 bool h2_wait_socket(lupine_socket_t socket, bool writable) {
-#ifdef _WIN32
-  WSAPOLLFD descriptor = {};
-  descriptor.fd = socket;
-  descriptor.events = writable ? POLLWRNORM : POLLRDNORM;
-  return WSAPoll(&descriptor, 1, 100) >= 0;
-#else
-  pollfd descriptor = {};
-  descriptor.fd = socket;
-  descriptor.events = writable ? POLLOUT : POLLIN;
-  return poll(&descriptor, 1, 100) >= 0 || errno == EINTR;
-#endif
+  return lupine_socket_wait(socket, writable, 100) >= 0 ||
+         lupine_socket_error_is_intr();
 }
 
 // While the transport owns a TLS socket, the socket is non-blocking: the
@@ -1701,12 +1692,8 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 
 #ifdef LUPINE_TLS_OPENSSL
 lupine_tls lupine_openssl_tls(void *ssl, bool owned) {
-  lupine_tls tls;
-  tls.session = ssl;
-  tls.read = h2_openssl_read;
-  tls.write = h2_openssl_write;
-  tls.release = owned ? h2_openssl_free : nullptr;
-  return tls;
+  return {ssl, h2_openssl_read, h2_openssl_write,
+          owned ? h2_openssl_free : nullptr};
 }
 #endif
 

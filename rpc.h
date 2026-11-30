@@ -214,15 +214,9 @@ struct rpc_write_builder {
   size_t write_copy_offset;
 };
 
-// A connection's TLS: the client's own, or one a client loader handed over
-// (client_connection.h), run by whichever TLS library holds the session. read
-// and write return as that header's do. Empty for a plaintext connection.
-struct lupine_tls {
-  void *session = nullptr;
-  long (*read)(void *session, void *buffer, size_t size) = nullptr;
-  long (*write)(void *session, const void *data, size_t size) = nullptr;
-  void (*release)(void *session) = nullptr;
-};
+// A connection's TLS (client_connection.h): the client's own, or one a client
+// loader handed over. Empty for a plaintext connection.
+using lupine_tls = lupine_client_tls_v1;
 
 inline void lupine_tls_release(lupine_tls *tls) {
   if (tls->release != nullptr) {

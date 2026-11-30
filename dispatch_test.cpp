@@ -263,80 +263,70 @@ void test_http1_client_bundle() {
         "matching client bundle ETag returns 304");
 }
 
-std::string response_field(const lupine_bootstrap_headers &response,
-                           const char *name) {
-  for (const auto &field : response) {
-    if (field.first == name) {
-      return field.second;
-    }
-  }
-  return "";
-}
-
 const char kBundlePath[] = "/.well-known/lupine/client/v1/linux/amd64";
+
+// A connection whose server end is being dispatched on another thread.
+struct dispatched_pair {
+  int fds[2] = {-1, -1};
+  int result = -2;
+  std::thread server;
+  conn_t client = {};
+
+  dispatched_pair() {
+    check(make_pair(fds), "socketpair");
+    client.connfd = fds[1];
+    server = std::thread([this] {
+      result = lupine_connection_dispatch(fds[0], &kBundleMetadata);
+    });
+  }
+  int dispatched() {
+    server.join();
+    return result;
+  }
+  ~dispatched_pair() {
+    if (server.joinable()) {
+      server.join();
+    }
+    close(fds[0]);
+    close(fds[1]);
+  }
+};
 
 // A client loader's bootstrap connection: dispatch answers its bundle request,
 // then leaves the fresh preface the connection starts over with unread.
 void test_bootstrap_serves_then_starts_over() {
-  int fds[2];
-  if (!make_pair(fds)) {
-    check(false, "socketpair");
-    return;
-  }
-  int dispatched = -2;
-  std::thread server([&] {
-    dispatched = lupine_connection_dispatch(fds[0], &kBundleMetadata);
-  });
-  conn_t conn = {};
-  conn.connfd = fds[1];
-  int status = 0;
-  lupine_bootstrap_headers response;
-  std::string body;
-  check(lupine_bootstrap_fetch(&conn, "lupine:14833", kBundlePath, {}, &status,
-                               &response, &body) &&
-            status == 200,
+  dispatched_pair pair;
+  lupine_bootstrap_response response;
+  check(lupine_bootstrap_fetch(&pair.client, "lupine:14833", kBundlePath, {},
+                               &response) &&
+            response.status == 200,
         "bootstrap request is answered 200");
-  check(body == "embedded-zip", "bootstrap response carries every chunk");
-  check(response_field(response, "etag") == kBundleEtag,
+  check(response.body == "embedded-zip",
+        "bootstrap response carries every chunk");
+  check(response.etag == kBundleEtag,
         "bootstrap response reports the bundle's ETag");
   const std::string next = std::string(kPreface) + "next";
-  check(send_all(fds[1], next.data(), next.size()),
+  check(send_all(pair.fds[1], next.data(), next.size()),
         "client starts the connection over");
-  server.join();
-  check(dispatched == 0, "a bootstrap connection that starts over is rpc");
+  check(pair.dispatched() == 0,
+        "a bootstrap connection that starts over is rpc");
   char data[64] = {};
-  ssize_t received = read(fds[0], data, next.size());
+  ssize_t received = read(pair.fds[0], data, next.size());
   check(received == static_cast<ssize_t>(next.size()) &&
             memcmp(data, next.data(), next.size()) == 0,
         "dispatch left the fresh preface unread");
-  close(fds[0]);
-  close(fds[1]);
 }
 
 void test_bootstrap_not_modified_then_closed() {
-  int fds[2];
-  if (!make_pair(fds)) {
-    check(false, "socketpair");
-    return;
-  }
-  int dispatched = -2;
-  std::thread server([&] {
-    dispatched = lupine_connection_dispatch(fds[0], &kBundleMetadata);
-  });
-  conn_t conn = {};
-  conn.connfd = fds[1];
-  int status = 0;
-  lupine_bootstrap_headers response;
-  std::string body = "stale";
-  check(lupine_bootstrap_fetch(&conn, "lupine:14833", kBundlePath,
-                               {{"if-none-match", kBundleEtag}}, &status,
-                               &response, &body) &&
-            status == 304 && body.empty(),
+  dispatched_pair pair;
+  lupine_bootstrap_response response;
+  check(lupine_bootstrap_fetch(&pair.client, "lupine:14833", kBundlePath,
+                               {{"if-none-match", kBundleEtag}}, &response) &&
+            response.status == 304 && response.body.empty(),
         "a bootstrap request for the bundle it has is answered 304");
-  close(fds[1]);
-  server.join();
-  check(dispatched == 1, "a bootstrap connection closed after it is done");
-  close(fds[0]);
+  shutdown(pair.fds[1], SHUT_RDWR);
+  check(pair.dispatched() == 1,
+        "a bootstrap connection closed after it is done");
 }
 
 std::string h2_frame(uint8_t type, uint8_t flags, uint32_t stream,
@@ -398,15 +388,7 @@ bool read_h2_frame(int fd, uint8_t *type, uint8_t *flags,
 // A client whose stream window holds 5 bytes gets the bundle 5 bytes at a
 // time, a DATA frame per window update.
 void test_bootstrap_honors_flow_control() {
-  int fds[2];
-  if (!make_pair(fds)) {
-    check(false, "socketpair");
-    return;
-  }
-  int dispatched = -2;
-  std::thread server([&] {
-    dispatched = lupine_connection_dispatch(fds[0], &kBundleMetadata);
-  });
+  dispatched_pair pair;
   const std::string request =
       std::string(kPreface) +
       h2_frame(0x4, 0, 0,
@@ -417,7 +399,7 @@ void test_bootstrap_honors_flow_control() {
                    hpack_literal(":scheme", "http") +
                    hpack_literal(":authority", "lupine") +
                    hpack_literal(":path", kBundlePath));
-  check(send_all(fds[1], request.data(), request.size()),
+  check(send_all(pair.fds[1], request.data(), request.size()),
         "windowed client writes its bootstrap request");
   std::string body;
   size_t largest = 0;
@@ -425,7 +407,7 @@ void test_bootstrap_honors_flow_control() {
     uint8_t type = 0;
     uint8_t flags = 0;
     std::string payload;
-    if (!read_h2_frame(fds[1], &type, &flags, &payload)) {
+    if (!read_h2_frame(pair.fds[1], &type, &flags, &payload)) {
       break;
     }
     if (type != 0x0) {
@@ -436,16 +418,15 @@ void test_bootstrap_honors_flow_control() {
     ended = (flags & 0x1) != 0;
     const std::string update =
         h2_frame(0x8, 0, 1, h2_u32(static_cast<uint32_t>(payload.size())));
-    if (!ended && !send_all(fds[1], update.data(), update.size())) {
+    if (!ended && !send_all(pair.fds[1], update.data(), update.size())) {
       break;
     }
   }
   check(body == "embedded-zip" && largest == 5,
         "the bundle comes in DATA frames no larger than the window");
-  close(fds[1]);
-  server.join();
-  check(dispatched == 1, "a windowed bootstrap connection closes when done");
-  close(fds[0]);
+  shutdown(pair.fds[1], SHUT_RDWR);
+  check(pair.dispatched() == 1,
+        "a windowed bootstrap connection closes when done");
 }
 
 void test_closed_peer_fails_dispatch() {

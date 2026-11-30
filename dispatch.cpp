@@ -33,30 +33,8 @@ constexpr char kH2Preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 constexpr size_t kH2PrefaceLength = sizeof(kH2Preface) - 1;
 constexpr size_t kMaxHttp1RequestBytes = 8192;
 
-ssize_t peek_bytes(lupine_socket_t fd, unsigned char *data, size_t size) {
-#ifdef _WIN32
-  return recv(fd, reinterpret_cast<char *>(data), static_cast<int>(size),
-              MSG_PEEK);
-#else
-  return recv(fd, data, size, MSG_PEEK);
-#endif
-}
-
-bool send_all(lupine_socket_t fd, const char *data, size_t size) {
-  size_t offset = 0;
-  while (offset < size) {
-    struct iovec buffer = {const_cast<char *>(data) + offset, size - offset};
-    ssize_t sent = lupine_socket_sendv(fd, &buffer, 1);
-    if (sent <= 0) {
-      return false;
-    }
-    offset += static_cast<size_t>(sent);
-  }
-  return true;
-}
-
 bool send_all(lupine_socket_t fd, const std::string &data) {
-  return send_all(fd, data.data(), data.size());
+  return lupine_socket_send_all(fd, data.data(), data.size());
 }
 
 using http_header = std::pair<std::string, std::string>;
@@ -104,26 +82,13 @@ std::string http1_response(int status, const char *reason,
   return response;
 }
 
-void set_http_timeout(lupine_socket_t fd) {
-#ifdef _WIN32
-  DWORD timeout = 2000;
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO,
-             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO,
-             reinterpret_cast<const char *>(&timeout), sizeof(timeout));
-#else
-  timeval timeout = {2, 0};
-  setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-  setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout));
-#endif
-}
-
 bool send_bundle(lupine_socket_t fd,
                  const lupine_client_bundle_payload &bundle) {
   size_t sent = 0;
   for (size_t i = 0; i < bundle.chunk_count; ++i) {
     const lupine_client_bundle_chunk &chunk = bundle.chunks[i];
-    if (chunk.data == nullptr || !send_all(fd, chunk.data, chunk.size)) {
+    if (chunk.data == nullptr ||
+        !lupine_socket_send_all(fd, chunk.data, chunk.size)) {
       return false;
     }
     sent += chunk.size;
@@ -173,22 +138,20 @@ int serve_client_bundle(lupine_socket_t fd, const std::string &method,
                         const std::string &path, const std::string &request,
                         const rpc_http2_server_metadata *metadata) {
   bool head = method == "HEAD";
-  if (!head && method != "GET") {
+  const lupine_client_bundle_payload *bundle = nullptr;
+  int status = lupine_client_bundle_answer(
+      method, path, request_header(request, "if-none-match"),
+      metadata == nullptr ? nullptr : metadata->client_bundles, &bundle);
+  if (status == 405) {
     send_all(fd,
              http1_response(405, "Method Not Allowed", "method not allowed\n",
                             true, metadata, {{"allow", "GET, HEAD"}}));
     return 1;
   }
-
-  std::string platform;
-  if (!lupine_client_bundle_request_platform(path, &platform)) {
+  if (status == 404) {
     return 0;
   }
-  const lupine_client_bundle_registry *registry =
-      metadata == nullptr ? nullptr : metadata->client_bundles;
-  const lupine_client_bundle_payload *bundle =
-      lupine_client_bundle_lookup(registry, platform);
-  if (bundle == nullptr) {
+  if (status == 503) {
     send_all(fd,
              http1_response(503, "Service Unavailable",
                             "client bundle unavailable\n", !head, metadata));
@@ -200,7 +163,7 @@ int serve_client_bundle(lupine_socket_t fd, const std::string &method,
       {"content-digest", bundle->content_digest},
       {"cache-control", "no-cache"},
   };
-  if (request_header(request, "if-none-match") == bundle->etag) {
+  if (status == 304) {
     return send_all(fd, http1_headers(304, "Not Modified", 0, nullptr, headers,
                                       metadata))
                ? 1
@@ -217,7 +180,7 @@ int serve_client_bundle(lupine_socket_t fd, const std::string &method,
 
 int serve_http1(lupine_socket_t fd, const rpc_http2_server_metadata *metadata,
                 lupine_metrics_handler metrics) {
-  set_http_timeout(fd);
+  lupine_socket_set_timeout(fd, 2);
   std::string request;
   while (request.find("\r\n\r\n") == std::string::npos) {
     if (request.size() >= kMaxHttp1RequestBytes) {
@@ -272,37 +235,6 @@ int serve_http1(lupine_socket_t fd, const rpc_http2_server_metadata *metadata,
 
 } // namespace
 
-namespace {
-
-// Waits for the client's first SETTINGS frame, which follows its preface, and
-// serves a bootstrap connection that it asks for.
-int dispatch_http2(lupine_socket_t connfd,
-                   const rpc_http2_server_metadata *metadata) {
-  // The preface, a frame header, and a frame no longer than the default
-  // SETTINGS_MAX_FRAME_SIZE.
-  std::vector<unsigned char> data(kH2PrefaceLength + 9 + 16384);
-  for (;;) {
-    ssize_t received = peek_bytes(connfd, data.data(), data.size());
-    if (received < 0 && lupine_socket_error_is_intr()) {
-      continue;
-    }
-    if (received <= 0) {
-      return -1;
-    }
-    int bootstrap =
-        lupine_bootstrap_check(data.data(), static_cast<size_t>(received));
-    if (bootstrap == 0) {
-      return 0;
-    }
-    if (bootstrap > 0) {
-      return lupine_bootstrap_serve(connfd, metadata);
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-}
-
-} // namespace
-
 int lupine_h2_preface_check(const unsigned char *data, size_t len) {
   size_t compare = len < kH2PrefaceLength ? len : kH2PrefaceLength;
   if (memcmp(data, kH2Preface, compare) != 0) {
@@ -314,25 +246,33 @@ int lupine_h2_preface_check(const unsigned char *data, size_t len) {
 int lupine_connection_dispatch(lupine_socket_t connfd,
                                const rpc_http2_server_metadata *metadata,
                                lupine_metrics_handler metrics) {
+  // The preface and the SETTINGS frame after it, which is no longer than the
+  // default SETTINGS_MAX_FRAME_SIZE.
+  std::vector<unsigned char> data(kH2PrefaceLength + 9 + 16384);
   for (;;) {
-    unsigned char data[kH2PrefaceLength];
-    ssize_t received = peek_bytes(connfd, data, sizeof(data));
+    ssize_t received = lupine_socket_peek(connfd, data.data(), data.size());
     if (received < 0 && lupine_socket_error_is_intr()) {
       continue;
     }
     if (received <= 0) {
       return -1;
     }
-    int verdict = lupine_h2_preface_check(data, static_cast<size_t>(received));
-    if (verdict > 0) {
-      return dispatch_http2(connfd, metadata);
-    }
+    size_t size = static_cast<size_t>(received);
+    int verdict = lupine_h2_preface_check(data.data(), size);
     if (verdict < 0) {
       return serve_http1(connfd, metadata, metrics);
     }
-    // A preface prefix shorter than 24 bytes: the bytes stay queued because
-    // of MSG_PEEK, so another blocking peek returns immediately. Sleep
-    // instead of spinning while the remainder is in flight.
+    int bootstrap =
+        verdict > 0 ? lupine_bootstrap_check(data.data(), size) : -1;
+    if (bootstrap == 0) {
+      return 0;
+    }
+    if (bootstrap > 0) {
+      return lupine_bootstrap_serve(connfd, metadata);
+    }
+    // Part of the preface or the SETTINGS frame: the bytes stay queued
+    // because of MSG_PEEK, so another blocking peek returns immediately. Sleep
+    // instead of spinning while the rest is in flight.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 }

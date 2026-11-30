@@ -39,14 +39,24 @@ int lupine_bootstrap_serve(lupine_socket_t fd,
 using lupine_bootstrap_headers =
     std::vector<std::pair<std::string, std::string>>;
 
+struct lupine_bootstrap_response {
+  int status = -1;
+  std::string etag;
+  std::string body;
+};
+
 // Sends a bootstrap request, a GET of path with headers, on conn, which is
-// connected and has carried nothing yet, and reads the response's status,
-// headers and body. Returns false when no complete response came. conn is
-// then ready to start over with a fresh preface.
+// connected and has carried nothing yet, and reads the response. Returns false
+// when no complete response came. conn is then ready to start over with a
+// fresh preface.
 bool lupine_bootstrap_fetch(conn_t *conn, const std::string &authority,
                             const std::string &path,
                             const lupine_bootstrap_headers &headers,
-                            int *status, lupine_bootstrap_headers *response,
-                            std::string *body);
+                            lupine_bootstrap_response *response);
+
+// A blocking read from, or write of all of data to, a connection, through its
+// TLS when it has some. The read returns as recv does.
+long lupine_conn_read(conn_t *conn, void *buffer, size_t size);
+bool lupine_conn_write_all(conn_t *conn, const void *data, size_t size);
 
 #endif

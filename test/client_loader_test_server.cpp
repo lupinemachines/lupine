@@ -33,89 +33,56 @@ namespace {
 rpc_http2_server_metadata metadata;
 std::mutex output;
 
-bool read_exact(int fd, unsigned char *data, size_t size) {
-  while (size > 0) {
-    ssize_t received = recv(fd, data, size, 0);
-    if (received <= 0) {
-      return false;
-    }
-    data += received;
-    size -= static_cast<size_t>(received);
+struct request {
+  std::string path, client_etag, workload;
+  bool complete = false;
+};
+
+int on_header(nghttp2_session *, const nghttp2_frame *, const uint8_t *name,
+              size_t name_length, const uint8_t *value, size_t value_length,
+              uint8_t, void *user) {
+  auto *seen = static_cast<request *>(user);
+  std::string field(reinterpret_cast<const char *>(name), name_length);
+  std::string text(reinterpret_cast<const char *>(value), value_length);
+  if (field == ":path") {
+    seen->path = text;
+  } else if (field == "x-lupine-client-etag") {
+    seen->client_etag = text;
+  } else if (field == "x-lupine-workload-id") {
+    seen->workload = text;
   }
-  return true;
+  return 0;
 }
 
-// The preface and frames through the first request's header block, decoded.
-bool first_request(int fd, lupine_bootstrap_headers *headers) {
-  unsigned char preface[24];
-  if (!read_exact(fd, preface, sizeof(preface))) {
+int on_frame(nghttp2_session *, const nghttp2_frame *frame, void *user) {
+  if (frame->hd.type == NGHTTP2_HEADERS) {
+    static_cast<request *>(user)->complete = true;
+  }
+  return 0;
+}
+
+// An RPC session's first request, read and not answered.
+bool first_request(int fd, request *seen) {
+  nghttp2_session_callbacks *callbacks = nullptr;
+  nghttp2_session *session = nullptr;
+  if (nghttp2_session_callbacks_new(&callbacks) != 0) {
     return false;
   }
-  std::string block;
-  for (;;) {
-    unsigned char header[9];
-    if (!read_exact(fd, header, sizeof(header))) {
-      return false;
-    }
-    size_t length = static_cast<size_t>(header[0]) << 16 |
-                    static_cast<size_t>(header[1]) << 8 | header[2];
-    std::vector<unsigned char> payload(length);
-    if (length > 0 && !read_exact(fd, payload.data(), length)) {
-      return false;
-    }
-    if (header[3] == 0x1 || header[3] == 0x9) {
-      size_t offset = 0;
-      size_t padding = 0;
-      if (header[3] == 0x1 && (header[4] & 0x8) != 0 && length > 0) {
-        padding = payload[0];
-        offset = 1;
-      }
-      if (header[3] == 0x1 && (header[4] & 0x20) != 0) {
-        offset += 5;
-      }
-      if (offset + padding > length) {
-        return false;
-      }
-      block.append(payload.begin() + offset, payload.end() - padding);
-      if ((header[4] & 0x4) != 0) {
-        break;
-      }
-    }
-  }
-  nghttp2_hd_inflater *inflater = nullptr;
-  if (nghttp2_hd_inflate_new(&inflater) != 0) {
+  nghttp2_session_callbacks_set_on_header_callback(callbacks, on_header);
+  nghttp2_session_callbacks_set_on_frame_recv_callback(callbacks, on_frame);
+  int created = nghttp2_session_server_new(&session, callbacks, seen);
+  nghttp2_session_callbacks_del(callbacks);
+  if (created != 0) {
     return false;
   }
-  const auto *in = reinterpret_cast<const uint8_t *>(block.data());
-  size_t left = block.size();
-  bool decoded = false;
-  for (;;) {
-    nghttp2_nv field;
-    int flags = 0;
-    ssize_t used =
-        nghttp2_hd_inflate_hd2(inflater, &field, &flags, in, left, 1);
-    if (used < 0) {
-      break;
-    }
-    in += used;
-    left -= static_cast<size_t>(used);
-    if ((flags & NGHTTP2_HD_INFLATE_EMIT) != 0) {
-      headers->emplace_back(
-          std::string(reinterpret_cast<const char *>(field.name),
-                      field.namelen),
-          std::string(reinterpret_cast<const char *>(field.value),
-                      field.valuelen));
-    }
-    if ((flags & NGHTTP2_HD_INFLATE_FINAL) != 0) {
-      decoded = true;
-      break;
-    }
-    if ((flags & NGHTTP2_HD_INFLATE_EMIT) == 0 && used == 0) {
-      break;
-    }
+  unsigned char buffer[16384];
+  ssize_t received;
+  while (!seen->complete &&
+         (received = recv(fd, buffer, sizeof(buffer), 0)) > 0 &&
+         nghttp2_session_mem_recv(session, buffer, received) == received) {
   }
-  nghttp2_hd_inflate_del(inflater);
-  return decoded;
+  nghttp2_session_del(session);
+  return seen->complete;
 }
 
 std::string json(const std::string &value) {
@@ -127,15 +94,6 @@ std::string json(const std::string &value) {
     quoted += c;
   }
   return quoted + "\"";
-}
-
-std::string field(const lupine_bootstrap_headers &headers, const char *name) {
-  for (const auto &header : headers) {
-    if (header.first == name) {
-      return header.second;
-    }
-  }
-  return {};
 }
 
 void serve(int fd) {
@@ -154,17 +112,16 @@ void serve(int fd) {
       std::this_thread::sleep_for(std::chrono::milliseconds(10));
     }
   }
-  lupine_bootstrap_headers headers;
+  request seen;
   bool rpc = lupine_connection_dispatch(fd, &metadata) == 0 &&
-             first_request(fd, &headers);
+             first_request(fd, &seen);
   close(fd);
   std::lock_guard<std::mutex> lock(output);
   printf("{\"bootstrap\":%s,\"rpc\":%s,\"path\":%s,\"client_etag\":%s,"
          "\"workload\":%s}\n",
          bootstrap > 0 ? "true" : "false", rpc ? "true" : "false",
-         json(field(headers, ":path")).c_str(),
-         json(field(headers, "x-lupine-client-etag")).c_str(),
-         json(field(headers, "x-lupine-workload-id")).c_str());
+         json(seen.path).c_str(), json(seen.client_etag).c_str(),
+         json(seen.workload).c_str());
   fflush(stdout);
 }
 

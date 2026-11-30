@@ -68,10 +68,21 @@ Function open_target(open_targets &targets, const char *name,
   return reinterpret_cast<Function>(cached(targets.next, RTLD_NEXT, name));
 }
 
-mode_t open_mode(int flags, va_list arguments) {
-  return (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE
-             ? static_cast<mode_t>(va_arg(arguments, unsigned int))
-             : 0;
+// open and openat, as openat.
+int open_at(int directory, const char *path, int flags, va_list arguments) {
+  static open_targets targets;
+  mode_t mode = (flags & O_CREAT) != 0 || (flags & O_TMPFILE) == O_TMPFILE
+                    ? static_cast<mode_t>(va_arg(arguments, unsigned int))
+                    : 0;
+  return open_target<int (*)(int, const char *, int, ...)>(
+      targets, "openat", path)(directory, path, flags, mode);
+}
+
+// __open_2 and __openat_2, as __openat_2.
+int open_at_2(int directory, const char *path, int flags) {
+  static open_targets targets;
+  return open_target<int (*)(int, const char *, int)>(
+      targets, "__openat_2", path)(directory, path, flags);
 }
 
 } // namespace
@@ -101,76 +112,46 @@ __attribute__((visibility("default"))) void *dlsym(void *handle,
   return lupine_loader_dlsym(handle, name);
 }
 
+// As the client's own (device_ioctl_preload.cpp): open is openat at the
+// working directory, and on 64-bit Linux each *64 name is the same function.
 __attribute__((visibility("default"))) int open(const char *path, int flags,
                                                 ...) {
-  static open_targets targets;
   va_list arguments;
   va_start(arguments, flags);
-  mode_t mode = open_mode(flags, arguments);
+  int result = open_at(AT_FDCWD, path, flags, arguments);
   va_end(arguments);
-  return open_target<int (*)(const char *, int, ...)>(targets, "open",
-                                                      path)(path, flags, mode);
+  return result;
 }
-
 __attribute__((visibility("default"))) int open64(const char *path, int flags,
-                                                  ...) {
-  static open_targets targets;
-  va_list arguments;
-  va_start(arguments, flags);
-  mode_t mode = open_mode(flags, arguments);
-  va_end(arguments);
-  return open_target<int (*)(const char *, int, ...)>(targets, "open64",
-                                                      path)(path, flags, mode);
-}
+                                                  ...)
+    __attribute__((alias("open")));
 
 __attribute__((visibility("default"))) int
 openat(int directory, const char *path, int flags, ...) {
-  static open_targets targets;
   va_list arguments;
   va_start(arguments, flags);
-  mode_t mode = open_mode(flags, arguments);
+  int result = open_at(directory, path, flags, arguments);
   va_end(arguments);
-  return open_target<int (*)(int, const char *, int, ...)>(
-      targets, "openat", path)(directory, path, flags, mode);
+  return result;
 }
-
 __attribute__((visibility("default"))) int
-openat64(int directory, const char *path, int flags, ...) {
-  static open_targets targets;
-  va_list arguments;
-  va_start(arguments, flags);
-  mode_t mode = open_mode(flags, arguments);
-  va_end(arguments);
-  return open_target<int (*)(int, const char *, int, ...)>(
-      targets, "openat64", path)(directory, path, flags, mode);
-}
+openat64(int directory, const char *path, int flags, ...)
+    __attribute__((alias("openat")));
 
 __attribute__((visibility("default"))) int __open_2(const char *path,
                                                     int flags) {
-  static open_targets targets;
-  return open_target<int (*)(const char *, int)>(targets, "__open_2",
-                                                 path)(path, flags);
+  return open_at_2(AT_FDCWD, path, flags);
 }
-
 __attribute__((visibility("default"))) int __open64_2(const char *path,
-                                                      int flags) {
-  static open_targets targets;
-  return open_target<int (*)(const char *, int)>(targets, "__open64_2",
-                                                 path)(path, flags);
-}
+                                                      int flags)
+    __attribute__((alias("__open_2")));
 
 __attribute__((visibility("default"))) int
 __openat_2(int directory, const char *path, int flags) {
-  static open_targets targets;
-  return open_target<int (*)(int, const char *, int)>(
-      targets, "__openat_2", path)(directory, path, flags);
+  return open_at_2(directory, path, flags);
 }
-
 __attribute__((visibility("default"))) int
-__openat64_2(int directory, const char *path, int flags) {
-  static open_targets targets;
-  return open_target<int (*)(int, const char *, int)>(
-      targets, "__openat64_2", path)(directory, path, flags);
-}
+__openat64_2(int directory, const char *path, int flags)
+    __attribute__((alias("__openat_2")));
 
 } // extern "C"

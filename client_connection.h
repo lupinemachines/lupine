@@ -12,11 +12,23 @@
 extern "C" {
 #endif
 
-// What a stream's read or write returns when it moved no bytes: retry once the
+// What a TLS read or write returns when it moved no bytes: retry once the
 // socket is readable (WANT_READ) or writable (WANT_WRITE), or give up (FAILED).
 #define LUPINE_IO_WANT_READ (-1)
 #define LUPINE_IO_WANT_WRITE (-2)
 #define LUPINE_IO_FAILED (-3)
+
+// A connection's TLS, run by the TLS library of whoever opened it: read and
+// write move bytes as SSL_read and SSL_write do, returning a count, 0 at the
+// end of the stream (read only), or a LUPINE_IO_ code; a write retried after
+// one passes the same data and size. They are never called concurrently.
+// release frees the TLS but leaves the socket. All null for plaintext.
+struct lupine_client_tls_v1 {
+  void *session;
+  long (*read)(void *session, void *buffer, size_t size);
+  long (*write)(void *session, const void *data, size_t size);
+  void (*release)(void *session);
+};
 
 struct lupine_client_connection_v1 {
   // The connected socket, which the client closes once it takes it.
@@ -24,16 +36,7 @@ struct lupine_client_connection_v1 {
   // The server the connection reaches, as the client names its first server:
   // LUPINE_SERVER's first entry, else its connection library's.
   const char *server;
-  // The connection's TLS, which the loader's own TLS library runs: read and
-  // write move bytes as SSL_read and SSL_write do, returning a count, 0 at the
-  // end of the stream (read only), or a LUPINE_IO_ code; a write retried
-  // after one passes the same data and size. The client never calls them
-  // concurrently, and calls release, which frees the TLS but leaves the socket,
-  // when it closes the connection. read is null for a plaintext connection.
-  void *stream;
-  long (*read)(void *stream, void *buffer, size_t size);
-  long (*write)(void *stream, const void *data, size_t size);
-  void (*release)(void *stream);
+  struct lupine_client_tls_v1 tls;
 };
 
 #if defined(__linux__)

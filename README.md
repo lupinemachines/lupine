@@ -93,30 +93,19 @@ CentOS/RHEL 7 and Ubuntu 18.04 are no longer supported.
 ### Client loader
 
 On Linux amd64 and arm64 the build also produces `client-loader/libcuda.so.1`
-and `client-loader/libnvidia-ml.so.1`. They implement none of their functions:
-they are for a program that can't get its client from its server ahead of time.
-A process may run for hours before its first CUDA call, and the server it
-reaches then may run a newer build.
+and `client-loader/libnvidia-ml.so.1`, for a program that can't get its client
+from its server ahead of time: a process may run for hours before its first CUDA
+call, and the server it reaches then may run a newer build. They implement none
+of their functions. The first call fetches the client bundle from the server the
+client connects to, through the same `LUPINE_CONNECTION_LIBRARY` and workload
+ID. The loader verifies the bundle and caches it as the Python package does, so
+an unchanged bundle costs a 304. It then loads the bundle's `libcuda.so.1` or
+`libnvidia-ml.so.1` and hands that client the connection it was fetched on
+(`bootstrap.h`).
 
-The program's first call opens a bootstrap connection to the server the client
-connects to, through the same `LUPINE_CONNECTION_LIBRARY` and with the same
-workload ID. The connection's first SETTINGS frame marks it as a bootstrap, and
-its one HTTP/2 request fetches `/.well-known/lupine/client/v1/<os>/<arch>`. The
-loader:
-
-1. verifies the bundle against its strong ETag and manifest;
-2. caches it as the Python package does, so an unchanged bundle costs a 304;
-3. loads its `libcuda.so.1` or `libnvidia-ml.so.1`;
-4. hands that client the connection, which the client starts over with a fresh
-   HTTP/2 preface as its RPC session.
-
-The server that served the client serves its calls, so no rollout can come
-between them. A connection the client dials later asserts the bundle's ETag, and
-a server replaced since then refuses it rather than mismatching.
-
-A client and its server are always one build, so the RPC between them can change
-freely. The loader's only contracts are the bootstrap request and the handover
-(`client_connection.h`).
+So the server that served a client serves its calls, and the RPC between them
+can change freely. A connection the client dials later asserts the bundle's
+ETag, which a replaced server refuses rather than mismatching.
 
 Without a server, a call fails as it would without a driver. Opening
 `/dev/nvidiactl` or `/dev/nvidia-uvm` counts as a first CUDA call. Other libc
