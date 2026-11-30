@@ -18,7 +18,7 @@ jobs:
   unified-images:
     name: Unified CUDA + HIP images
     needs: native-clients
-    runs-on: ubuntu-latest
+    runs-on: lupine
     timeout-minutes: 30
 
     steps:
