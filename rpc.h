@@ -8,6 +8,7 @@
 #include <cstring>
 #include <deque>
 #include <stdint.h>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -245,6 +246,8 @@ struct conn_t : rpc_write_builder {
   int closed;
   void *http2;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
+  // The workload ID a client connection identifies itself with, if any.
+  std::string workload_id;
   // The backend's pushed device-to-host delivery state, created on first use.
   void *dtoh_push;
   uintptr_t va_base;
@@ -511,9 +514,9 @@ rpc_http2_server_init_with_metadata(conn_t *conn,
 // acknowledgement, ensuring the response reached the peer before the server's
 // abortive transport cleanup can reset the socket.
 extern int rpc_http2_server_graceful_shutdown(conn_t *conn);
-// Returns the x-lupine-session request header after the server has consumed
-// the HTTP/2 request headers, or nullptr when no session was supplied.
-extern const char *rpc_http2_session_id(conn_t *conn);
+// Returns the x-lupine-workload-id request header after the server has
+// consumed the HTTP/2 request headers, or nullptr when the client sent none.
+extern const char *rpc_http2_workload_id(conn_t *conn);
 
 // Keeps the client-to-server TCP path active while a synchronous RPC waits for
 // its response. The heartbeat is transport-only: it emits HTTP/2 PING frames

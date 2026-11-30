@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -18,6 +20,9 @@
 #endif
 #ifndef _WIN32
 #include <dlfcn.h>
+#endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
 #endif
 
 namespace {
@@ -133,11 +138,15 @@ SSL_CTX *client_tls_context() {
 }
 #endif
 
-// Resolves LUPINE_CONNECTION_LIBRARY into *connect. False when it names a
-// library that cannot be loaded, so the client fails rather than dialing past
-// it.
-bool load_connection_library(int (**connect)(const char *)) {
-  *connect = nullptr;
+using connect_headers_fn = int (*)(const char *,
+                                   void (*)(void *, const char *, const char *),
+                                   void *);
+
+// Resolves LUPINE_CONNECTION_LIBRARY into *connect_headers. False when it
+// names a library that cannot be loaded, so the client fails rather than
+// connecting without it.
+bool load_connection_library(connect_headers_fn *connect_headers) {
+  *connect_headers = nullptr;
   const char *path = getenv("LUPINE_CONNECTION_LIBRARY");
   if (path == nullptr || path[0] == '\0') {
     return true;
@@ -148,10 +157,10 @@ bool load_connection_library(int (**connect)(const char *)) {
   // Never unloaded: the library may still own state behind its connections.
   void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (library != nullptr) {
-    *connect = reinterpret_cast<int (*)(const char *)>(
-        dlsym(library, "lupine_client_connect_v1"));
+    *connect_headers = reinterpret_cast<connect_headers_fn>(
+        dlsym(library, "lupine_client_connect_headers_v1"));
   }
-  if (*connect != nullptr) {
+  if (*connect_headers != nullptr) {
     return true;
   }
   const char *error = dlerror();
@@ -161,29 +170,50 @@ bool load_connection_library(int (**connect)(const char *)) {
   return false;
 }
 
-// A connection the endpoint's connection library made in place of a dial.
-lupine_socket_t library_connection(const lupine_client_endpoint &endpoint) {
-#ifdef _WIN32
-  (void)endpoint;
-  return LUPINE_INVALID_SOCKET;
-#else
-  int fd = endpoint.connect(endpoint.entry.c_str());
-  int type = 0;
-  socklen_t length = sizeof(type);
-  if (fd >= 0 && (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
-                  type != SOCK_STREAM)) {
-    LUPINE_LOG_ERROR("LUPINE_CONNECTION_LIBRARY returned a descriptor that "
-                     "is not a stream socket");
-    lupine_socket_close(fd);
-    return LUPINE_INVALID_SOCKET;
+// The machine's boot session ID, which every process on it shares, in its
+// containers too. Empty where there is none.
+std::string boot_session_id() {
+  char id[64] = {};
+#ifdef __linux__
+  if (FILE *file = fopen("/proc/sys/kernel/random/boot_id", "r")) {
+    if (fgets(id, sizeof(id), file) == nullptr) {
+      id[0] = '\0';
+    }
+    fclose(file);
   }
-  return fd < 0 ? LUPINE_INVALID_SOCKET : fd;
+#elif defined(__APPLE__)
+  size_t size = sizeof(id) - 1;
+  if (sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0) {
+    id[0] = '\0';
+  }
 #endif
+  id[strcspn(id, "\r\n")] = '\0';
+  return id;
+}
+
+// id as a workload ID, or empty when it isn't one. It is sent as a header
+// too, so beyond the metadata's rules it has no control characters and no
+// surrounding blanks; source names it in the error.
+std::string checked_workload_id(const char *id, const char *source) {
+  if (id == nullptr || id[0] == '\0') {
+    return {};
+  }
+  size_t size = strnlen(id, LUPINE_WORKLOAD_ID_MAX_BYTES + 1);
+  bool valid =
+      lupine_valid_workload_id(id, size) &&
+      std::none_of(id, id + size,
+                   [](unsigned char c) { return c < 0x20 || c == 0x7f; }) &&
+      (size == 0 || (id[0] != ' ' && id[size - 1] != ' '));
+  if (!valid) {
+    LUPINE_LOG_ERROR("Ignoring invalid " << source
+                                         << " (UTF-8, max 256 bytes)");
+    return {};
+  }
+  return std::string(id, size);
 }
 
 int initialize_tls(conn_t *conn, const lupine_client_endpoint &endpoint) {
-  // A connection library secures its own connections.
-  if (!endpoint.tls || endpoint.connect != nullptr) {
+  if (!endpoint.tls) {
     return 0;
   }
 #ifdef LUPINE_TLS_OPENSSL
@@ -221,129 +251,188 @@ void free_tls(conn_t *conn) {
 #endif
 }
 
-bool resume_handshake(conn_t *conn, const std::string &checkpoint) {
-  const char *session = getenv("LUPINE_SESSION");
-  if (session == nullptr) {
-    return false;
-  }
-  std::string request = "POST /.well-known/lupine/resume HTTP/1.1\r\n"
-                        "Host: lupine\r\nContent-Length: 0\r\n"
-                        "x-lupine-session: " +
-                        std::string(session) +
-                        "\r\nx-lupine-checkpoint: " + checkpoint + "\r\n\r\n";
+// Writes all of data to the connection, through its TLS session if any.
+bool send_all(conn_t *conn, std::string data) {
   size_t offset = 0;
-  while (offset < request.size()) {
+  while (offset < data.size()) {
     ssize_t written;
 #ifdef LUPINE_TLS_OPENSSL
     if (conn->tls_session != nullptr) {
       written = SSL_write(static_cast<SSL *>(conn->tls_session),
-                          request.data() + offset, request.size() - offset);
+                          data.data() + offset, data.size() - offset);
     } else
 #endif
     {
-      struct iovec data = {request.data() + offset, request.size() - offset};
-      written = lupine_socket_sendv(conn->connfd, &data, 1);
+      struct iovec chunk = {data.data() + offset, data.size() - offset};
+      written = lupine_socket_sendv(conn->connfd, &chunk, 1);
     }
     if (written <= 0) {
       return false;
     }
     offset += static_cast<size_t>(written);
   }
-  // Do not consume any bytes from the retained HTTP/2 session following the
-  // HTTP/1 response. The supervisor sends it only after CPU/GPU restoration.
-  std::string response;
-  while (response.size() < 4096) {
-    char byte;
-    ssize_t received;
+  return true;
+}
+
+ssize_t receive_some(conn_t *conn, char *buffer, size_t size) {
 #ifdef LUPINE_TLS_OPENSSL
-    if (conn->tls_session != nullptr) {
-      received = SSL_read(static_cast<SSL *>(conn->tls_session), &byte, 1);
-    } else
+  if (conn->tls_session != nullptr) {
+    return SSL_read(static_cast<SSL *>(conn->tls_session), buffer,
+                    static_cast<int>(size));
+  }
 #endif
-    {
-      received = lupine_socket_recv(conn->connfd, &byte, 1);
-    }
-    if (received != 1) {
+  return lupine_socket_recv(conn->connfd, buffer, size);
+}
+
+// Reads an HTTP/1 response head a byte at a time, so that nothing after it is
+// consumed: the HTTP/2 session follows on the same connection.
+bool receive_head(conn_t *conn, std::string *head) {
+  head->clear();
+  while (head->size() < 4096) {
+    char byte;
+    if (receive_some(conn, &byte, 1) != 1) {
       return false;
     }
-    response.push_back(byte);
-    if (response.size() >= 4 &&
-        response.compare(response.size() - 4, 4, "\r\n\r\n") == 0) {
-      constexpr char success[] = "HTTP/1.1 200 ";
-      return response.compare(0, sizeof(success) - 1, success) == 0;
+    head->push_back(byte);
+    if (head->size() >= 4 &&
+        head->compare(head->size() - 4, 4, "\r\n\r\n") == 0) {
+      return true;
     }
   }
   return false;
 }
 
-bool valid_checkpoint(const std::string &checkpoint) {
-  const char *session = getenv("LUPINE_SESSION");
-  if (session == nullptr || session[0] == '\0' || strchr(session, '\r') ||
-      strchr(session, '\n')) {
-    return false;
+// The value of a response head's field (name in lowercase), or empty.
+std::string head_field(const std::string &head, const char *name) {
+  std::string lower = head;
+  std::transform(lower.begin(), lower.end(), lower.begin(),
+                 [](unsigned char c) { return std::tolower(c); });
+  const std::string key = std::string("\r\n") + name + ":";
+  size_t begin = lower.find(key);
+  if (begin == std::string::npos) {
+    return {};
   }
-  std::string prefix = std::string(session) + ".";
-  if (checkpoint.compare(0, prefix.size(), prefix) != 0 ||
-      checkpoint.size() <= prefix.size() || checkpoint[prefix.size()] == '0') {
-    return false;
-  }
-  return checkpoint.find_first_not_of("0123456789", prefix.size()) ==
-         std::string::npos;
+  begin = head.find_first_not_of(" \t", begin + key.size());
+  size_t end = head.find_last_not_of(" \t", head.find("\r\n", begin) - 1);
+  return begin > end ? std::string() : head.substr(begin, end - begin + 1);
 }
 
-bool reconnect_checkpoint(conn_t *conn, const std::string &checkpoint) {
-  auto &state = transport();
-  const auto &endpoint = state.endpoints[conn->logical_index];
-  if (lupine_handoff_park_socket(conn) < 0) {
-    return false;
+void add_connect_header(void *request, const char *name, const char *value) {
+  // A header is one line: one that would break the request is left out.
+  if (name != nullptr && value != nullptr && name[0] != '\0' &&
+      strpbrk(name, ":\r\n") == nullptr && strpbrk(value, "\r\n") == nullptr) {
+    *static_cast<std::string *>(request) +=
+        std::string(name) + ": " + value + "\r\n";
   }
-  lupine_client_transport_shutdown_bulk(conn);
-  free_tls(conn);
-  lupine_socket_close(__atomic_exchange_n(&conn->connfd, LUPINE_INVALID_SOCKET,
-                                          __ATOMIC_ACQ_REL));
-  while (!conn->closed) {
-    conn_t replacement = {};
-    // Closing the client must interrupt the dial and then a pending TLS/resume
-    // handshake, so the socket is published to the shutdown path throughout.
-    auto publish = [&](lupine_socket_t socket) {
-      pthread_mutex_lock(&state.mutex);
-      bool closing = state.shutting_down || conn->closed;
-      conn->connfd = closing ? LUPINE_INVALID_SOCKET : socket;
-      pthread_mutex_unlock(&state.mutex);
-      return !closing;
-    };
-    replacement.connfd =
-        endpoint.connect != nullptr
-            ? library_connection(endpoint)
-            : lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(),
-                                 0, publish);
-    bool closing = !publish(replacement.connfd);
-    if (closing) {
-      if (replacement.connfd != LUPINE_INVALID_SOCKET) {
-        lupine_socket_close(replacement.connfd);
+}
+
+constexpr int kTunnelRedirect = 1;
+constexpr unsigned int kMaxRedirects = 4;
+
+// Sends the connection's CONNECT request, with its workload ID and the
+// connection library's headers. 0 once the server accepts it, kTunnelRedirect
+// with where the server sends it in *location, else -1.
+int open_tunnel(conn_t *conn, const lupine_client_endpoint &endpoint,
+                const std::string &headers, std::string *location) {
+  const std::string authority = (endpoint.host.find(':') == std::string::npos
+                                     ? endpoint.host
+                                     : "[" + endpoint.host + "]") +
+                                ":" + endpoint.port;
+  std::string request =
+      "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n";
+  if (!endpoint.workload_id.empty()) {
+    request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
+  }
+  std::string head;
+  if (!send_all(conn, request + headers + "\r\n") ||
+      !receive_head(conn, &head)) {
+    return -1;
+  }
+  int status = head.compare(0, 7, "HTTP/1.") == 0 ? atoi(head.c_str() + 9) : 0;
+  if (status >= 200 && status < 300) {
+    return 0;
+  }
+  if (status == 307 || status == 308) {
+    *location = head_field(head, "location");
+    return kTunnelRedirect;
+  }
+  // A refusal's body says why.
+  std::string reason(
+      std::min<size_t>(
+          strtoul(head_field(head, "content-length").c_str(), nullptr, 10),
+          1024),
+      '\0');
+  size_t received = 0;
+  for (ssize_t n = 1; received < reason.size() && n > 0; received += n) {
+    n = std::max<ssize_t>(
+        receive_some(conn, &reason[received], reason.size() - received), 0);
+  }
+  reason.resize(received);
+  while (!reason.empty() && (reason.back() == '\n' || reason.back() == '\r')) {
+    reason.pop_back();
+  }
+  LUPINE_LOG_ERROR(endpoint.label << " refused the connection: "
+                                  << head.substr(0, head.find("\r\n"))
+                                  << (reason.empty() ? "" : ": " + reason));
+  return -1;
+}
+
+// Dials endpoint and secures the connection, then with a connection library
+// opens its tunnel, following redirects. conn gets only the socket and TLS
+// session, or neither if this fails. dialing is lupine_tcp_connect's.
+bool open_connection(conn_t *conn, lupine_client_endpoint endpoint,
+                     unsigned int retries,
+                     const std::function<bool(lupine_socket_t)> &dialing) {
+  for (unsigned int hop = 0;; ++hop) {
+    std::string headers;
+    if (endpoint.connect_headers != nullptr &&
+        endpoint.connect_headers(endpoint.entry.c_str(), add_connect_header,
+                                 &headers) != 0) {
+      LUPINE_LOG_ERROR("LUPINE_CONNECTION_LIBRARY declined to connect to "
+                       << endpoint.entry);
+      return false;
+    }
+    conn->connfd = lupine_tcp_connect(endpoint.host.c_str(),
+                                      endpoint.port.c_str(), retries, dialing);
+    std::string location;
+    int tunnel = -1;
+    if (conn->connfd != LUPINE_INVALID_SOCKET &&
+        initialize_tls(conn, endpoint) == 0) {
+      tunnel = endpoint.connect_headers == nullptr
+                   ? 0
+                   : open_tunnel(conn, endpoint, headers, &location);
+      if (tunnel == 0) {
+        return true;
       }
+    }
+    free_tls(conn);
+    if (conn->connfd != LUPINE_INVALID_SOCKET) {
+      if (dialing) {
+        dialing(LUPINE_INVALID_SOCKET);
+      }
+      lupine_socket_close(conn->connfd);
+      conn->connfd = LUPINE_INVALID_SOCKET;
+    }
+    if (tunnel != kTunnelRedirect) {
       return false;
     }
-    bool ready = replacement.connfd != LUPINE_INVALID_SOCKET &&
-                 initialize_tls(&replacement, endpoint) == 0 &&
-                 resume_handshake(&replacement, checkpoint);
-    pthread_mutex_lock(&state.mutex);
-    if (ready && !state.shutting_down && !conn->closed) {
-      conn->connfd = replacement.connfd;
-      conn->tls_session = replacement.tls_session;
-      int result = lupine_handoff_resume_socket(conn);
-      pthread_mutex_unlock(&state.mutex);
-      return result == 0;
+    std::vector<lupine_client_endpoint> next;
+    // Never from TLS to plaintext: the headers go wherever it leads.
+    if (hop == kMaxRedirects ||
+        parse_endpoints(location.c_str(), true, &next) < 0 ||
+        next.size() != 1 || (endpoint.tls && !next[0].tls)) {
+      LUPINE_LOG_ERROR(endpoint.label << " redirected the connection to \""
+                                      << location
+                                      << "\", which the client won't follow");
+      return false;
     }
-    conn->connfd = LUPINE_INVALID_SOCKET;
-    pthread_mutex_unlock(&state.mutex);
-    free_tls(&replacement);
-    if (replacement.connfd != LUPINE_INVALID_SOCKET) {
-      lupine_socket_close(replacement.connfd);
-    }
-    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    LUPINE_LOG_DEBUG(endpoint.label << " redirected the connection to "
+                                    << next[0].label);
+    // The same connection, elsewhere: it keeps its workload and library.
+    next[0].workload_id = endpoint.workload_id;
+    next[0].connect_headers = endpoint.connect_headers;
+    endpoint = std::move(next[0]);
   }
-  return false;
 }
 
 char receive_checkpoint_control(conn_t *conn, const std::string &checkpoint) {
@@ -368,19 +457,7 @@ bool checkpoint_handoff(conn_t *conn, const std::string &checkpoint) {
     return false;
   }
 
-  char command = receive_checkpoint_control(conn, checkpoint);
-  if (command == 'X') {
-    return true;
-  }
-  if (command != 'F' ||
-      lupine_handoff_send_control(conn, 'A', checkpoint) < 0) {
-    return false;
-  }
-  command = receive_checkpoint_control(conn, checkpoint);
-  if (command == 'X') {
-    return true;
-  }
-  return command == 'C' && reconnect_checkpoint(conn, checkpoint);
+  return receive_checkpoint_control(conn, checkpoint) == 'X';
 }
 
 void checkpoint_connection(conn_t *conn) {
@@ -388,7 +465,7 @@ void checkpoint_connection(conn_t *conn) {
   char command;
   std::string checkpoint;
   while (lupine_handoff_receive_control(conn, &command, &checkpoint) == 0) {
-    if (command != 'P' || !valid_checkpoint(checkpoint)) {
+    if (command != 'P' || checkpoint.empty()) {
       break;
     }
     if (config.checkpoint_begin != nullptr) {
@@ -447,17 +524,15 @@ int connect_endpoint(client_transport_state &state,
       state.config.dial_policy == lupine_client_dial_policy::bounded_retry
           ? kBoundedRetryCount
           : 0;
-  lupine_socket_t connfd =
-      endpoint.connect != nullptr
-          ? library_connection(endpoint)
-          : lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(),
-                               retries);
-  if (connfd == LUPINE_INVALID_SOCKET) {
+  conn_t dialed = {};
+  if (!open_connection(&dialed, endpoint, retries, nullptr)) {
     LUPINE_LOG_ERROR("Connecting to " << endpoint.host << " port "
                                       << endpoint.port << " failed");
     return -1;
   }
-  rpc_conn_init(conn, connfd, 0);
+  rpc_conn_init(conn, dialed.connfd, 0);
+  conn->tls_session = dialed.tls_session;
+  conn->workload_id = endpoint.workload_id;
   conn->logical_index = static_cast<int>(index);
   conn->w_offset = state.config.w_offset;
   bool first_handshake = true;
@@ -475,10 +550,6 @@ int connect_endpoint(client_transport_state &state,
         reset_connection(conn);
         return -1;
       }
-    }
-    if (first_handshake && initialize_tls(conn, endpoint) < 0) {
-      reset_connection(conn);
-      return -1;
     }
     int http2_result = first_handshake ? rpc_http2_client_init(conn)
                                        : rpc_http2_client_retry_handshake(conn);
@@ -599,7 +670,7 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
                 parsed, static_cast<long>(LUPINE_BULK_CONNECTIONS_MAX)));
   // Lanes dial the server directly, past any TLS front or connection library.
   if (token == nullptr || state.endpoints[index].tls ||
-      state.endpoints[index].connect != nullptr || count == 0) {
+      state.endpoints[index].connect_headers != nullptr || count == 0) {
     return;
   }
   std::string preamble(LUPINE_BULK_PREAMBLE_MAGIC,
@@ -703,14 +774,23 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   }
 
   std::vector<lupine_client_endpoint> endpoints;
-  int (*connect)(const char *) = nullptr;
+  connect_headers_fn connect_headers = nullptr;
   if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0 ||
-      !load_connection_library(&connect)) {
+      !load_connection_library(&connect_headers)) {
     pthread_mutex_unlock(&state.mutex);
     return -1;
   }
+  // LUPINE_WORKLOAD_ID, else the machine's boot session ID: by default, every
+  // process on a machine identifies its connections alike.
+  std::string workload_id =
+      checked_workload_id(getenv("LUPINE_WORKLOAD_ID"), "LUPINE_WORKLOAD_ID");
+  if (workload_id.empty()) {
+    workload_id =
+        checked_workload_id(boot_session_id().c_str(), "the boot session ID");
+  }
   for (auto &endpoint : endpoints) {
-    endpoint.connect = connect;
+    endpoint.connect_headers = connect_headers;
+    endpoint.workload_id = workload_id;
   }
   state.config = config;
   unsigned int opened = 0;

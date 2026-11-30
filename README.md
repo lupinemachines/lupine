@@ -104,11 +104,11 @@ provider is a no-op; the server still drains and exits normally. The provider
 is loaded before the child's first CUDA call so it can observe RM/UVM activity
 needed to discover allocations.
 
-Set `LUPINE_SESSION` in the client to attach a stable connection identifier.
-The optional provider receives that identifier to restore the connection
-before its first CUDA RPC and checkpoint it after shutdown has drained. For an
-unkeyed connection, restore is skipped and checkpoint receives a null
-identifier. Providers own storage configuration, file layout, and any fallback
+A connection's workload ID (see [Optional client id](#optional-client-id))
+identifies it. The
+optional provider receives it to restore the connection before its first CUDA
+RPC and checkpoint it after shutdown has drained. For a connection without
+one, restore is skipped and checkpoint receives a null identifier. Providers own storage configuration, file layout, and any fallback
 policy for unkeyed connections; Lupine does not select a checkpoint directory.
 
 `LUPINE_CHECKPOINT_LIBRARY` can override the provider library path for a
@@ -412,12 +412,14 @@ LD_PRELOAD=./build/libcuda.so.1 python3 -c "import torch; print(torch.cuda.is_av
 LD_PRELOAD=./build/libcuda.so.1 nvidia-smi
 ```
 
-A service that puts its own transport, authentication, or placement in front
-of its servers can make the client's connections itself: set
-`LUPINE_CONNECTION_LIBRARY` to a library that implements
-`lupine_client_connect_v1` from [`client_api.h`](client_api.h). The client
-calls it with each `LUPINE_SERVER` entry instead of dialing, and speaks
-plaintext HTTP/2 on the stream socket it returns.
+A service in front of its servers, such as one that authenticates or places
+clients, can take part in each connection through a library named by
+`LUPINE_CONNECTION_LIBRARY` ([`client_api.h`](client_api.h)). Its
+`lupine_client_connect_headers_v1` adds headers: the client still dials and
+secures each connection, then sends them in a `CONNECT` request, as a client
+does to a proxy, and speaks HTTP/2 once the service accepts, following a 307
+or 308 to its `Location`. The `CONNECT` request carries the connection's
+workload ID too (see [Optional client id](#optional-client-id)).
 
 You can also use the local shell script to run your commands.
 
@@ -455,9 +457,16 @@ same address and hostname and with the same process name, share one series for
 a device. `client_pid` on `lupine_server_connection_info` stays the process id
 either way. The value is attribution metadata, not an authentication credential.
 
-The identifier must be valid UTF-8 and at most 256 bytes. Empty means unset;
-invalid values are ignored without truncation or disrupting GPU calls.
-Clients read it when establishing each connection, including reconnects.
+Each connection also carries a workload ID in its `x-lupine-workload-id`
+request header, so a checkpoint provider or a service in front of the servers
+can tell which workload it belongs to: `LUPINE_WORKLOAD_ID`, or by default the
+machine's boot session ID, which every process on the machine shares,
+including those in its containers. Metrics take only `LUPINE_WORKLOAD_ID`.
+
+The identifier must be valid UTF-8 and at most 256 bytes, without control
+characters or surrounding spaces. Empty means unset; invalid values are
+ignored without truncation or disrupting GPU calls. Clients read it when they
+open their connections.
 The existing metadata version is unchanged: the value is an optional trailing
 extension. Older servers ignore it; newer servers treat metadata from older
 clients as unset and keep the process id.

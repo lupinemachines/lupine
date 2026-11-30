@@ -21,7 +21,5 @@ int lupine_handoff_send_control(conn_t *conn, char command,
                                 const std::string &checkpoint);
 int lupine_handoff_receive_control(conn_t *conn, char *command,
                                    std::string *checkpoint);
-int lupine_handoff_park_socket(conn_t *conn);
-int lupine_handoff_resume_socket(conn_t *conn);
 
 #endif

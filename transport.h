@@ -21,10 +21,14 @@ struct lupine_client_endpoint {
   std::string port;
   std::string label;
   bool tls = false;
-  // The LUPINE_SERVER entry as written, and the LUPINE_CONNECTION_LIBRARY
-  // function that connects it in place of a dial (client_api.h), if one is set.
+  // The LUPINE_SERVER entry as written, the workload ID its connections
+  // identify themselves with, and the LUPINE_CONNECTION_LIBRARY function that
+  // gives their CONNECT headers (client_api.h), if one is set.
   std::string entry;
-  int (*connect)(const char *server) = nullptr;
+  std::string workload_id;
+  int (*connect_headers)(const char *server,
+                         void (*add)(void *, const char *, const char *),
+                         void *request) = nullptr;
 };
 
 // Extra connections to one server for striping large transfers. Each carries
