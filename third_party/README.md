@@ -28,3 +28,12 @@ transport tests, including ASan/UBSan and GPU integration.
 [machso](https://github.com/kevmo314/machso) is pinned as a Git submodule at
 `third_party/machso`. It compiles pinned ARM64 Linux CUDA runtime libraries
 into native macOS dylibs during the native-client CI workflow.
+
+## puff
+
+`third_party/puff/puff.c` and `puff.h` are zlib's small reference inflater,
+copied unmodified from zlib v1.3.1's
+[`contrib/puff`](https://github.com/madler/zlib/tree/v1.3.1/contrib/puff)
+under the zlib license in their headers. Unlike the submodules it is vendored:
+two files. The client loader (`client_loader_bundle.cpp`) uses it to unpack the
+deflated entries of a client bundle.

@@ -62,6 +62,17 @@ struct lupine_client_transport_config {
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_open(const lupine_client_transport_config &config,
                              const char *servers = nullptr);
+// The server the client connects to first, as written: LUPINE_SERVER's first
+// entry, else the connection library's. False when there is none.
+LUPINE_TRANSPORT_INTERNAL bool
+lupine_client_transport_server(std::string *server);
+// Sends one HTTP/1.1 GET for path to that server, dialed as the client dials
+// it: through the connection library's CONNECT when one is set, naming the
+// connection's workload ID. headers are complete header lines. Returns the
+// response's status, or -1 when none came, with its head and body.
+LUPINE_TRANSPORT_INTERNAL int
+lupine_client_transport_fetch(const char *path, const std::string &headers,
+                              std::string *head, std::string *body);
 LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close();
 LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_close_connection(conn_t *conn);

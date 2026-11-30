@@ -90,6 +90,31 @@ newer glibc distributions, including Ubuntu 22.04, without requiring host copies
 of libstdc++, nghttp2, or OpenSSL. Linux clients require glibc 2.28 or newer;
 CentOS/RHEL 7 and Ubuntu 18.04 are no longer supported.
 
+### Client loader
+
+On Linux amd64 and arm64 the build also produces `client-loader/libcuda.so.1`,
+a driver library that implements no driver call, for a program that can't get
+its client from its server ahead of time: a process may run for hours before
+its first CUDA call, and the server it reaches then may run a newer build.
+
+The program's first driver call fetches `/.well-known/lupine/client/v1/<os>/<arch>`
+from the server it connects to. That's the same server, reached through the same
+`LUPINE_CONNECTION_LIBRARY` and workload ID, that the client then connects to.
+The loader verifies the bundle against its strong ETag and manifest, caches it
+as the Python package does (an unchanged bundle costs a 304), loads its
+`libcuda.so.1`, and forwards every call to it. The client asserts the bundle's
+ETag when it connects, so a server replaced in between refuses it rather than
+mismatching.
+
+A client and its server are always one build, so the RPC between them can
+change freely. The loader's contract is only the bundle fetch: plain HTTP over
+the connection a client would make, and the bundle's manifest.
+
+Without a server, the first driver call fails as it would without a GPU.
+Opening `/dev/nvidiactl` or `/dev/nvidia-uvm` counts as a first driver call.
+Other libc calls the client interposes go to libc until the client is loaded.
+NVML has no loader yet.
+
 ## Graceful Server Checkpoints
 
 On Linux, `SIGTERM` stops the server from accepting connections, asks every

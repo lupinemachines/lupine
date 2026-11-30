@@ -9,6 +9,8 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -201,6 +203,43 @@ std::string boot_session_id() {
 // id as a workload ID, or empty when it isn't one. It is sent as a header
 // too, so beyond the metadata's rules it has no control characters and no
 // surrounding blanks; source names it in the error.
+std::string checked_workload_id(const char *id, const char *source);
+
+// LUPINE_WORKLOAD_ID, else the machine's boot session ID: by default, every
+// process on a machine identifies its connections alike.
+std::string connection_workload_id() {
+  std::string workload_id =
+      checked_workload_id(getenv("LUPINE_WORKLOAD_ID"), "LUPINE_WORKLOAD_ID");
+  if (workload_id.empty()) {
+    workload_id =
+        checked_workload_id(boot_session_id().c_str(), "the boot session ID");
+  }
+  return workload_id;
+}
+
+// The first server the client connects to, with the connection library's
+// header function and workload ID, as a connection to it carries them.
+bool first_endpoint(lupine_client_endpoint *endpoint) {
+  const char *servers = getenv("LUPINE_SERVER");
+  connect_headers_fn connect_headers = nullptr;
+  servers_fn library_servers = nullptr;
+  if (!load_connection_library(&connect_headers, &library_servers)) {
+    return false;
+  }
+  if (servers == nullptr && library_servers != nullptr) {
+    servers = library_servers();
+  }
+  std::vector<lupine_client_endpoint> endpoints;
+  if (servers == nullptr || parse_endpoints(servers, false, &endpoints) < 0 ||
+      endpoints.empty()) {
+    return false;
+  }
+  *endpoint = std::move(endpoints.front());
+  endpoint->connect_headers = connect_headers;
+  endpoint->workload_id = connection_workload_id();
+  return true;
+}
+
 std::string checked_workload_id(const char *id, const char *source) {
   if (id == nullptr || id[0] == '\0') {
     return {};
@@ -795,14 +834,7 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
     pthread_mutex_unlock(&state.mutex);
     return -1;
   }
-  // LUPINE_WORKLOAD_ID, else the machine's boot session ID: by default, every
-  // process on a machine identifies its connections alike.
-  std::string workload_id =
-      checked_workload_id(getenv("LUPINE_WORKLOAD_ID"), "LUPINE_WORKLOAD_ID");
-  if (workload_id.empty()) {
-    workload_id =
-        checked_workload_id(boot_session_id().c_str(), "the boot session ID");
-  }
+  std::string workload_id = connection_workload_id();
   for (auto &endpoint : endpoints) {
     endpoint.connect_headers = connect_headers;
     endpoint.workload_id = workload_id;
@@ -829,6 +861,66 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   state.count = opened;
   pthread_mutex_unlock(&state.mutex);
   return 0;
+}
+
+bool lupine_client_transport_server(std::string *server) {
+  lupine_client_endpoint endpoint;
+  if (!first_endpoint(&endpoint)) {
+    return false;
+  }
+  *server = endpoint.entry;
+  return true;
+}
+
+int lupine_client_transport_fetch(const char *path, const std::string &headers,
+                                  std::string *head, std::string *body) {
+  lupine_client_endpoint endpoint;
+  if (!first_endpoint(&endpoint)) {
+    return -1;
+  }
+  conn_t conn = {};
+  conn.connfd = LUPINE_INVALID_SOCKET;
+  if (!open_connection(&conn, endpoint, 1, nullptr)) {
+    return -1;
+  }
+  const std::string authority = (endpoint.host.find(':') == std::string::npos
+                                     ? endpoint.host
+                                     : "[" + endpoint.host + "]") +
+                                ":" + endpoint.port;
+  std::string request = std::string("GET ") + path +
+                        " HTTP/1.1\r\nHost: " + authority +
+                        "\r\nConnection: close\r\n";
+  if (!endpoint.workload_id.empty()) {
+    request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
+  }
+  int status = -1;
+  if (send_all(&conn, request + headers + "\r\n") &&
+      receive_head(&conn, head) &&
+      sscanf(head->c_str(), "HTTP/%*d.%*d %d", &status) == 1) {
+    // To its length when it gives one, else to the connection's close.
+    const std::string length = head_field(*head, "content-length");
+    const size_t expected =
+        length.empty() ? SIZE_MAX : strtoull(length.c_str(), nullptr, 10);
+    body->clear();
+    std::vector<char> buffer(64 * 1024);
+    while (body->size() < expected) {
+      ssize_t received =
+          receive_some(&conn, buffer.data(),
+                       std::min(buffer.size(), expected - body->size()));
+      if (received <= 0) {
+        break;
+      }
+      body->append(buffer.data(), static_cast<size_t>(received));
+    }
+    if (!length.empty() && body->size() != expected) {
+      status = -1;
+    }
+  }
+  free_tls(&conn);
+  if (conn.connfd != LUPINE_INVALID_SOCKET) {
+    lupine_socket_close(conn.connfd);
+  }
+  return status;
 }
 
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {

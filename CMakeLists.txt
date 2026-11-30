@@ -406,6 +406,67 @@ if(LUPINE_BUILD_CUDA)
         endif()
     endif()
 
+    # The client loader: the libcuda.so.1 a program loads when its client
+    # comes from its server (client_loader.cpp). It forwards every function
+    # the client exports, through stubs generated from the built client.
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+       CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|aarch64|arm64)$")
+        enable_language(ASM)
+        find_package(Python3 REQUIRED COMPONENTS Interpreter)
+        if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64)$")
+            set(LUPINE_LOADER_ARCH x86_64)
+        else()
+            set(LUPINE_LOADER_ARCH aarch64)
+        endif()
+        set(LUPINE_LOADER_DIR ${CMAKE_CURRENT_BINARY_DIR}/client-loader)
+        add_custom_command(
+            OUTPUT ${LUPINE_LOADER_DIR}/cuda_stubs.S
+                   ${LUPINE_LOADER_DIR}/cuda_stubs.cpp
+                   ${LUPINE_LOADER_DIR}/cuda_loader.exports
+            COMMAND ${CMAKE_COMMAND} -E make_directory ${LUPINE_LOADER_DIR}
+            COMMAND ${Python3_EXECUTABLE}
+                    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/client_loader_stubs.py
+                    ${CMAKE_NM} $<TARGET_FILE:lupine_cuda_client>
+                    ${LUPINE_LOADER_ARCH}
+                    ${LUPINE_LOADER_DIR}/cuda_stubs.S
+                    ${LUPINE_LOADER_DIR}/cuda_stubs.cpp
+                    ${LUPINE_LOADER_DIR}/cuda_loader.exports
+            DEPENDS lupine_cuda_client
+                    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/client_loader_stubs.py
+            COMMENT "Generating the client loader's stubs"
+            VERBATIM)
+        add_library(lupine_cuda_loader SHARED
+            ${CMAKE_CURRENT_SOURCE_DIR}/client_loader.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/client_loader_bundle.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/puff/puff.c
+            ${LUPINE_LOADER_DIR}/cuda_stubs.S
+            ${LUPINE_LOADER_DIR}/cuda_stubs.cpp)
+        target_include_directories(lupine_cuda_loader PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/third_party/puff)
+        target_link_libraries(lupine_cuda_loader PRIVATE
+            lupine_client_transport Threads::Threads ${CMAKE_DL_LIBS})
+        set_target_properties(lupine_cuda_loader PROPERTIES
+            OUTPUT_NAME cuda
+            VERSION 1
+            SOVERSION 1
+            LIBRARY_OUTPUT_DIRECTORY ${LUPINE_LOADER_DIR}
+            C_VISIBILITY_PRESET hidden
+            CXX_VISIBILITY_PRESET hidden
+            POSITION_INDEPENDENT_CODE ON
+            LINK_DEPENDS ${LUPINE_LOADER_DIR}/cuda_loader.exports)
+        target_link_options(lupine_cuda_loader PRIVATE
+            "LINKER:--version-script=${LUPINE_LOADER_DIR}/cuda_loader.exports")
+        lupine_manylinux_client(lupine_cuda_loader)
+        if(BUILD_TESTING)
+            add_test(NAME client_loader_test
+                COMMAND ${Python3_EXECUTABLE}
+                        ${CMAKE_CURRENT_SOURCE_DIR}/test/client_loader_test.py
+                        $<TARGET_FILE:lupine_cuda_loader>
+                        $<TARGET_FILE:lupine_cuda_client>)
+        endif()
+    endif()
+
     # nccl.h and nvshmem_host.h include NVIDIA's cuda_runtime.h.
     add_library(lupine_cuda_runtime_headers INTERFACE)
     target_include_directories(lupine_cuda_runtime_headers INTERFACE
