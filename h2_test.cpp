@@ -483,7 +483,7 @@ void test_client_request_scheme(bool tls) {
         std::launch::async, [&] { return SSL_accept(server_tls.get()); });
     require(SSL_connect(client_tls.get()) == 1 && accepted.get() == 1,
             "TLS handshake");
-    pair.client.tls_session = client_tls.get();
+    pair.client.tls = lupine_openssl_tls(client_tls.get(), false);
     server_session = server_tls.get();
   }
 #else

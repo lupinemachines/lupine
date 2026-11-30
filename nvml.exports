@@ -1,6 +1,7 @@
 {
     global:
         nvml*;
+        lupine_client_adopt_connection_v1;
     local:
         *;
 };

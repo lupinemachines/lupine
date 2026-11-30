@@ -1,6 +1,7 @@
 #ifndef LUPINE_TRANSPORT_H
 #define LUPINE_TRANSPORT_H
 
+#include "bootstrap.h"
 #include "rpc.h"
 
 #include <string>
@@ -66,13 +67,20 @@ lupine_client_transport_open(const lupine_client_transport_config &config,
 // entry, else the connection library's. False when there is none.
 LUPINE_TRANSPORT_INTERNAL bool
 lupine_client_transport_server(std::string *server);
-// Sends one HTTP/1.1 GET for path to that server, dialed as the client dials
-// it: through the connection library's CONNECT when one is set, naming the
-// connection's workload ID. headers are complete header lines. Returns the
-// response's status, or -1 when none came, with its head and body.
-LUPINE_TRANSPORT_INTERNAL int
-lupine_client_transport_fetch(const char *path, const std::string &headers,
-                              std::string *head, std::string *body);
+// Sends a client loader's bootstrap request (bootstrap.h), a GET of path with
+// headers, to that server, on a connection dialed as the client dials it:
+// through the connection library's CONNECT when one is set, naming the
+// connection's workload ID. Returns the response's status, or -1 when none
+// came, with its headers and body. After a response the connection stays
+// open, in connection, for the client the loader loads to adopt; its server
+// string is server's.
+LUPINE_TRANSPORT_INTERNAL int lupine_client_transport_bootstrap(
+    const std::string &path, const lupine_bootstrap_headers &headers,
+    lupine_bootstrap_headers *response, std::string *body,
+    lupine_client_connection_v1 *connection, std::string *server);
+// Closes a connection lupine_client_transport_bootstrap left open.
+LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close_bootstrap(
+    const lupine_client_connection_v1 &connection);
 LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close();
 LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_close_connection(conn_t *conn);

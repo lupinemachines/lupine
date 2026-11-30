@@ -1,11 +1,13 @@
 // Protocol dispatch for the server's single listening port. Lupine clients
 // speak prior-knowledge HTTP/2 and always open with the fixed 24-byte client
 // preface, so the first bytes of a connection identify the protocol without
-// consuming anything. Everything else on the port is treated as one plain
-// HTTP/1.x request so that curl, load balancer health checks, and future
-// HTTP/1.1-only consumers such as Prometheus can share the RPC port. The
-// RPC/non-RPC split is decided by the request route, not the HTTP version:
-// this file only detects the framing.
+// consuming anything. The SETTINGS frame after the preface says whether the
+// connection is a client loader's bootstrap connection (bootstrap.h), which is
+// answered here before the connection starts over as an RPC session. Everything
+// else on the port is treated as one plain HTTP/1.x request so that curl, load
+// balancer health checks, and future HTTP/1.1-only consumers such as Prometheus
+// can share the RPC port. The RPC/non-RPC split is decided by the request
+// route, not the HTTP version: this file only detects the framing.
 //
 // Protocol detection blocks until enough bytes arrive to classify the
 // connection. Once classified as HTTP/1.x, reads and writes use a short
@@ -21,6 +23,7 @@
 #include <utility>
 #include <vector>
 
+#include "bootstrap.h"
 #include "client_bundle.h"
 #include "lupine_log.h"
 
@@ -269,6 +272,37 @@ int serve_http1(lupine_socket_t fd, const rpc_http2_server_metadata *metadata,
 
 } // namespace
 
+namespace {
+
+// Waits for the client's first SETTINGS frame, which follows its preface, and
+// serves a bootstrap connection that it asks for.
+int dispatch_http2(lupine_socket_t connfd,
+                   const rpc_http2_server_metadata *metadata) {
+  // The preface, a frame header, and a frame no longer than the default
+  // SETTINGS_MAX_FRAME_SIZE.
+  std::vector<unsigned char> data(kH2PrefaceLength + 9 + 16384);
+  for (;;) {
+    ssize_t received = peek_bytes(connfd, data.data(), data.size());
+    if (received < 0 && lupine_socket_error_is_intr()) {
+      continue;
+    }
+    if (received <= 0) {
+      return -1;
+    }
+    int bootstrap =
+        lupine_bootstrap_check(data.data(), static_cast<size_t>(received));
+    if (bootstrap == 0) {
+      return 0;
+    }
+    if (bootstrap > 0) {
+      return lupine_bootstrap_serve(connfd, metadata);
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+} // namespace
+
 int lupine_h2_preface_check(const unsigned char *data, size_t len) {
   size_t compare = len < kH2PrefaceLength ? len : kH2PrefaceLength;
   if (memcmp(data, kH2Preface, compare) != 0) {
@@ -291,7 +325,7 @@ int lupine_connection_dispatch(lupine_socket_t connfd,
     }
     int verdict = lupine_h2_preface_check(data, static_cast<size_t>(received));
     if (verdict > 0) {
-      return 0;
+      return dispatch_http2(connfd, metadata);
     }
     if (verdict < 0) {
       return serve_http1(connfd, metadata, metrics);

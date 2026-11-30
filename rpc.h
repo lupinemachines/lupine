@@ -1,6 +1,7 @@
 #ifndef RPC_H
 #define RPC_H
 
+#include "client_connection.h"
 #include "lupine_platform.h"
 #include <chrono>
 #include <cstddef>
@@ -213,6 +214,28 @@ struct rpc_write_builder {
   size_t write_copy_offset;
 };
 
+// A connection's TLS: the client's own, or one a client loader handed over
+// (client_connection.h), run by whichever TLS library holds the session. read
+// and write return as that header's do. Empty for a plaintext connection.
+struct lupine_tls {
+  void *session = nullptr;
+  long (*read)(void *session, void *buffer, size_t size) = nullptr;
+  long (*write)(void *session, const void *data, size_t size) = nullptr;
+  void (*release)(void *session) = nullptr;
+};
+
+inline void lupine_tls_release(lupine_tls *tls) {
+  if (tls->release != nullptr) {
+    tls->release(tls->session);
+  }
+  *tls = {};
+}
+
+#ifdef LUPINE_TLS_OPENSSL
+// TLS run by this build's OpenSSL on an SSL*, which release frees when owned.
+lupine_tls lupine_openssl_tls(void *ssl, bool owned);
+#endif
+
 struct conn_t : rpc_write_builder {
   lupine_socket_t connfd;
 
@@ -245,7 +268,7 @@ struct conn_t : rpc_write_builder {
   int logical_index;
   int closed;
   void *http2;
-  void *tls_session; // SSL* for https:// client connections; otherwise null.
+  lupine_tls tls; // An https:// client connection's; otherwise empty.
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;
   // The backend's pushed device-to-host delivery state, created on first use.

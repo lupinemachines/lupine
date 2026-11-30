@@ -130,7 +130,7 @@ struct h2_stream {
 
 struct h2_transport {
   lupine_socket_t netfd = LUPINE_INVALID_SOCKET;
-  void *tls = nullptr; // Borrowed SSL* (owned by conn_t).
+  const lupine_tls *tls = nullptr; // Borrowed from conn_t; null for plaintext.
   bool server = false;
   h2_encoding send_encoding = h2_encoding::zstd;
   bool request_received = false;
@@ -188,8 +188,8 @@ struct h2_transport {
   bool read_stop = false;
   bool checkpoint_pending = false;
   std::atomic<bool> requests_paused{false};
-  // OpenSSL does not allow concurrent calls on one SSL object, and the reader
-  // and writer threads share the connection's. Every SSL call holds tls_mutex;
+  // TLS libraries do not allow concurrent calls on one session, and the reader
+  // and writer threads share the connection's. Every TLS call holds tls_mutex;
   // see h2_own_tls_socket.
   pthread_mutex_t tls_mutex = PTHREAD_MUTEX_INITIALIZER;
   // Set by rpc_http2_shutdown. A reader waiting for TLS input checks it
@@ -314,8 +314,43 @@ void h2_queue_output(h2_transport *transport, const struct iovec *iov,
 }
 
 #ifdef LUPINE_TLS_OPENSSL
+long h2_openssl_result(SSL *ssl, int result) {
+  if (result > 0) {
+    return result;
+  }
+  switch (SSL_get_error(ssl, result)) {
+  case SSL_ERROR_WANT_READ:
+    return LUPINE_IO_WANT_READ;
+  case SSL_ERROR_WANT_WRITE:
+    return LUPINE_IO_WANT_WRITE;
+  case SSL_ERROR_ZERO_RETURN:
+    return 0;
+  default:
+    return LUPINE_IO_FAILED;
+  }
+}
+
+long h2_openssl_read(void *session, void *buffer, size_t size) {
+  SSL *ssl = static_cast<SSL *>(session);
+  return h2_openssl_result(
+      ssl,
+      SSL_read(ssl, buffer,
+               static_cast<int>(std::min(size, static_cast<size_t>(INT_MAX)))));
+}
+
+long h2_openssl_write(void *session, const void *data, size_t size) {
+  SSL *ssl = static_cast<SSL *>(session);
+  return h2_openssl_result(
+      ssl, SSL_write(
+               ssl, data,
+               static_cast<int>(std::min(size, static_cast<size_t>(INT_MAX)))));
+}
+
+void h2_openssl_free(void *session) { SSL_free(static_cast<SSL *>(session)); }
+#endif
+
 // Waits up to 100 ms for the socket to become readable or writable. Returns
-// false only when polling fails; the caller retries its SSL call either way.
+// false only when polling fails; the caller retries its TLS call either way.
 bool h2_wait_socket(lupine_socket_t socket, bool writable) {
 #ifdef _WIN32
   WSAPOLLFD descriptor = {};
@@ -349,37 +384,29 @@ void h2_own_tls_socket(h2_transport *transport, bool owned) {
   }
 #endif
 }
-#else
-void h2_own_tls_socket(h2_transport *, bool) {}
-#endif
 
 int h2_write_socket(h2_transport *transport, const unsigned char *data,
                     size_t size) {
   while (size > 0) {
     ssize_t n;
-#ifdef LUPINE_TLS_OPENSSL
     if (transport->tls != nullptr) {
-      SSL *ssl = static_cast<SSL *>(transport->tls);
-      int want = static_cast<int>(std::min(size, static_cast<size_t>(INT_MAX)));
-      int r;
+      const lupine_tls *tls = transport->tls;
+      long r;
       for (;;) {
         pthread_mutex_lock(&transport->tls_mutex);
-        r = SSL_write(ssl, data, want);
-        int err = r > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, r);
+        r = tls->write(tls->session, data, size);
         pthread_mutex_unlock(&transport->tls_mutex);
         if (r > 0) {
           break;
         }
-        // A retried SSL_write must pass the same buffer and length.
-        if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
-            !h2_wait_socket(transport->netfd, err == SSL_ERROR_WANT_WRITE)) {
+        // A retried TLS write must pass the same buffer and length.
+        if ((r != LUPINE_IO_WANT_READ && r != LUPINE_IO_WANT_WRITE) ||
+            !h2_wait_socket(transport->netfd, r == LUPINE_IO_WANT_WRITE)) {
           return -1;
         }
       }
       n = r;
-    } else
-#endif
-    {
+    } else {
       struct iovec iov = {const_cast<unsigned char *>(data), size};
       n = lupine_socket_sendv(transport->netfd, &iov, 1);
       if (n < 0) {
@@ -547,7 +574,7 @@ nghttp2_nv h2_nv(const char *name, const char *value) {
 // https:// LUPINE_SERVER entry sends "https". TLS-terminating proxies in front
 // of the server can reject or misroute a plaintext scheme on a TLS connection.
 const char *h2_request_scheme(const conn_t *conn) {
-  return conn->tls_session != nullptr ? "https" : "http";
+  return conn->tls.session != nullptr ? "https" : "http";
 }
 
 constexpr char kLupineCudaVersionHeader[] = "x-lupine-cuda-version";
@@ -1377,25 +1404,22 @@ void *h2_heartbeat_main(void *arg) {
 
 ssize_t h2_read_socket(h2_transport *transport, unsigned char *buffer,
                        size_t size) {
-#ifdef LUPINE_TLS_OPENSSL
   if (transport->tls != nullptr) {
-    SSL *ssl = static_cast<SSL *>(transport->tls);
+    const lupine_tls *tls = transport->tls;
     for (;;) {
       pthread_mutex_lock(&transport->tls_mutex);
-      int r = SSL_read(ssl, buffer, static_cast<int>(size));
-      int err = r > 0 ? SSL_ERROR_NONE : SSL_get_error(ssl, r);
+      long r = tls->read(tls->session, buffer, size);
       pthread_mutex_unlock(&transport->tls_mutex);
       if (r > 0) {
         return r;
       }
-      if ((err != SSL_ERROR_WANT_READ && err != SSL_ERROR_WANT_WRITE) ||
-          !h2_wait_socket(transport->netfd, err == SSL_ERROR_WANT_WRITE) ||
+      if ((r != LUPINE_IO_WANT_READ && r != LUPINE_IO_WANT_WRITE) ||
+          !h2_wait_socket(transport->netfd, r == LUPINE_IO_WANT_WRITE) ||
           transport->tls_read_stop.load(std::memory_order_acquire)) {
         return -1;
       }
     }
   }
-#endif
   ssize_t n;
   do {
     n = lupine_socket_recv(transport->netfd, buffer, size);
@@ -1560,7 +1584,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   auto *transport = new h2_transport();
   transport->netfd = conn->connfd;
   transport->conn = conn;
-  transport->tls = conn->tls_session;
+  transport->tls = conn->tls.session != nullptr ? &conn->tls : nullptr;
   transport->server = server;
   const char *compression = getenv("LUPINE_COMPRESSION");
   if (!server && compression != nullptr && strcmp(compression, "none") == 0) {
@@ -1674,6 +1698,17 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 }
 
 } // namespace
+
+#ifdef LUPINE_TLS_OPENSSL
+lupine_tls lupine_openssl_tls(void *ssl, bool owned) {
+  lupine_tls tls;
+  tls.session = ssl;
+  tls.read = h2_openssl_read;
+  tls.write = h2_openssl_write;
+  tls.release = owned ? h2_openssl_free : nullptr;
+  return tls;
+}
+#endif
 
 int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
                           size_t size, size_t *ahead) {

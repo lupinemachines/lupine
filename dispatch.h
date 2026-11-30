@@ -14,9 +14,12 @@
 int lupine_h2_preface_check(const unsigned char *data, size_t len);
 
 // Decides what protocol an accepted connection speaks before any RPC state
-// exists. The socket is only peeked at: an HTTP/2 preface leaves every byte
-// in place for the nghttp2 session and returns 0. Anything else is answered
-// as a single HTTP/1.x request and returns 1 with the connection fully served.
+// exists. The socket is only peeked at: an HTTP/2 preface and SETTINGS frame
+// leave every byte in place for the nghttp2 session and return 0. A client
+// loader's bootstrap connection (bootstrap.h) is answered first, and returns
+// 0 with its fresh preface unread once it starts over. Anything else is
+// answered as a single HTTP/1.x request and returns 1 with the connection
+// fully served.
 // HTTP/1.x reads and writes use a short deadline. Returns -1 when the peer
 // disconnects before the protocol is decidable or the socket fails; the caller
 // closes the socket for every nonzero result.

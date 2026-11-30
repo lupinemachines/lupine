@@ -1,8 +1,9 @@
-// The client loader's bundle: fetched from the server the client connects
-// to, checked against its strong ETag and its manifest's file hashes, and kept
-// in the cache the Python client keeps (python/lupine/_bundles.py): one
-// directory per bundle under clients/, and a selector per server and platform
-// naming the bundle last served, so an unchanged one costs a 304.
+// The client loader's bundle: fetched on a bootstrap connection to the server
+// the client connects to (bootstrap.h), checked against its strong ETag and
+// its manifest's file hashes, and kept in the cache the Python client keeps
+// (python/lupine/_bundles.py): one directory per bundle under clients/, and a
+// selector per server and platform naming the bundle last served, so an
+// unchanged one costs a 304. The CUDA and NVML loaders share the bundle.
 
 #include "client_loader.h"
 #include "transport.h"
@@ -13,7 +14,6 @@ extern "C" {
 }
 
 #include <algorithm>
-#include <cctype>
 #include <cerrno>
 #include <cstdint>
 #include <cstdio>
@@ -37,7 +37,6 @@ constexpr char kPlatform[] = "linux/arm64";
 #error "the client loader is built for Linux amd64 and arm64"
 #endif
 constexpr char kBundlePath[] = "/.well-known/lupine/client/v1/";
-constexpr char kClient[] = "libcuda.so.1";
 
 std::string sha256_hex(const std::string &data) {
   unsigned char digest[EVP_MAX_MD_SIZE];
@@ -143,18 +142,15 @@ std::string trim(std::string value) {
   return value;
 }
 
-// A response head's field, by its lowercase name.
-std::string head_field(const std::string &head, const char *name) {
-  std::string lower = head;
-  std::transform(lower.begin(), lower.end(), lower.begin(),
-                 [](unsigned char c) { return std::tolower(c); });
-  const std::string key = std::string("\r\n") + name + ":";
-  size_t begin = lower.find(key);
-  if (begin == std::string::npos) {
-    return {};
+// A response's field, by its lowercase name.
+std::string response_field(const lupine_bootstrap_headers &response,
+                           const char *name) {
+  for (const auto &field : response) {
+    if (field.first == name) {
+      return field.second;
+    }
   }
-  begin += key.size();
-  return trim(head.substr(begin, head.find("\r\n", begin) - begin));
+  return {};
 }
 
 // The quoted string after "key": in json's [begin, end), or empty.
@@ -224,7 +220,7 @@ bool parse_manifest(const std::string &json, std::vector<bundle_file> *files) {
 }
 
 // Whether directory holds the bundle etag names, every file as its manifest
-// hashes it, the client among them.
+// hashes it.
 bool valid_directory(const std::string &directory, const std::string &etag) {
   std::string stored, manifest, contents;
   std::vector<bundle_file> files;
@@ -233,15 +229,24 @@ bool valid_directory(const std::string &directory, const std::string &etag) {
       !parse_manifest(manifest, &files)) {
     return false;
   }
-  bool has_client = false;
   for (const bundle_file &file : files) {
     if (!read_file(directory + "/" + file.path, &contents) ||
         sha256_hex(contents) != file.sha256) {
       return false;
     }
-    has_client = has_client || file.path == kClient;
   }
-  return has_client;
+  return !files.empty();
+}
+
+// Whether a valid bundle's manifest lists file.
+bool lists(const std::string &directory, const char *file) {
+  std::string manifest;
+  std::vector<bundle_file> files;
+  return read_file(directory + "/manifest.json", &manifest) &&
+         parse_manifest(manifest, &files) &&
+         std::any_of(
+             files.begin(), files.end(),
+             [&](const bundle_file &listed) { return listed.path == file; });
 }
 
 uint32_t le32(const std::string &data, size_t at) {
@@ -381,10 +386,12 @@ void write_selector(const std::string &path, const std::string &etag) {
 
 const char *lupine_loader_platform() { return kPlatform; }
 
-bool lupine_loader_fetch_bundle(std::string *directory, std::string *etag,
-                                std::string *error) {
-  std::string server;
-  if (!lupine_client_transport_server(&server)) {
+bool lupine_loader_fetch_bundle(const char *file, std::string *directory,
+                                std::string *etag,
+                                lupine_client_connection_v1 *connection,
+                                std::string *server, std::string *error) {
+  std::string first;
+  if (!lupine_client_transport_server(&first)) {
     *error = "no server: set LUPINE_SERVER, or a LUPINE_CONNECTION_LIBRARY "
              "that names one";
     return false;
@@ -392,36 +399,45 @@ bool lupine_loader_fetch_bundle(std::string *directory, std::string *etag,
   const std::string cache = cache_root();
   const std::string selector =
       cache + "/selectors/" +
-      sha256_hex(server + std::string(1, '\0') + kPlatform);
+      sha256_hex(first + std::string(1, '\0') + kPlatform);
   std::string previous;
   read_file(selector, &previous);
   previous = trim(previous);
-  std::string headers =
-      "Accept: application/vnd.lupine.client-bundle.v1+zip\r\n";
+  lupine_bootstrap_headers headers = {
+      {"accept", "application/vnd.lupine.client-bundle.v1+zip"}};
   if (!etag_digest(previous).empty() &&
       valid_directory(cache + "/clients/" + etag_digest(previous), previous)) {
-    headers += "If-None-Match: " + previous + "\r\n";
+    headers.emplace_back("if-none-match", previous);
   } else {
     previous.clear();
   }
-  std::string head, body;
-  const int status = lupine_client_transport_fetch(
-      (std::string(kBundlePath) + kPlatform).c_str(), headers, &head, &body);
+  lupine_bootstrap_headers response;
+  std::string body;
+  const int status = lupine_client_transport_bootstrap(
+      std::string(kBundlePath) + kPlatform, headers, &response, &body,
+      connection, server);
+  bool fetched = false;
   if (status == 304 && !previous.empty()) {
     *directory = cache + "/clients/" + etag_digest(previous);
     *etag = previous;
-    return true;
+    fetched = true;
+  } else if (status == 200) {
+    *etag = response_field(response, "etag");
+    fetched = install(cache, body, *etag, directory, error);
+    if (fetched) {
+      write_selector(selector, *etag);
+    }
+  } else {
+    *error = status < 0 ? "no response from " + first
+                        : first + " answered " + std::to_string(status);
   }
-  if (status != 200) {
-    *error = status < 0
-                 ? "no response from " + server
-                 : server + " answered " + head.substr(0, head.find('\r'));
-    return false;
+  if (fetched && !lists(*directory, file)) {
+    *error = "the client bundle has no " + std::string(file);
+    fetched = false;
   }
-  *etag = head_field(head, "etag");
-  if (!install(cache, body, *etag, directory, error)) {
-    return false;
+  if (!fetched && status >= 0) {
+    lupine_client_transport_close_bootstrap(*connection);
+    connection->fd = -1;
   }
-  write_selector(selector, *etag);
-  return true;
+  return fetched;
 }

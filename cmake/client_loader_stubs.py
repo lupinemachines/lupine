@@ -15,12 +15,14 @@ import sys
 
 nm, client, arch, stubs_path, tables_path, exports_path = sys.argv[1:7]
 
-# Functions the loader implements itself.
+# Functions the loader implements itself, where its client exports them.
 OWN = {
     "dlsym",
     "open", "open64", "openat", "openat64",
     "__open_2", "__open64_2", "__openat_2", "__openat64_2",
 }
+# The client's own entry points the loader calls rather than forwards.
+NOT_FORWARDED = {"lupine_client_adopt_connection_v1"}
 # libc calls the client interposes: they go to libc until the client is
 # loaded, and never load it themselves.
 PASSTHROUGH = {
@@ -31,16 +33,15 @@ PASSTHROUGH = {
 listing = subprocess.run(
     [nm, "-D", "--defined-only", client], check=True, capture_output=True, text=True
 ).stdout
-names = sorted(
-    {
-        fields[2]
-        for fields in (line.split() for line in listing.splitlines())
-        if len(fields) == 3 and fields[1] == "T"
-    }
-    - OWN
-)
-if not any(name.startswith("cu") for name in names):
-    sys.exit(f"{client} exports no driver functions")
+exported = {
+    fields[2]
+    for fields in (line.split() for line in listing.splitlines())
+    if len(fields) == 3 and fields[1] == "T"
+}
+own = OWN & exported
+names = sorted(exported - own - NOT_FORWARDED)
+if not names:
+    sys.exit(f"{client} exports no functions")
 
 X86_64_LAZY = """\
 	.p2align 4
@@ -185,6 +186,6 @@ with open(tables_path, "w", newline="\n") as tables:
 
 with open(exports_path, "w", newline="\n") as exports:
     exports.write("{\n  global:\n")
-    for name in sorted(set(names) | OWN):
+    for name in sorted(set(names) | own):
         exports.write(f"    {name};\n")
     exports.write("  local:\n    *;\n};\n")

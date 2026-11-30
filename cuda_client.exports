@@ -11,6 +11,7 @@
     lupine_local_device_for_remote;
     lupine_note_deviceptr_allocation;
     lupine_forget_deviceptr_owner;
+    lupine_client_adopt_connection_v1;
   local:
     *;
 };

@@ -1,4 +1,5 @@
 #include "transport.h"
+#include "bootstrap.h"
 #include "process_handoff.h"
 
 #include "lupine_log.h"
@@ -9,8 +10,6 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
-#include <cstdint>
-#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
@@ -45,6 +44,20 @@ struct client_transport_state {
   std::atomic<unsigned int> count{0};
   std::atomic<bool> shutting_down{false};
 };
+
+// A connection a client loader handed over (client_connection.h), until this
+// client's first connection to the server it reaches takes it.
+struct adoptable_connection {
+  pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+  std::string server;
+  lupine_socket_t fd = LUPINE_INVALID_SOCKET;
+  lupine_tls tls;
+};
+
+adoptable_connection &adoptable() {
+  static adoptable_connection connection;
+  return connection;
+}
 
 client_transport_state &transport() {
   static auto *state = new client_transport_state;
@@ -270,7 +283,7 @@ int initialize_tls(conn_t *conn, const lupine_client_endpoint &endpoint) {
       SSL_set1_host(session, endpoint.host.c_str()) == 1 &&
       SSL_set_fd(session, static_cast<int>(conn->connfd)) == 1 &&
       SSL_connect(session) == 1) {
-    conn->tls_session = session;
+    conn->tls = lupine_openssl_tls(session, true);
     return 0;
   }
   if (session != nullptr) {
@@ -286,29 +299,17 @@ int initialize_tls(conn_t *conn, const lupine_client_endpoint &endpoint) {
   return -1;
 }
 
-void free_tls(conn_t *conn) {
-#ifdef LUPINE_TLS_OPENSSL
-  if (conn->tls_session != nullptr) {
-    SSL_free(static_cast<SSL *>(conn->tls_session));
-    conn->tls_session = nullptr;
-  }
-#else
-  (void)conn;
-#endif
-}
+void free_tls(conn_t *conn) { lupine_tls_release(&conn->tls); }
 
 // Writes all of data to the connection, through its TLS session if any.
 bool send_all(conn_t *conn, std::string data) {
   size_t offset = 0;
   while (offset < data.size()) {
     ssize_t written;
-#ifdef LUPINE_TLS_OPENSSL
-    if (conn->tls_session != nullptr) {
-      written = SSL_write(static_cast<SSL *>(conn->tls_session),
-                          data.data() + offset, data.size() - offset);
-    } else
-#endif
-    {
+    if (conn->tls.session != nullptr) {
+      written = conn->tls.write(conn->tls.session, data.data() + offset,
+                                data.size() - offset);
+    } else {
       struct iovec chunk = {data.data() + offset, data.size() - offset};
       written = lupine_socket_sendv(conn->connfd, &chunk, 1);
     }
@@ -321,12 +322,9 @@ bool send_all(conn_t *conn, std::string data) {
 }
 
 ssize_t receive_some(conn_t *conn, char *buffer, size_t size) {
-#ifdef LUPINE_TLS_OPENSSL
-  if (conn->tls_session != nullptr) {
-    return SSL_read(static_cast<SSL *>(conn->tls_session), buffer,
-                    static_cast<int>(size));
+  if (conn->tls.session != nullptr) {
+    return conn->tls.read(conn->tls.session, buffer, size);
   }
-#endif
   return lupine_socket_recv(conn->connfd, buffer, size);
 }
 
@@ -542,6 +540,26 @@ void reset_connection(conn_t *conn) {
   conn->connfd = LUPINE_INVALID_SOCKET;
 }
 
+bool adopt_connection(const lupine_client_endpoint &endpoint, conn_t *dialed) {
+  adoptable_connection &handed = adoptable();
+  pthread_mutex_lock(&handed.mutex);
+  bool taken =
+      handed.fd != LUPINE_INVALID_SOCKET && handed.server == endpoint.entry;
+  if (taken) {
+    dialed->connfd = handed.fd;
+    dialed->tls = handed.tls;
+    handed.fd = LUPINE_INVALID_SOCKET;
+    handed.tls = {};
+  }
+  pthread_mutex_unlock(&handed.mutex);
+  if (taken) {
+    LUPINE_LOG_DEBUG("Connecting to " << endpoint.label
+                                      << " on the connection the client was "
+                                         "fetched on");
+  }
+  return taken;
+}
+
 void *dispatch_connection(void *argument) {
   auto *conn = static_cast<conn_t *>(argument);
   auto &state = transport();
@@ -571,16 +589,22 @@ int connect_endpoint(client_transport_state &state,
           ? kBoundedRetryCount
           : 0;
   conn_t dialed = {};
-  if (!open_connection(&dialed, endpoint, retries, nullptr)) {
+  // The server that served a loaded client serves its calls on the
+  // connection the client was fetched on.
+  bool adopted = adopt_connection(endpoint, &dialed);
+  if (!adopted && !open_connection(&dialed, endpoint, retries, nullptr)) {
     LUPINE_LOG_ERROR("Connecting to " << endpoint.host << " port "
                                       << endpoint.port << " failed");
     return -1;
   }
-  rpc_conn_init(conn, dialed.connfd, 0);
-  conn->tls_session = dialed.tls_session;
-  conn->workload_id = endpoint.workload_id;
-  conn->logical_index = static_cast<int>(index);
-  conn->w_offset = state.config.w_offset;
+  auto attach = [&] {
+    rpc_conn_init(conn, dialed.connfd, 0);
+    conn->tls = dialed.tls;
+    conn->workload_id = endpoint.workload_id;
+    conn->logical_index = static_cast<int>(index);
+    conn->w_offset = state.config.w_offset;
+  };
+  attach();
   bool first_handshake = true;
   for (;;) {
     unsigned int slot = min_slot;
@@ -627,6 +651,27 @@ int connect_endpoint(client_transport_state &state,
         min_slot = slot + 1;
         continue;
       }
+    }
+    if (http2_result < 0 && adopted) {
+      // Dialed afresh, the server is the one any connection reaches, and the
+      // handshake's bundle assertion refuses a mismatched client.
+      LUPINE_LOG_DEBUG("The HTTP/2 handshake with "
+                       << endpoint.host << " port " << endpoint.port
+                       << " failed on the connection the client was fetched "
+                          "on; dialing again");
+      reset_connection(conn);
+      adopted = false;
+      dialed = {};
+      if (!open_connection(&dialed, endpoint, retries, nullptr)) {
+        LUPINE_LOG_ERROR("Connecting to " << endpoint.host << " port "
+                                          << endpoint.port << " failed");
+        return -1;
+      }
+      attach();
+      window = lupine_va_local_window();
+      min_slot = 0;
+      first_handshake = true;
+      continue;
     }
     if (http2_result < 0) {
       LUPINE_LOG_ERROR("Completing the HTTP/2 handshake with "
@@ -872,8 +917,12 @@ bool lupine_client_transport_server(std::string *server) {
   return true;
 }
 
-int lupine_client_transport_fetch(const char *path, const std::string &headers,
-                                  std::string *head, std::string *body) {
+int lupine_client_transport_bootstrap(const std::string &path,
+                                      const lupine_bootstrap_headers &headers,
+                                      lupine_bootstrap_headers *response,
+                                      std::string *body,
+                                      lupine_client_connection_v1 *connection,
+                                      std::string *server) {
   lupine_client_endpoint endpoint;
   if (!first_endpoint(&endpoint)) {
     return -1;
@@ -887,41 +936,65 @@ int lupine_client_transport_fetch(const char *path, const std::string &headers,
                                      ? endpoint.host
                                      : "[" + endpoint.host + "]") +
                                 ":" + endpoint.port;
-  std::string request = std::string("GET ") + path +
-                        " HTTP/1.1\r\nHost: " + authority +
-                        "\r\nConnection: close\r\n";
+  lupine_bootstrap_headers request = headers;
   if (!endpoint.workload_id.empty()) {
-    request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
+    request.emplace_back("x-lupine-workload-id", endpoint.workload_id);
   }
   int status = -1;
-  if (send_all(&conn, request + headers + "\r\n") &&
-      receive_head(&conn, head) &&
-      sscanf(head->c_str(), "HTTP/%*d.%*d %d", &status) == 1) {
-    // To its length when it gives one, else to the connection's close.
-    const std::string length = head_field(*head, "content-length");
-    const size_t expected =
-        length.empty() ? SIZE_MAX : strtoull(length.c_str(), nullptr, 10);
-    body->clear();
-    std::vector<char> buffer(64 * 1024);
-    while (body->size() < expected) {
-      ssize_t received =
-          receive_some(&conn, buffer.data(),
-                       std::min(buffer.size(), expected - body->size()));
-      if (received <= 0) {
-        break;
-      }
-      body->append(buffer.data(), static_cast<size_t>(received));
-    }
-    if (!length.empty() && body->size() != expected) {
-      status = -1;
-    }
-  }
-  free_tls(&conn);
-  if (conn.connfd != LUPINE_INVALID_SOCKET) {
+  if (!lupine_bootstrap_fetch(&conn, authority, path, request, &status,
+                              response, body)) {
+    free_tls(&conn);
     lupine_socket_close(conn.connfd);
+    return -1;
   }
+  *server = endpoint.entry;
+  *connection = {};
+  connection->fd = conn.connfd;
+  connection->server = server->c_str();
+  connection->stream = conn.tls.session;
+  connection->read = conn.tls.read;
+  connection->write = conn.tls.write;
+  connection->release = conn.tls.release;
   return status;
 }
+
+void lupine_client_transport_close_bootstrap(
+    const lupine_client_connection_v1 &connection) {
+  if (connection.release != nullptr) {
+    connection.release(connection.stream);
+  }
+  if (connection.fd >= 0) {
+    lupine_socket_close(connection.fd);
+  }
+}
+
+#if defined(__linux__)
+int lupine_client_adopt_connection_v1(
+    const lupine_client_connection_v1 *connection) {
+  if (connection == nullptr || connection->fd < 0 ||
+      connection->server == nullptr ||
+      (connection->read != nullptr &&
+       (connection->stream == nullptr || connection->write == nullptr))) {
+    return -1;
+  }
+  adoptable_connection &handed = adoptable();
+  pthread_mutex_lock(&handed.mutex);
+  bool vacant = handed.fd == LUPINE_INVALID_SOCKET;
+  if (vacant) {
+    handed.server = connection->server;
+    handed.fd = connection->fd;
+    handed.tls = {};
+    if (connection->read != nullptr) {
+      handed.tls.session = connection->stream;
+      handed.tls.read = connection->read;
+      handed.tls.write = connection->write;
+      handed.tls.release = connection->release;
+    }
+  }
+  pthread_mutex_unlock(&handed.mutex);
+  return vacant ? 0 : -1;
+}
+#endif
 
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {
   if (conn == nullptr || conn->logical_index < 0) {
