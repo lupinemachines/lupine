@@ -19,6 +19,12 @@ __attribute__((visibility("default"))) int lupine_client_connect_headers_v1(
     const char *server,
     void (*add)(void *request, const char *name, const char *value),
     void *request);
+
+// Optional. The workload ID the client's connections identify themselves
+// with, in place of LUPINE_WORKLOAD_ID's, or null to keep that. The string
+// stays the library's. A library implements at least one of these.
+__attribute__((visibility("default"))) const char *
+lupine_client_workload_id_v1(void);
 #endif
 
 #ifdef __cplusplus

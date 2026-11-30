@@ -410,7 +410,8 @@ int client_handler(lupine_socket_t connfd) {
   LUPINE_LOG_DEBUG("Client connected.");
 
 #ifdef LUPINE_BUILD_CUDA_BACKEND
-  if (!lupine_server_checkpoint_connection_ready(rpc_http2_session_id(&conn))) {
+  if (!lupine_server_checkpoint_connection_ready(
+          rpc_http2_workload_id(&conn))) {
     LUPINE_LOG_ERROR("Failed to restore connection checkpoint.");
     rpc_conn_destroy(&conn);
     return lupine_server_checkpoint_child_finish();

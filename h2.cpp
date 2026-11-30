@@ -188,7 +188,6 @@ struct h2_transport {
   bool read_stop = false;
   bool checkpoint_pending = false;
   std::atomic<bool> requests_paused{false};
-  bool socket_parked = false;
   // OpenSSL does not allow concurrent calls on one SSL object, and the reader
   // and writer threads share the connection's. Every SSL call holds tls_mutex;
   // see h2_own_tls_socket.
@@ -213,7 +212,7 @@ struct h2_transport {
   const lupine_client_bundle_registry *client_bundles = nullptr;
   std::string server_version;
   std::string server_bulk_token;
-  std::string session_id;
+  std::string workload_id;
   std::string peer_va_base;
   std::string peer_va_size;
   std::string local_va_base;
@@ -552,7 +551,7 @@ const char *h2_request_scheme(const conn_t *conn) {
 }
 
 constexpr char kLupineCudaVersionHeader[] = "x-lupine-cuda-version";
-constexpr char kLupineSessionHeader[] = "x-lupine-session";
+constexpr char kLupineWorkloadIdHeader[] = "x-lupine-workload-id";
 constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
@@ -677,11 +676,6 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     }
     if (command == 'P' && !transport->checkpoint_pending) {
       transport->checkpoint_pending = true;
-    } else if (command == 'C' && transport->checkpoint_pending) {
-      transport->socket_parked = true;
-    } else if (command == 'F' && transport->checkpoint_pending) {
-      // GPU work, including host callbacks, has finished. The client can now
-      // acknowledge the final socket barrier before the CPU image is taken.
     } else if (command == 'X' && transport->checkpoint_pending) {
       transport->checkpoint_pending = false;
       transport->writer_paused = false;
@@ -874,7 +868,7 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
       return 0;
     }
     h2_store_header(header, text,
-                    {{kLupineSessionHeader, &transport->session_id},
+                    {{kLupineWorkloadIdHeader, &transport->workload_id},
                      {kLupineClientEtagHeader, &transport->client_etag},
                      {kLupineClientPlatformHeader, &transport->client_platform},
                      {kLupineVaBaseHeader, &stream.requested_va_base},
@@ -1469,19 +1463,6 @@ void *h2_read_main(void *arg) {
                                       transport->freeze_checkpoint, true);
       transport->freeze_checkpoint.clear();
     }
-    // Retain the reader along with the HTTP/2 session. No I/O may use the
-    // old socket/TLS object while the checkpoint thread replaces it.
-    if (transport->socket_parked) {
-      pthread_cond_broadcast(&transport->session_progress);
-      while (transport->socket_parked && !transport->read_stop) {
-        pthread_cond_wait(&transport->session_progress,
-                          &transport->session_mutex);
-      }
-      if (transport->read_stop) {
-        pthread_mutex_unlock(&transport->session_mutex);
-        return nullptr;
-      }
-    }
     // Wake acceptors and flow-controlled writers after the complete batch
     // is applied and the mutex is available to them.
     pthread_mutex_unlock(&transport->session_mutex);
@@ -1521,12 +1502,10 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
     count += h2_encoding_headers(transport->send_encoding, &headers[count]);
     const char *client_etag = getenv("LUPINE_CLIENT_ETAG");
     const char *client_platform = getenv("LUPINE_CLIENT_PLATFORM");
-    const char *session_id = getenv("LUPINE_SESSION");
     transport->client_etag =
         client_etag == nullptr ? std::string() : client_etag;
     transport->client_platform =
         client_platform == nullptr ? std::string() : client_platform;
-    transport->session_id = session_id == nullptr ? std::string() : session_id;
     if (!transport->client_etag.empty()) {
       headers[count++] =
           h2_nv(kLupineClientEtagHeader, transport->client_etag.c_str());
@@ -1535,9 +1514,9 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
       headers[count++] = h2_nv(kLupineClientPlatformHeader,
                                transport->client_platform.c_str());
     }
-    if (!transport->session_id.empty()) {
+    if (!conn->workload_id.empty()) {
       headers[count++] =
-          h2_nv(kLupineSessionHeader, transport->session_id.c_str());
+          h2_nv(kLupineWorkloadIdHeader, conn->workload_id.c_str());
     }
     if (conn->va_size != 0) {
       transport->local_va_base = h2_hex(conn->va_base);
@@ -1808,7 +1787,7 @@ int rpc_http2_write_stream(conn_t *conn, int32_t stream_id,
   if (result == 0 && (transport->server || conn->write_awaited) &&
       transport->writer_sleeping && transport->outbound.empty() &&
       !transport->write_busy && !transport->writer_paused &&
-      transport->pause_after_bytes == 0 && !transport->socket_parked) {
+      transport->pause_after_bytes == 0) {
     result = h2_send_outbound_locked(transport);
   }
   bool pending = !transport->write_busy && (!transport->outbound.empty() ||
@@ -1942,13 +1921,13 @@ int32_t rpc_http2_accept_stream(conn_t *conn) {
   return stream_id;
 }
 
-const char *rpc_http2_session_id(conn_t *conn) {
+const char *rpc_http2_workload_id(conn_t *conn) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return nullptr;
   }
   auto *transport = static_cast<h2_transport *>(conn->http2);
-  return transport->session_id.empty() ? nullptr
-                                       : transport->session_id.c_str();
+  return transport->workload_id.empty() ? nullptr
+                                        : transport->workload_id.c_str();
 }
 
 void rpc_http2_response_wait_begin(conn_t *conn) {
@@ -2244,20 +2223,8 @@ int lupine_handoff_send_control(conn_t *conn, char command,
   if (result == 0 && !transport->transport_failed) {
     // Append after the normal session output. A control frame is outside the
     // stream/HPACK state, so it can also be sent by a restore supervisor.
-    h2_queue_process_control_locked(transport, command, checkpoint,
-                                    command == 'A');
-    if (command == 'A') {
-      // No more old-socket writes after acknowledging the barrier. Protocol
-      // output received meanwhile stays queued for the replacement socket.
-      while ((!transport->writer_paused || transport->write_busy ||
-              transport->pause_after_bytes != 0) &&
-             !transport->write_failed) {
-        pthread_cond_wait(&transport->outbound_progress,
-                          &transport->session_mutex);
-      }
-    } else {
-      h2_drain_output_locked(transport);
-    }
+    h2_queue_process_control_locked(transport, command, checkpoint, false);
+    h2_drain_output_locked(transport);
   } else {
     result = -1;
   }
@@ -2287,40 +2254,6 @@ int lupine_handoff_receive_control(conn_t *conn, char *command,
   return result;
 }
 
-int lupine_handoff_park_socket(conn_t *conn) {
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
-  while ((!transport->socket_parked || transport->write_busy) &&
-         !transport->transport_failed) {
-    pthread_cond_wait(&transport->session_progress, &transport->session_mutex);
-  }
-  bool failed = transport->transport_failed;
-  h2_own_tls_socket(transport, false);
-  transport->netfd = LUPINE_INVALID_SOCKET;
-  transport->tls = nullptr;
-  pthread_mutex_unlock(&transport->session_mutex);
-  return failed ? -1 : 0;
-}
-
-int lupine_handoff_resume_socket(conn_t *conn) {
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
-  if (transport->transport_failed) {
-    pthread_mutex_unlock(&transport->session_mutex);
-    return -1;
-  }
-  transport->netfd = conn->connfd;
-  transport->tls = conn->tls_session;
-  h2_own_tls_socket(transport, true);
-  transport->socket_parked = false;
-  transport->checkpoint_pending = false;
-  transport->writer_paused = false;
-  pthread_cond_broadcast(&transport->session_progress);
-  pthread_cond_broadcast(&transport->writer_ready);
-  pthread_mutex_unlock(&transport->session_mutex);
-  return 0;
-}
-
 static void h2_shutdown(conn_t *conn, bool abandon) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return;
@@ -2334,24 +2267,17 @@ static void h2_shutdown(conn_t *conn, bool abandon) {
   transport->response_waiters = -1;
   h2_fail_transport_locked(transport);
   pthread_cond_broadcast(&transport->heartbeat_progress);
-  // While parked, connfd belongs to the pending resume handshake.
-  bool parked = transport->netfd == LUPINE_INVALID_SOCKET;
-  lupine_socket_t socket = parked ? conn->connfd : transport->netfd;
+  lupine_socket_t socket = transport->netfd;
   // A server that gives up on a connection sends FIN at once: a lane still
   // blocked in a handler keeps the socket open, and the client's waiters
   // would otherwise wait for that lane. Teardown drains queued output first.
-  abandon = abandon && transport->server && !parked;
+  abandon = abandon && transport->server;
   pthread_mutex_unlock(&transport->session_mutex);
   if (abandon) {
     lupine_socket_shutdown_both(socket);
   } else {
     lupine_socket_shutdown_read(socket);
   }
-#ifdef _WIN32
-  if (parked) {
-    (void)CancelIoEx(reinterpret_cast<HANDLE>(socket), nullptr);
-  }
-#endif
 }
 
 void rpc_http2_shutdown(conn_t *conn) { h2_shutdown(conn, true); }

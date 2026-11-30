@@ -141,86 +141,6 @@ void test_teardown_completes_after_an_abrupt_peer_close() {
   }
 }
 
-#ifdef __linux__
-// A server host that vanishes after ordering a checkpoint reconnect leaves the
-// client redialing a peer that never answers its SYN. Process exit closes the
-// transport, which must interrupt that dial instead of waiting out the kernel's
-// SYN retransmissions (about two minutes on Linux). Linux drops SYNs to a
-// listener whose accept queue is full, which stands in for the vanished host.
-void test_close_interrupts_a_checkpoint_redial() {
-  listener server;
-  if (!open_listener(&server, 0)) {
-    check(false, "loopback listener");
-    return;
-  }
-  setenv("LUPINE_SESSION", "lease", 1);
-  const std::string checkpoint = "lease.1";
-  lupine_client_transport_config config;
-  config.dial_policy = lupine_client_dial_policy::single_attempt;
-  std::string servers = "127.0.0.1:" + server.port;
-  auto opened = std::async(std::launch::async, [&] {
-    return lupine_client_transport_open(config, servers.c_str());
-  });
-
-  conn_t peer = {};
-  lupine_socket_t accepted = accept(server.fd, nullptr, nullptr);
-  rpc_conn_init(&peer, accepted, 1);
-  bool ready = accepted != LUPINE_INVALID_SOCKET &&
-               rpc_http2_server_init_with_metadata(&peer, nullptr) == 0 &&
-               opened.get() == 0;
-  char command;
-  std::string received;
-  int32_t stream = -1;
-  int drained = 0;
-  ready = ready && lupine_handoff_send_control(&peer, 'P', checkpoint) == 0 &&
-          (stream = rpc_http2_accept_stream(&peer)) >= 0 &&
-          rpc_bind_http2_stream(&peer, stream) == 0 &&
-          rpc_dispatch(&peer, 0) == LUPINE_HANDOFF_DRAIN_REQUEST;
-  int request = ready ? rpc_read_end(&peer) : -1;
-  // The client then reports the drain to its supervisor, which a server does
-  // not accept. Waiting for that refusal leaves this end's socket idle, so the
-  // supervisor's remaining controls can be written to it directly.
-  ready = request >= 0 && rpc_write_start_response(&peer, request) >= 0 &&
-          rpc_write(&peer, &drained, sizeof(drained)) >= 0 &&
-          rpc_write_end(&peer) >= 0 &&
-          lupine_handoff_receive_control(&peer, &command, &received) < 0;
-  // Fill the accept queue so the redial's SYN goes unanswered.
-  lupine_socket_t filler = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in address = {};
-  address.sin_family = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  address.sin_port = htons(static_cast<uint16_t>(std::stoi(server.port)));
-  ready = ready && connect(filler, reinterpret_cast<sockaddr *>(&address),
-                           sizeof(address)) == 0;
-  for (char control : {'F', 'C'}) {
-    std::string frame(9, '\0');
-    frame[2] = static_cast<char>(checkpoint.size() + 1);
-    frame[3] = static_cast<char>(LUPINE_HANDOFF_CONTROL_FRAME);
-    frame += control;
-    frame += checkpoint;
-    ready = ready && send(accepted, frame.data(), frame.size(), 0) ==
-                         static_cast<ssize_t>(frame.size());
-  }
-  check(ready, "checkpoint handoff reaches the reconnect");
-  std::this_thread::sleep_for(std::chrono::milliseconds(500));
-
-  auto closed = std::async(std::launch::async, [] {
-    lupine_client_transport_close();
-    return true;
-  });
-  check(closed.wait_for(std::chrono::seconds(10)) == std::future_status::ready,
-        "closing the client interrupts a checkpoint redial");
-  if (closed.wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
-    // Leaked on purpose: joining a stuck close would hang the run.
-    std::exit(1);
-  }
-  rpc_conn_destroy(&peer);
-  lupine_socket_close(filler);
-  lupine_socket_close(server.fd);
-  unsetenv("LUPINE_SESSION");
-}
-#endif
-
 struct mock_server {
   listener sock;
   rpc_http2_server_metadata meta = {};
@@ -380,6 +300,29 @@ void test_fleet_publication_and_bulk_lanes() {
 
 // LUPINE_SERVER=[::1]:port used to split at the first colon, and the dial only
 // ever asked the resolver for IPv4 addresses.
+// The workload ID identifies each connection to its server; an invalid one is
+// ignored rather than sent.
+void test_workload_id() {
+  lupine_client_transport_config cfg;
+  cfg.dial_policy = lupine_client_dial_policy::single_attempt;
+  cfg.strict_endpoints = true;
+  for (auto [value, want] :
+       std::initializer_list<std::pair<const char *, const char *>>{
+           {"job-7:worker-0", "job-7:worker-0"}, {"bad\r\nid", nullptr}}) {
+    lupine_test_setenv("LUPINE_WORKLOAD_ID", value);
+    mock_server srv;
+    const std::string server = "127.0.0.1:" + srv.sock.port;
+    int rc = lupine_client_transport_open(cfg, server.c_str());
+    const char *got = rc == 0 ? rpc_http2_workload_id(&srv.peer) : "failed";
+    check(want == nullptr ? got == nullptr
+                          : got != nullptr && std::string(got) == want,
+          want == nullptr ? "an invalid LUPINE_WORKLOAD_ID is not sent"
+                          : "LUPINE_WORKLOAD_ID identifies the connection");
+    lupine_client_transport_close();
+  }
+  lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
+}
+
 void test_ipv6_endpoints() {
   lupine_client_transport_config cfg;
   cfg.dial_policy = lupine_client_dial_policy::single_attempt;
@@ -469,13 +412,16 @@ void test_connection_library() {
     check(rc == 0 && lupine_client_transport_bulk_lanes(
                          lupine_client_transport_connection(0)) == nullptr,
           "no bulk lanes are dialed past the library");
+    const char *workload = rpc_http2_workload_id(&served.peer);
+    check(workload != nullptr &&
+              std::string(workload) == "workload-from-library",
+          "the library's workload ID identifies the connection");
     lupine_client_transport_close();
   }
   {
-    mock_server refusing(
-        nullptr, nullptr, AF_INET,
-        "HTTP/1.1 402 Payment Required\r\nContent-Length: 21\r\n\r\n"
-        "add a payment method\n");
+    mock_server refusing(nullptr, nullptr, AF_INET,
+                         "HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\n\r\n"
+                         "not authorized\n");
     check(open("http://127.0.0.1:" + refusing.sock.port) < 0,
           "a refused CONNECT fails the open");
   }
@@ -503,10 +449,8 @@ void test_connection_library() {
 int main() {
   test_client_dial_starts_the_socket_layer();
   test_teardown_completes_after_an_abrupt_peer_close();
-#ifdef __linux__
-  test_close_interrupts_a_checkpoint_redial();
-#endif
   test_fleet_publication_and_bulk_lanes();
+  test_workload_id();
   test_ipv6_endpoints();
 #ifdef LUPINE_TEST_CONNECTION_LIBRARY
   test_connection_library();

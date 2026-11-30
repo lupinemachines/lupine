@@ -715,9 +715,9 @@ void test_process_control_preserves_queued_output() {
   const unsigned char settings[] = {0, 0, 0, NGHTTP2_SETTINGS, 0, 0, 0, 0, 0};
   require(raw_write_all(pair.server.connfd, settings, sizeof(settings)),
           "server SETTINGS write failed");
-  const std::string checkpoint = "session.1";
+  const std::string checkpoint = "connection.1";
   int32_t stream = rpc_http2_dispatch_stream(&pair.client);
-  auto notify = [&](char command) {
+  for (char command : {'P', 'X'}) {
     write_process_control_frame(pair.server.connfd, command, checkpoint);
     char received;
     std::string key;
@@ -725,77 +725,19 @@ void test_process_control_preserves_queued_output() {
                     0 &&
                 received == command && key == checkpoint,
             "process control did not preserve command and generation");
-  };
-
-  enum outcome { cancel, resume, shutdown };
-  for (outcome action : {cancel, resume, shutdown}) {
-    notify('P');
-    notify('F');
-    require(lupine_handoff_send_control(&pair.client, 'A', checkpoint) == 0,
-            "client freeze failed");
-    std::array<unsigned char, 9> header;
-    do {
-      require(raw_read_frame(pair.server.connfd, &header),
-              "freeze acknowledgment read failed");
-    } while (header[3] != LUPINE_HANDOFF_CONTROL_FRAME);
-    require(write_bytes(&pair.client, "queued", 6) == 0,
-            "queuing data during freeze failed");
-    notify(action == cancel ? 'X' : 'C');
-    if (action != cancel) {
-      require(lupine_handoff_park_socket(&pair.client) == 0,
-              "socket park failed");
-      lupine_socket_t replacement[2];
-      require(lupine_test_connected_pair(replacement),
-              "replacement pair failed");
-      lupine_socket_close(pair.client.connfd);
-      lupine_socket_close(pair.server.connfd);
-      pair.client.connfd = replacement[0];
-      pair.server.connfd = replacement[1];
-      if (action == shutdown) {
-        // Closing during an HTTP/TLS resume handshake must wake that read,
-        // even though the retained HTTP/2 reader is still parked.
-        auto reading = std::async(std::launch::async, [&] {
-          unsigned char byte;
-          return raw_read_exact(pair.client.connfd, &byte, 1);
-        });
-        rpc_shutdown_transport_socket(&pair.client);
-        require(!reading.get(), "shutdown left the resume handshake blocked");
-        break;
-      }
-      require(lupine_handoff_resume_socket(&pair.client) == 0,
-              "socket resume failed");
-    }
+  }
+  require(write_bytes(&pair.client, "queued", 6) == 0,
+          "writing after a park failed");
+  std::array<unsigned char, 9> header;
+  do {
     require(raw_read_frame(pair.server.connfd, &header),
-            "queued data was lost during resume");
-    int32_t received_stream = (static_cast<int32_t>(header[5]) << 24) |
-                              (static_cast<int32_t>(header[6]) << 16) |
-                              (static_cast<int32_t>(header[7]) << 8) |
-                              header[8];
-    require(header[3] == NGHTTP2_DATA && received_stream == stream,
-            "resume restarted HTTP/2 instead of retaining the stream");
-  }
-}
-
-// A checkpoint reconnect that fails leaves the session parked with no socket.
-// Destroying the connection must still stop the session's threads and free it.
-void test_destroy_releases_a_parked_session() {
-  h2_pair pair;
-  init_raw_server_peer(&pair);
-  const unsigned char settings[] = {0, 0, 0, NGHTTP2_SETTINGS, 0, 0, 0, 0, 0};
-  require(raw_write_all(pair.server.connfd, settings, sizeof(settings)),
-          "server SETTINGS write failed");
-  const std::string checkpoint = "session.1";
-  for (char command : {'P', 'C'}) {
-    write_process_control_frame(pair.server.connfd, command, checkpoint);
-  }
-  require(lupine_handoff_park_socket(&pair.client) == 0, "socket park failed");
-  lupine_socket_close(pair.client.connfd);
-  pair.client.connfd = LUPINE_INVALID_SOCKET;
-  rpc_conn_destroy(&pair.client);
-  require(pair.client.http2 == nullptr,
-          "destroying a parked connection leaked its HTTP/2 session");
-  // Give the pair's destructor a live connection to destroy.
-  rpc_conn_init(&pair.client, LUPINE_INVALID_SOCKET, 0);
+            "data written after a park was lost");
+  } while (header[3] != NGHTTP2_DATA);
+  int32_t received_stream = (static_cast<int32_t>(header[5]) << 24) |
+                            (static_cast<int32_t>(header[6]) << 16) |
+                            (static_cast<int32_t>(header[7]) << 8) | header[8];
+  require(received_stream == stream,
+          "a park restarted HTTP/2 instead of keeping the stream");
 }
 
 void test_response_wait_sends_transport_heartbeat() {
@@ -930,28 +872,20 @@ void test_client_to_server() {
   require(received == message, "client-to-server payload mismatch");
 }
 
-void test_server_receives_session_id() {
-  const char *original = getenv("LUPINE_SESSION");
-  bool had_original = original != nullptr;
-  std::string saved = original == nullptr ? "" : original;
-  lupine_test_setenv("LUPINE_SESSION", "lease-123");
-
-  {
-    h2_pair pair;
-    init_pair(&pair);
-    write_all(&pair.client, {"x"});
-    require(read_string(&pair.server, 1) == "x",
-            "server did not receive session test payload");
-    const char *session_id = rpc_http2_session_id(&pair.server);
-    require(session_id != nullptr && std::string(session_id) == "lease-123",
-            "server did not retain x-lupine-session");
-  }
-
-  if (had_original) {
-    lupine_test_setenv("LUPINE_SESSION", saved.c_str());
-  } else {
-    lupine_test_unsetenv("LUPINE_SESSION");
-  }
+void test_server_receives_workload_id() {
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  pair.client.workload_id = "job-123:worker-0";
+  require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
+  require(rpc_http2_server_init_with_metadata(&pair.server, nullptr) == 0,
+          "server h2 init failed");
+  write_all(&pair.client, {"x"});
+  require(read_string(&pair.server, 1) == "x",
+          "server did not receive workload test payload");
+  const char *workload_id = rpc_http2_workload_id(&pair.server);
+  require(workload_id != nullptr &&
+              std::string(workload_id) == "job-123:worker-0",
+          "server did not retain x-lupine-workload-id");
 }
 
 void test_server_to_client_after_request_headers() {
@@ -1132,12 +1066,9 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
 
 void test_client_metadata_report(bool old_receiver = false,
                                  const std::string &identity = "") {
-  if (identity.empty())
-    lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
-  else
-    lupine_test_setenv("LUPINE_WORKLOAD_ID", identity.c_str());
   h2_pair pair;
   init_pair_sockets(&pair);
+  pair.client.workload_id = identity;
 
   constexpr int kFollowupOp = 0x12345;
   constexpr int kFollowupValue = 17;
@@ -3016,11 +2947,10 @@ int main() {
   RUN_CASE(test_rpc_response_completed_hook());
   RUN_CASE(test_rpc_host_writes_awaited_answers());
   RUN_CASE(test_process_control_preserves_queued_output());
-  RUN_CASE(test_destroy_releases_a_parked_session());
   RUN_CASE(test_response_wait_sends_transport_heartbeat());
   RUN_CASE(test_data_provider_frame_sizing());
   RUN_CASE(test_client_to_server());
-  RUN_CASE(test_server_receives_session_id());
+  RUN_CASE(test_server_receives_workload_id());
   RUN_CASE(test_server_to_client_after_request_headers());
   RUN_CASE(test_head_probe_cuda_version_metadata(LUPINE_CUDA_VERSION));
   RUN_CASE(test_head_probe_cuda_version_metadata(nullptr));
