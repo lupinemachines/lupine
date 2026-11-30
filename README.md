@@ -412,12 +412,13 @@ LD_PRELOAD=./build/libcuda.so.1 python3 -c "import torch; print(torch.cuda.is_av
 LD_PRELOAD=./build/libcuda.so.1 nvidia-smi
 ```
 
-A service that puts its own transport, authentication, or placement in front
-of its servers can make the client's connections itself: set
-`LUPINE_CONNECTION_LIBRARY` to a library that implements
-`lupine_client_connect_v1` from [`client_api.h`](client_api.h). The client
-calls it with each `LUPINE_SERVER` entry instead of dialing, and speaks
-plaintext HTTP/2 on the stream socket it returns.
+A service in front of its servers, such as one that authenticates or places
+clients, can add headers to each connection: set `LUPINE_CONNECTION_LIBRARY`
+to a library that implements `lupine_client_connect_headers_v1` from
+[`client_api.h`](client_api.h). The client still dials and secures each
+connection. It then sends those headers in a `CONNECT` request, as a client
+does to a proxy, and speaks HTTP/2 once the service accepts. It follows a 307
+or 308 to its `Location`.
 
 You can also use the local shell script to run your commands.
 

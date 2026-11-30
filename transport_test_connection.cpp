@@ -1,14 +1,10 @@
-// The LUPINE_CONNECTION_LIBRARY transport_test loads: it connects every entry
-// to the loopback port in LUPINE_TEST_CONNECT_PORT and records the entries it
-// was asked for.
+// The LUPINE_CONNECTION_LIBRARY transport_test loads: it gives every
+// connection a credential header, unless LUPINE_TEST_DECLINE is set, and
+// records the servers it was asked about.
 #include "client_api.h"
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <stdlib.h>
 #include <string>
-#include <sys/socket.h>
-#include <unistd.h>
 
 static std::string requested;
 
@@ -17,21 +13,17 @@ transport_test_requested() {
   return requested.c_str();
 }
 
-int lupine_client_connect_v1(const char *server) {
+int lupine_client_connect_headers_v1(const char *server,
+                                     void (*add)(void *request,
+                                                 const char *name,
+                                                 const char *value),
+                                     void *request) {
   requested += server;
   requested += ";";
-  const char *port = getenv("LUPINE_TEST_CONNECT_PORT");
-  int fd = socket(AF_INET, SOCK_STREAM, 0);
-  sockaddr_in address = {};
-  address.sin_family = AF_INET;
-  address.sin_port = htons(static_cast<uint16_t>(port ? atoi(port) : 0));
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  if (fd >= 0 && connect(fd, reinterpret_cast<sockaddr *>(&address),
-                         sizeof(address)) == 0) {
-    return fd;
+  if (getenv("LUPINE_TEST_DECLINE") != nullptr) {
+    return 1;
   }
-  if (fd >= 0) {
-    close(fd);
-  }
-  return -1;
+  add(request, "Proxy-Authorization", "Bearer token-1");
+  add(request, "Bad\r\nHeader", "dropped");
+  return 0;
 }

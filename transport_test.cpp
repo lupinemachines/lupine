@@ -229,17 +229,33 @@ struct mock_server {
   bool inited = false;
   std::atomic<bool> accepted{false}, stop{false};
   std::thread worker;
+  // With tunnel, the first connection's CONNECT request, which tunnel answers;
+  // HTTP/2 follows only a 200.
+  std::string tunnel_request;
 
   explicit mock_server(const char *tok = nullptr,
-                       std::atomic<bool> *gate = nullptr,
-                       int family = AF_INET) {
+                       std::atomic<bool> *gate = nullptr, int family = AF_INET,
+                       const char *tunnel = nullptr) {
     meta.bulk_token = tok;
     if (!open_listener(&sock, 16, family))
       return;
-    worker = std::thread([this, gate]() {
+    worker = std::thread([this, gate, tunnel]() {
       lupine_socket_t fd = accept(sock.fd, nullptr, nullptr);
       if (fd == LUPINE_INVALID_SOCKET)
         return;
+      if (tunnel != nullptr) {
+        char byte;
+        while (tunnel_request.find("\r\n\r\n") == std::string::npos &&
+               lupine_socket_recv(fd, &byte, 1) == 1)
+          tunnel_request.push_back(byte);
+        send(fd, tunnel, static_cast<int>(strlen(tunnel)),
+             LUPINE_TEST_MSG_NOSIGNAL);
+        if (strncmp(tunnel, "HTTP/1.1 200 ", 13) != 0) {
+          accepted = true;
+          lupine_socket_close(fd);
+          return;
+        }
+      }
       rpc_conn_init(&peer, fd, 1);
       inited = accepted = true;
       while (gate && !*gate)
@@ -407,41 +423,77 @@ void test_ipv6_endpoints() {
 }
 
 #ifdef LUPINE_TEST_CONNECTION_LIBRARY
-// A connection library connects each entry in place of a dial. The client
-// speaks plaintext HTTP/2 on what it returns, even for an https:// entry,
-// because the library secures its own connections.
+// A connection library's headers go in a CONNECT request ahead of HTTP/2. The
+// client follows a redirect, asking the library again for the new server, and
+// a refusal or a library that declines fails the open.
 void test_connection_library() {
   lupine_client_transport_config cfg;
   cfg.dial_policy = lupine_client_dial_policy::single_attempt;
   cfg.strict_endpoints = true;
-  lupine_test_setenv("LUPINE_BULK_CONNECTIONS", "2");
-  mock_server srv("0123456789abcdef0123456789abcdef");
-  lupine_test_setenv("LUPINE_TEST_CONNECT_PORT", srv.sock.port.c_str());
-  lupine_test_setenv("LUPINE_CONNECTION_LIBRARY",
-                     LUPINE_TEST_CONNECTION_LIBRARY);
-  int rc = lupine_client_transport_open(cfg, "https://gpu.invalid:9443");
-  conn_t *conn = rc == 0 ? lupine_client_transport_connection(0) : nullptr;
-  check(conn != nullptr && conn->tls_session == nullptr,
-        "the client connects through the library, without TLS of its own");
-  void *library =
-      dlopen(LUPINE_TEST_CONNECTION_LIBRARY, RTLD_NOW | RTLD_NOLOAD);
+  auto open = [&](const std::string &server) {
+    return lupine_client_transport_open(cfg, server.c_str());
+  };
+  void *library = dlopen(LUPINE_TEST_CONNECTION_LIBRARY, RTLD_NOW);
   auto requested = library != nullptr
                        ? reinterpret_cast<const char *(*)()>(
                              dlsym(library, "transport_test_requested"))
                        : nullptr;
-  check(requested != nullptr &&
-            std::string(requested()) == "https://gpu.invalid:9443;",
-        "the library is asked for the LUPINE_SERVER entry as written");
-  check(conn != nullptr && lupine_client_transport_bulk_lanes(conn) == nullptr,
-        "no bulk lanes are dialed past the library");
-  lupine_client_transport_close();
-
-  lupine_test_setenv("LUPINE_CONNECTION_LIBRARY", "/nonexistent/library.so");
-  const std::string direct = "127.0.0.1:" + srv.sock.port;
-  check(lupine_client_transport_open(cfg, direct.c_str()) < 0,
-        "a library that cannot load fails the open instead of dialing");
+  lupine_test_setenv("LUPINE_BULK_CONNECTIONS", "2");
+  lupine_test_setenv("LUPINE_CONNECTION_LIBRARY",
+                     LUPINE_TEST_CONNECTION_LIBRARY);
+  {
+    mock_server served("0123456789abcdef0123456789abcdef", nullptr, AF_INET,
+                       "HTTP/1.1 200 OK\r\n\r\n");
+    const std::string served_url = "http://127.0.0.1:" + served.sock.port;
+    const std::string redirect =
+        "HTTP/1.1 307 Temporary Redirect\r\nLocation: " + served_url +
+        "\r\nContent-Length: 0\r\n\r\n";
+    mock_server entry(nullptr, nullptr, AF_INET, redirect.c_str());
+    const std::string entry_url = "http://127.0.0.1:" + entry.sock.port;
+    int rc = open(entry_url);
+    check(rc == 0, "a redirect is followed to the server that accepts");
+    check(entry.tunnel_request.rfind(
+              "CONNECT 127.0.0.1:" + entry.sock.port + " HTTP/1.1\r\n", 0) ==
+                  0 &&
+              entry.tunnel_request.find(
+                  "\r\nProxy-Authorization: Bearer token-1\r\n") !=
+                  std::string::npos &&
+              entry.tunnel_request.find("dropped") == std::string::npos,
+          "the CONNECT carries the library's headers, one line each");
+    check(served.tunnel_request.find(
+              "\r\nProxy-Authorization: Bearer token-1\r\n") !=
+                  std::string::npos &&
+              requested != nullptr &&
+              std::string(requested()) == entry_url + ";" + served_url + ";",
+          "the library is asked again for the server a redirect names");
+    check(rc == 0 && lupine_client_transport_bulk_lanes(
+                         lupine_client_transport_connection(0)) == nullptr,
+          "no bulk lanes are dialed past the library");
+    lupine_client_transport_close();
+  }
+  {
+    mock_server refusing(
+        nullptr, nullptr, AF_INET,
+        "HTTP/1.1 402 Payment Required\r\nContent-Length: 21\r\n\r\n"
+        "add a payment method\n");
+    check(open("http://127.0.0.1:" + refusing.sock.port) < 0,
+          "a refused CONNECT fails the open");
+  }
+  // Neither dials: nothing waits on the listener.
+  listener unused;
+  if (open_listener(&unused)) {
+    lupine_test_setenv("LUPINE_TEST_DECLINE", "1");
+    check(open("127.0.0.1:" + unused.port) < 0 &&
+              !lupine_test_wait_readable(unused.fd, 10),
+          "a library that declines fails the open before it dials");
+    lupine_test_unsetenv("LUPINE_TEST_DECLINE");
+    lupine_test_setenv("LUPINE_CONNECTION_LIBRARY", "/nonexistent/library.so");
+    check(open("127.0.0.1:" + unused.port) < 0 &&
+              !lupine_test_wait_readable(unused.fd, 10),
+          "a library that cannot load fails the open instead of dialing");
+    lupine_socket_close(unused.fd);
+  }
   lupine_test_unsetenv("LUPINE_CONNECTION_LIBRARY");
-  lupine_test_unsetenv("LUPINE_TEST_CONNECT_PORT");
   lupine_test_unsetenv("LUPINE_BULK_CONNECTIONS");
 }
 #endif

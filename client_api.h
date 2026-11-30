@@ -5,16 +5,20 @@ extern "C" {
 #endif
 
 #ifndef _WIN32
-// Implemented by a connection library, which owns the client's connections the
-// way an embedding application owns the server's through
-// lupine_server_serve_connection_v1. When LUPINE_CONNECTION_LIBRARY names one,
-// the client calls this wherever it would dial a LUPINE_SERVER entry, passing
-// the entry as written. The library dials, secures, authenticates, and places
-// the connection however its server requires, and returns a connected stream
-// socket that carries the client's HTTP/2 in plaintext, or -1. The client owns
-// the returned socket, and asks again to reconnect.
-__attribute__((visibility("default"))) int
-lupine_client_connect_v1(const char *server);
+// Implemented by a connection library, which adds what a service in front of
+// its servers needs to the client's connections, while the client still dials
+// and secures them and speaks HTTP/2 on them. When LUPINE_CONNECTION_LIBRARY
+// names one, the client calls this before each connection with the server it
+// is for (a LUPINE_SERVER entry as written, or a redirect's Location), and the
+// library adds headers with add. Once the connection is up, the client sends
+// them in a CONNECT request, as Go's Transport sends a proxy the headers of
+// GetProxyConnectHeader. On a 2xx response it speaks HTTP/2 on the
+// connection, and it follows a 307 or 308 to its Location. Returns 0, or
+// nonzero to fail the connection.
+__attribute__((visibility("default"))) int lupine_client_connect_headers_v1(
+    const char *server,
+    void (*add)(void *request, const char *name, const char *value),
+    void *request);
 #endif
 
 #ifdef __cplusplus
