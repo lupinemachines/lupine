@@ -438,9 +438,12 @@ void test_connection_library() {
     check(served.tunnel_request.find(
               "\r\nProxy-Authorization: Bearer token-1\r\n") !=
                   std::string::npos &&
+              served.tunnel_request.find(
+                  "\r\nx-lupine-workload-id: job-9\r\n") != std::string::npos &&
               requested != nullptr &&
               std::string(requested()) == entry_url + ";" + served_url + ";",
-          "the library is asked again for the server a redirect names");
+          "the redirected CONNECT carries the workload ID and the headers the "
+          "library gives for the server it names");
     check(rc == 0 && lupine_client_transport_bulk_lanes(
                          lupine_client_transport_connection(0)) == nullptr,
           "no bulk lanes are dialed past the library");

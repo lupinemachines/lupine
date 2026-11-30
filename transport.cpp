@@ -428,6 +428,8 @@ bool open_connection(conn_t *conn, lupine_client_endpoint endpoint,
     }
     LUPINE_LOG_DEBUG(endpoint.label << " redirected the connection to "
                                     << next[0].label);
+    // The same connection, elsewhere: it keeps its workload and library.
+    next[0].workload_id = endpoint.workload_id;
     next[0].connect_headers = endpoint.connect_headers;
     endpoint = std::move(next[0]);
   }
