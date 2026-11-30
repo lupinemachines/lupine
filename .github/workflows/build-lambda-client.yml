@@ -35,7 +35,7 @@ jobs:
             platform:
               arch: x86_64
               docker_platform: linux/amd64
-              runner: ubuntu-latest
+              runner: lupine
           - cuda:
               version: 12.5.1
               packages: cuda-nvcc-12-5 cuda-cudart-devel-12-5 cuda-driver-devel-12-5 cuda-nvml-devel-12-5 cuda-profiler-api-12-5
@@ -43,7 +43,7 @@ jobs:
             platform:
               arch: x86_64
               docker_platform: linux/amd64
-              runner: ubuntu-latest
+              runner: lupine
 
     steps:
       - name: Check out repository

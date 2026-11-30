@@ -20,7 +20,7 @@ jobs:
   # targets on the platforms this one cannot reach.
   unit-tests-linux:
     name: CMake _test targets (Linux x86_64, CUDA image)
-    runs-on: ubuntu-latest
+    runs-on: lupine
     timeout-minutes: 15
 
     steps:

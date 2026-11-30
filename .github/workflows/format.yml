@@ -11,7 +11,7 @@ permissions:
 jobs:
   formatting-check:
     name: Formatting Check
-    runs-on: ubuntu-latest
+    runs-on: lupine
     steps:
       - uses: actions/checkout@v6
       - name: Install clang-format
