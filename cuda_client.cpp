@@ -1001,8 +1001,11 @@ extern "C" CUresult cuInit(unsigned int flags) {
   if (first_error != CUDA_SUCCESS) {
     return first_error;
   }
-  return getenv("LUPINE_SERVER") != nullptr ? CUDA_ERROR_DEVICE_UNAVAILABLE
-                                            : CUDA_ERROR_NO_DEVICE;
+  // A server is configured, or a connection library may name one.
+  return getenv("LUPINE_SERVER") != nullptr ||
+                 getenv("LUPINE_CONNECTION_LIBRARY") != nullptr
+             ? CUDA_ERROR_DEVICE_UNAVAILABLE
+             : CUDA_ERROR_NO_DEVICE;
 }
 
 static void lupine_record_library_image(CUlibrary library, lupine_route route,

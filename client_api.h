@@ -19,6 +19,11 @@ __attribute__((visibility("default"))) int lupine_client_connect_headers_v1(
     const char *server,
     void (*add)(void *request, const char *name, const char *value),
     void *request);
+
+// Optionally implemented by a connection library: the servers the client
+// connects to when LUPINE_SERVER isn't set, as LUPINE_SERVER would name them.
+// The string must stay valid while the library is loaded.
+__attribute__((visibility("default"))) const char *lupine_client_servers_v1(void);
 #endif
 
 #ifdef __cplusplus
