@@ -13,7 +13,7 @@ on:
 jobs:
   release-metadata:
     name: Validate release tag and source revision
-    runs-on: ubuntu-latest
+    runs-on: lupine
     permissions:
       contents: read
     outputs:
@@ -52,7 +52,7 @@ jobs:
   macos-assets:
     name: Publish packaged ARM64 macOS runtime wheel
     needs: [release-metadata, build-python]
-    runs-on: ubuntu-latest
+    runs-on: lupine
     permissions:
       contents: write
     steps:
@@ -75,7 +75,7 @@ jobs:
   pypi:
     name: Publish lupine to PyPI
     needs: [release-metadata, build-python, macos-assets]
-    runs-on: ubuntu-latest
+    runs-on: lupine
     permissions:
       id-token: write
       contents: read
@@ -107,7 +107,7 @@ jobs:
   pypi-auto:
     name: Publish lupine-auto to PyPI
     needs: [release-metadata, build-python, macos-assets]
-    runs-on: ubuntu-latest
+    runs-on: lupine
     permissions:
       id-token: write
       contents: read

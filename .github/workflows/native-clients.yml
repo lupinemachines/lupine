@@ -63,7 +63,7 @@ jobs:
     if: inputs.include_runtime
     name: Prepare ARM64 CUDA runtime
     needs: macos-driver
-    runs-on: ubuntu-24.04
+    runs-on: lupine
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -168,7 +168,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
+          - runner: lupine
             tag: linux-x86_64
             manylinux_image: quay.io/pypa/manylinux_2_28_x86_64@sha256:531d7aa844bbb0c131d4ab011d3db741c4abc8d498cd5ccc86121046f62303b4
           - runner: ubuntu-24.04-arm

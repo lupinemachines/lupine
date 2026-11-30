@@ -33,7 +33,7 @@ jobs:
   package:
     name: Assemble and test wheels
     needs: clients
-    runs-on: ubuntu-latest
+    runs-on: lupine
     timeout-minutes: 20
     env:
       # Unit tests exercise the hook explicitly. Do not activate it for the
@@ -74,7 +74,7 @@ jobs:
   macos-package:
     name: Package ARM64 macOS runtime wheel
     needs: clients
-    runs-on: ubuntu-latest
+    runs-on: lupine
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6

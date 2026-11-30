@@ -43,7 +43,7 @@ jobs:
         platform:
           - arch: amd64
             docker_platform: linux/amd64
-            runner: ubuntu-latest
+            runner: lupine
           - arch: arm64
             docker_platform: linux/arm64
             runner: ubuntu-24.04-arm
@@ -117,7 +117,7 @@ jobs:
     name: Publish server manifest CUDA ${{ matrix.cuda.version }} / Ubuntu ${{ matrix.cuda.ubuntu }}
     if: github.event_name != 'pull_request'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: lupine
     strategy:
       fail-fast: false
       matrix:

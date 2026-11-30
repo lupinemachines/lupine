@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   codegen:
-    runs-on: ubuntu-24.04
+    runs-on: lupine
 
     steps:
       - name: Checkout code
