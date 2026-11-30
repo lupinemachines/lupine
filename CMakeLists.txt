@@ -340,7 +340,8 @@ add_library(lupine_client_transport STATIC
 lupine_internal_target(lupine_client_transport)
 target_include_directories(lupine_client_transport PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core)
+target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
+    ${CMAKE_DL_LIBS})
 
 add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp)
 lupine_internal_target(lupine_ipc)
@@ -830,6 +831,15 @@ if(BUILD_TESTING)
     add_executable(transport_test
         ${CMAKE_CURRENT_SOURCE_DIR}/transport_test.cpp)
     target_link_libraries(transport_test PRIVATE lupine_client_transport)
+    if(NOT WIN32)
+        add_library(transport_test_connection MODULE
+            ${CMAKE_CURRENT_SOURCE_DIR}/transport_test_connection.cpp)
+        target_include_directories(transport_test_connection PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR})
+        add_dependencies(transport_test transport_test_connection)
+        target_compile_definitions(transport_test PRIVATE
+            LUPINE_TEST_CONNECTION_LIBRARY="$<TARGET_FILE:transport_test_connection>")
+    endif()
     lupine_apply_sanitizer(transport_test)
     add_test(NAME transport_test COMMAND transport_test)
 

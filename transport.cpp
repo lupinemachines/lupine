@@ -16,6 +16,9 @@
 #ifdef LUPINE_TLS_OPENSSL
 #include <openssl/ssl.h>
 #endif
+#ifndef _WIN32
+#include <dlfcn.h>
+#endif
 
 namespace {
 
@@ -61,6 +64,7 @@ int parse_endpoints(const char *servers, bool strict,
     }
 
     lupine_client_endpoint endpoint;
+    endpoint.entry = token;
     endpoint.port = kDefaultPort;
     if (token.compare(0, 8, "https://") == 0) {
       endpoint.tls = true;
@@ -129,8 +133,57 @@ SSL_CTX *client_tls_context() {
 }
 #endif
 
+// Resolves LUPINE_CONNECTION_LIBRARY into *connect. False when it names a
+// library that cannot be loaded, so the client fails rather than dialing past
+// it.
+bool load_connection_library(int (**connect)(const char *)) {
+  *connect = nullptr;
+  const char *path = getenv("LUPINE_CONNECTION_LIBRARY");
+  if (path == nullptr || path[0] == '\0') {
+    return true;
+  }
+#ifdef _WIN32
+  LUPINE_LOG_ERROR("LUPINE_CONNECTION_LIBRARY is not supported on Windows");
+#else
+  // Never unloaded: the library may still own state behind its connections.
+  void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (library != nullptr) {
+    *connect = reinterpret_cast<int (*)(const char *)>(
+        dlsym(library, "lupine_client_connect_v1"));
+  }
+  if (*connect != nullptr) {
+    return true;
+  }
+  const char *error = dlerror();
+  LUPINE_LOG_ERROR("Cannot load LUPINE_CONNECTION_LIBRARY "
+                   << path << ": " << (error != nullptr ? error : "unknown"));
+#endif
+  return false;
+}
+
+// A connection the endpoint's connection library made in place of a dial.
+lupine_socket_t library_connection(const lupine_client_endpoint &endpoint) {
+#ifdef _WIN32
+  (void)endpoint;
+  return LUPINE_INVALID_SOCKET;
+#else
+  int fd = endpoint.connect(endpoint.entry.c_str());
+  int type = 0;
+  socklen_t length = sizeof(type);
+  if (fd >= 0 && (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &length) != 0 ||
+                  type != SOCK_STREAM)) {
+    LUPINE_LOG_ERROR("LUPINE_CONNECTION_LIBRARY returned a descriptor that "
+                     "is not a stream socket");
+    lupine_socket_close(fd);
+    return LUPINE_INVALID_SOCKET;
+  }
+  return fd < 0 ? LUPINE_INVALID_SOCKET : fd;
+#endif
+}
+
 int initialize_tls(conn_t *conn, const lupine_client_endpoint &endpoint) {
-  if (!endpoint.tls) {
+  // A connection library secures its own connections.
+  if (!endpoint.tls || endpoint.connect != nullptr) {
     return 0;
   }
 #ifdef LUPINE_TLS_OPENSSL
@@ -259,8 +312,11 @@ bool reconnect_checkpoint(conn_t *conn, const std::string &checkpoint) {
       pthread_mutex_unlock(&state.mutex);
       return !closing;
     };
-    replacement.connfd = lupine_tcp_connect(endpoint.host.c_str(),
-                                            endpoint.port.c_str(), 0, publish);
+    replacement.connfd =
+        endpoint.connect != nullptr
+            ? library_connection(endpoint)
+            : lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(),
+                                 0, publish);
     bool closing = !publish(replacement.connfd);
     if (closing) {
       if (replacement.connfd != LUPINE_INVALID_SOCKET) {
@@ -392,7 +448,10 @@ int connect_endpoint(client_transport_state &state,
           ? kBoundedRetryCount
           : 0;
   lupine_socket_t connfd =
-      lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(), retries);
+      endpoint.connect != nullptr
+          ? library_connection(endpoint)
+          : lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(),
+                               retries);
   if (connfd == LUPINE_INVALID_SOCKET) {
     LUPINE_LOG_ERROR("Connecting to " << endpoint.host << " port "
                                       << endpoint.port << " failed");
@@ -538,7 +597,9 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
           ? 0
           : static_cast<unsigned int>(std::min(
                 parsed, static_cast<long>(LUPINE_BULK_CONNECTIONS_MAX)));
-  if (token == nullptr || state.endpoints[index].tls || count == 0) {
+  // Lanes dial the server directly, past any TLS front or connection library.
+  if (token == nullptr || state.endpoints[index].tls ||
+      state.endpoints[index].connect != nullptr || count == 0) {
     return;
   }
   std::string preamble(LUPINE_BULK_PREAMBLE_MAGIC,
@@ -642,9 +703,14 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   }
 
   std::vector<lupine_client_endpoint> endpoints;
-  if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0) {
+  int (*connect)(const char *) = nullptr;
+  if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0 ||
+      !load_connection_library(&connect)) {
     pthread_mutex_unlock(&state.mutex);
     return -1;
+  }
+  for (auto &endpoint : endpoints) {
+    endpoint.connect = connect;
   }
   state.config = config;
   unsigned int opened = 0;

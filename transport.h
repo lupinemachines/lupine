@@ -21,6 +21,10 @@ struct lupine_client_endpoint {
   std::string port;
   std::string label;
   bool tls = false;
+  // The LUPINE_SERVER entry as written, and the LUPINE_CONNECTION_LIBRARY
+  // function that connects it in place of a dial (client_api.h), if one is set.
+  std::string entry;
+  int (*connect)(const char *server) = nullptr;
 };
 
 // Extra connections to one server for striping large transfers. Each carries

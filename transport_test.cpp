@@ -17,6 +17,10 @@
 #include <thread>
 #include <utility>
 
+#ifdef LUPINE_TEST_CONNECTION_LIBRARY
+#include <dlfcn.h>
+#endif
+
 namespace {
 
 int failures = 0;
@@ -402,6 +406,46 @@ void test_ipv6_endpoints() {
   }
 }
 
+#ifdef LUPINE_TEST_CONNECTION_LIBRARY
+// A connection library connects each entry in place of a dial. The client
+// speaks plaintext HTTP/2 on what it returns, even for an https:// entry,
+// because the library secures its own connections.
+void test_connection_library() {
+  lupine_client_transport_config cfg;
+  cfg.dial_policy = lupine_client_dial_policy::single_attempt;
+  cfg.strict_endpoints = true;
+  lupine_test_setenv("LUPINE_BULK_CONNECTIONS", "2");
+  mock_server srv("0123456789abcdef0123456789abcdef");
+  lupine_test_setenv("LUPINE_TEST_CONNECT_PORT", srv.sock.port.c_str());
+  lupine_test_setenv("LUPINE_CONNECTION_LIBRARY",
+                     LUPINE_TEST_CONNECTION_LIBRARY);
+  int rc = lupine_client_transport_open(cfg, "https://gpu.invalid:9443");
+  conn_t *conn = rc == 0 ? lupine_client_transport_connection(0) : nullptr;
+  check(conn != nullptr && conn->tls_session == nullptr,
+        "the client connects through the library, without TLS of its own");
+  void *library =
+      dlopen(LUPINE_TEST_CONNECTION_LIBRARY, RTLD_NOW | RTLD_NOLOAD);
+  auto requested = library != nullptr
+                       ? reinterpret_cast<const char *(*)()>(
+                             dlsym(library, "transport_test_requested"))
+                       : nullptr;
+  check(requested != nullptr &&
+            std::string(requested()) == "https://gpu.invalid:9443;",
+        "the library is asked for the LUPINE_SERVER entry as written");
+  check(conn != nullptr && lupine_client_transport_bulk_lanes(conn) == nullptr,
+        "no bulk lanes are dialed past the library");
+  lupine_client_transport_close();
+
+  lupine_test_setenv("LUPINE_CONNECTION_LIBRARY", "/nonexistent/library.so");
+  const std::string direct = "127.0.0.1:" + srv.sock.port;
+  check(lupine_client_transport_open(cfg, direct.c_str()) < 0,
+        "a library that cannot load fails the open instead of dialing");
+  lupine_test_unsetenv("LUPINE_CONNECTION_LIBRARY");
+  lupine_test_unsetenv("LUPINE_TEST_CONNECT_PORT");
+  lupine_test_unsetenv("LUPINE_BULK_CONNECTIONS");
+}
+#endif
+
 } // namespace
 
 int main() {
@@ -412,6 +456,9 @@ int main() {
 #endif
   test_fleet_publication_and_bulk_lanes();
   test_ipv6_endpoints();
+#ifdef LUPINE_TEST_CONNECTION_LIBRARY
+  test_connection_library();
+#endif
   printf("\ntransport_test: %s\n", failures == 0 ? "PASS" : "FAIL");
   return failures == 0 ? 0 : 1;
 }
