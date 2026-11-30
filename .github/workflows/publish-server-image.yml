@@ -53,6 +53,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           ref: ${{ github.event.release.tag_name || github.sha }}
+          submodules: true
 
       - name: Resolve source revision
         id: source

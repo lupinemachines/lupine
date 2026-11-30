@@ -30,6 +30,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
       - uses: astral-sh/setup-uv@v5
       - name: Install build dependencies
         run: brew install libnghttp2 ninja
@@ -68,6 +69,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
       - uses: astral-sh/setup-uv@v5
       - name: Install ARM64 Linux ABI inputs
         run: |
@@ -185,6 +187,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
+          submodules: true
 
       - name: Download bootstrapped ARM64 macOS driver
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
