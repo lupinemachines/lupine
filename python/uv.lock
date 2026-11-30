@@ -151,9 +151,6 @@ version = "2.1.0"
 source = { editable = "." }
 
 [package.optional-dependencies]
-auto = [
-    { name = "lupine-auto" },
-]
 torch = [
     { name = "torch" },
 ]
@@ -164,25 +161,8 @@ dev = [
 ]
 
 [package.metadata]
-requires-dist = [
-    { name = "lupine-auto", marker = "extra == 'auto'", directory = "auto" },
-    { name = "torch", marker = "extra == 'torch'" },
-]
-provides-extras = ["torch", "auto"]
-
-[package.metadata.requires-dev]
-dev = [{ name = "pytest", specifier = ">=8.0" }]
-
-[[package]]
-name = "lupine-auto"
-version = "2.1.0"
-source = { directory = "auto" }
-dependencies = [
-    { name = "lupine" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "lupine", specifier = "==2.1.0" }]
+requires-dist = [{ name = "torch", marker = "extra == 'torch'" }]
+provides-extras = ["torch"]
 
 [package.metadata.requires-dev]
 dev = [{ name = "pytest", specifier = ">=8.0" }]

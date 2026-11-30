@@ -40,10 +40,6 @@ class LupineError(RuntimeError):
     """Raised when the LUPINE adapter cannot select a usable device."""
 
 
-class LupineAuthenticationError(LupineError):
-    """Raised when Lupine Cloud needs a user credential."""
-
-
 def _torch() -> Any:
     try:
         import torch
@@ -240,42 +236,6 @@ def connect(
     return session
 
 
-def cloud(
-    *,
-    api_url: str | None = None,
-    token: str | None = None,
-    gpu_type: str | None = None,
-    gpu_count: int | None = None,
-    region: str | None = None,
-    profile: str | None = None,
-) -> Any:
-    """Acquire and activate an authenticated Lupine Cloud GPU.
-
-    ``token`` defaults to ``LUPINE_API_TOKEN`` and then to the credential
-    stored by ``lupine login`` for ``profile`` (default: ``"default"``).
-    The lease is released at context exit or process shutdown.
-    """
-
-    from ._cloud import connect as connect_cloud
-
-    return connect_cloud(
-        api_url=api_url,
-        token=token,
-        gpu_type=gpu_type,
-        gpu_count=gpu_count,
-        region=region,
-        profile=profile,
-    )
-
-
-def login(**kwargs: Any) -> Any:
-    """Authenticate in a browser and store a Lupine Cloud credential."""
-
-    from ._login import login as browser_login
-
-    return browser_login(**kwargs)
-
-
 def devices() -> list[Any]:
     """Return devices in PyTorch's current LUPINE-backed CUDA topology."""
 
@@ -314,15 +274,12 @@ def libdir() -> Any:
 
 __all__ = [
     "DEFAULT_PORT",
-    "LupineAuthenticationError",
     "LupineError",
     "Session",
-    "cloud",
     "connect",
     "devices",
     "is_configured",
     "libdir",
     "load_native",
-    "login",
     "servers",
 ]

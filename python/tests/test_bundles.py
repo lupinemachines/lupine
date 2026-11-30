@@ -116,7 +116,7 @@ def redirect_server(target):
 
 def test_resolve_downloads_verifies_and_revalidates(monkeypatch, tmp_path):
     monkeypatch.setenv("LUPINE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setenv("LUPINE_SESSION", "lease-test")
+    monkeypatch.setenv("LUPINE_WORKLOAD_ID", "job-test")
     monkeypatch.setattr(_bundles, "platform_name", lambda: "linux/amd64")
     with bundle_server(bundle_bytes()) as (server, etag, state):
         directory, selected, platform_name, names = _bundles.resolve(
@@ -130,7 +130,7 @@ def test_resolve_downloads_verifies_and_revalidates(monkeypatch, tmp_path):
             "manifest.json",
             ".etag",
         }
-        assert state["requests"][0]["x-lupine-session"] == "lease-test"
+        assert state["requests"][0]["x-lupine-workload-id"] == "job-test"
 
         again, again_etag, _, _ = _bundles.resolve((server,), REQUIRED)
         assert again == directory
@@ -150,9 +150,9 @@ def test_resolve_repairs_a_corrupt_cache(monkeypatch, tmp_path):
         assert "if-none-match" not in state["requests"][1]
 
 
-def test_resolve_follows_redirect_and_preserves_session(monkeypatch, tmp_path):
+def test_resolve_follows_redirect_and_keeps_the_workload_id(monkeypatch, tmp_path):
     monkeypatch.setenv("LUPINE_CACHE_DIR", str(tmp_path))
-    monkeypatch.setenv("LUPINE_SESSION", "lease-redirect")
+    monkeypatch.setenv("LUPINE_WORKLOAD_ID", "job-redirect")
     monkeypatch.setattr(_bundles, "platform_name", lambda: "linux/amd64")
     with (
         bundle_server(bundle_bytes()) as (gateway, etag, gateway_state),
@@ -161,8 +161,8 @@ def test_resolve_follows_redirect_and_preserves_session(monkeypatch, tmp_path):
         _, selected, _, _ = _bundles.resolve((coordinator,), REQUIRED)
 
     assert selected == etag
-    assert coordinator_state["requests"][0]["x-lupine-session"] == "lease-redirect"
-    assert gateway_state["requests"][0]["x-lupine-session"] == "lease-redirect"
+    assert coordinator_state["requests"][0]["x-lupine-workload-id"] == "job-redirect"
+    assert gateway_state["requests"][0]["x-lupine-workload-id"] == "job-redirect"
 
 
 def test_resolve_rejects_mixed_server_bundles(monkeypatch, tmp_path):
