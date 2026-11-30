@@ -145,8 +145,12 @@ using connect_headers_fn = int (*)(const char *,
 // Resolves LUPINE_CONNECTION_LIBRARY into *connect_headers. False when it
 // names a library that cannot be loaded, so the client fails rather than
 // connecting without it.
-bool load_connection_library(connect_headers_fn *connect_headers) {
+using servers_fn = const char *(*)();
+
+bool load_connection_library(connect_headers_fn *connect_headers,
+                             servers_fn *servers) {
   *connect_headers = nullptr;
+  *servers = nullptr;
   const char *path = getenv("LUPINE_CONNECTION_LIBRARY");
   if (path == nullptr || path[0] == '\0') {
     return true;
@@ -157,6 +161,9 @@ bool load_connection_library(connect_headers_fn *connect_headers) {
   // Never unloaded: the library may still own state behind its connections.
   void *library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
   if (library != nullptr) {
+    // Optional: looked up first, so dlerror() describes the required hook.
+    *servers = reinterpret_cast<servers_fn>(
+        dlsym(library, "lupine_client_servers_v1"));
     *connect_headers = reinterpret_cast<connect_headers_fn>(
         dlsym(library, "lupine_client_connect_headers_v1"));
   }
@@ -765,6 +772,16 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   if (servers == nullptr) {
     servers = getenv("LUPINE_SERVER");
   }
+  connect_headers_fn connect_headers = nullptr;
+  servers_fn library_servers = nullptr;
+  if (!load_connection_library(&connect_headers, &library_servers)) {
+    pthread_mutex_unlock(&state.mutex);
+    return -1;
+  }
+  // Without LUPINE_SERVER, the connection library may name the servers.
+  if (servers == nullptr && library_servers != nullptr) {
+    servers = library_servers();
+  }
   if (servers == nullptr) {
     if (config.log_missing_server) {
       LUPINE_LOG_ERROR("LUPINE_SERVER environment variable not set");
@@ -774,9 +791,7 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   }
 
   std::vector<lupine_client_endpoint> endpoints;
-  connect_headers_fn connect_headers = nullptr;
-  if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0 ||
-      !load_connection_library(&connect_headers)) {
+  if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0) {
     pthread_mutex_unlock(&state.mutex);
     return -1;
   }

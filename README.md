@@ -419,7 +419,9 @@ clients, can take part in each connection through a library named by
 secures each connection, then sends them in a `CONNECT` request, as a client
 does to a proxy, and speaks HTTP/2 once the service accepts, following a 307
 or 308 to its `Location`. The `CONNECT` request carries the connection's
-workload ID too (see [Optional client id](#optional-client-id)).
+workload ID too (see [Optional client id](#optional-client-id)). The library
+can also name the servers, with `lupine_client_servers_v1`, so that
+`LUPINE_SERVER` isn't needed.
 
 You can also use the local shell script to run your commands.
 

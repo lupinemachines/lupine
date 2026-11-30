@@ -399,7 +399,8 @@ void test_ipv6_endpoints() {
 #ifdef LUPINE_TEST_CONNECTION_LIBRARY
 // A connection library's headers go in a CONNECT request ahead of HTTP/2. The
 // client follows a redirect, asking the library again for the new server, and
-// a refusal or a library that declines fails the open.
+// a refusal or a library that declines fails the open. Without LUPINE_SERVER,
+// the library names the servers.
 void test_connection_library() {
   lupine_client_transport_config cfg;
   cfg.dial_policy = lupine_client_dial_policy::single_attempt;
@@ -462,6 +463,41 @@ void test_connection_library() {
     check(open("http://127.0.0.1:" + refusing.sock.port) < 0,
           "a refused CONNECT fails the open");
   }
+  // Without LUPINE_SERVER, the client connects to the servers the library
+  // names, and LUPINE_SERVER still overrides them.
+  lupine_test_unsetenv("LUPINE_SERVER");
+  check(lupine_client_transport_open(cfg, nullptr) < 0,
+        "with no LUPINE_SERVER and no servers from the library, nothing opens");
+  {
+    mock_server named("0123456789abcdef0123456789abcdef", nullptr, AF_INET,
+                      "HTTP/1.1 200 OK\r\n\r\n");
+    const std::string named_url = "http://127.0.0.1:" + named.sock.port;
+    lupine_test_setenv("LUPINE_TEST_SERVERS", named_url.c_str());
+    check(lupine_client_transport_open(cfg, nullptr) == 0 &&
+              named.tunnel_request.rfind(
+                  "CONNECT 127.0.0.1:" + named.sock.port + " HTTP/1.1\r\n", 0) ==
+                  0,
+          "without LUPINE_SERVER the client connects to the library's servers");
+    lupine_client_transport_close();
+  }
+  listener unnamed;
+  if (open_listener(&unnamed)) {
+    mock_server configured("0123456789abcdef0123456789abcdef", nullptr,
+                           AF_INET, "HTTP/1.1 200 OK\r\n\r\n");
+    const std::string configured_url =
+        "http://127.0.0.1:" + configured.sock.port;
+    lupine_test_setenv("LUPINE_TEST_SERVERS",
+                       ("127.0.0.1:" + unnamed.port).c_str());
+    lupine_test_setenv("LUPINE_SERVER", configured_url.c_str());
+    check(lupine_client_transport_open(cfg, nullptr) == 0 &&
+              !configured.tunnel_request.empty() &&
+              !lupine_test_wait_readable(unnamed.fd, 10),
+          "LUPINE_SERVER overrides the library's servers");
+    lupine_client_transport_close();
+    lupine_test_unsetenv("LUPINE_SERVER");
+    lupine_socket_close(unnamed.fd);
+  }
+  lupine_test_unsetenv("LUPINE_TEST_SERVERS");
   // Neither dials: nothing waits on the listener.
   listener unused;
   if (open_listener(&unused)) {

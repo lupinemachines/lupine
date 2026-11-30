@@ -22,8 +22,10 @@ bool is_remote_device(const char *path) {
     return false;
   if (lupine_native_cuda_call_depth)
     return false;
+  // A server is configured, or a connection library may name one.
   const char *server = std::getenv("LUPINE_SERVER");
-  return server && *server;
+  const char *library = std::getenv("LUPINE_CONNECTION_LIBRARY");
+  return (server && *server) || (library && *library);
 }
 int open_device(int directory, const char *path, int flags, va_list arguments) {
   mode_t mode = 0;
