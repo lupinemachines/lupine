@@ -21,6 +21,9 @@
 #ifndef _WIN32
 #include <dlfcn.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -139,15 +142,11 @@ using connect_headers_fn = int (*)(const char *,
                                    void (*)(void *, const char *, const char *),
                                    void *);
 
-using workload_id_fn = const char *(*)(void);
-
-// Resolves LUPINE_CONNECTION_LIBRARY into its functions. False when it names a
-// library that cannot be loaded, so the client fails rather than connecting
-// without it.
-bool load_connection_library(connect_headers_fn *connect_headers,
-                             workload_id_fn *workload_id) {
+// Resolves LUPINE_CONNECTION_LIBRARY into *connect_headers. False when it
+// names a library that cannot be loaded, so the client fails rather than
+// connecting without it.
+bool load_connection_library(connect_headers_fn *connect_headers) {
   *connect_headers = nullptr;
-  *workload_id = nullptr;
   const char *path = getenv("LUPINE_CONNECTION_LIBRARY");
   if (path == nullptr || path[0] == '\0') {
     return true;
@@ -160,10 +159,8 @@ bool load_connection_library(connect_headers_fn *connect_headers,
   if (library != nullptr) {
     *connect_headers = reinterpret_cast<connect_headers_fn>(
         dlsym(library, "lupine_client_connect_headers_v1"));
-    *workload_id = reinterpret_cast<workload_id_fn>(
-        dlsym(library, "lupine_client_workload_id_v1"));
   }
-  if (*connect_headers != nullptr || *workload_id != nullptr) {
+  if (*connect_headers != nullptr) {
     return true;
   }
   const char *error = dlerror();
@@ -173,19 +170,32 @@ bool load_connection_library(connect_headers_fn *connect_headers,
   return false;
 }
 
-// The workload ID the client's connections identify themselves with: the
-// connection library's, else LUPINE_WORKLOAD_ID's. It is sent as a header
-// too, so beyond the metadata's rules it has no control characters and no
-// surrounding blanks. Anything else is ignored.
-std::string client_workload_id(workload_id_fn library_workload_id) {
-  const char *id =
-      library_workload_id != nullptr ? library_workload_id() : nullptr;
-  const char *source = id != nullptr ? "LUPINE_CONNECTION_LIBRARY's workload ID"
-                                     : "LUPINE_WORKLOAD_ID";
-  if (id == nullptr) {
-    id = getenv("LUPINE_WORKLOAD_ID");
+// The machine's boot session ID, which every process on it shares, in its
+// containers too. Empty where there is none.
+std::string boot_session_id() {
+  char id[64] = {};
+#ifdef __linux__
+  if (FILE *file = fopen("/proc/sys/kernel/random/boot_id", "r")) {
+    if (fgets(id, sizeof(id), file) == nullptr) {
+      id[0] = '\0';
+    }
+    fclose(file);
   }
-  if (id == nullptr) {
+#elif defined(__APPLE__)
+  size_t size = sizeof(id) - 1;
+  if (sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0) {
+    id[0] = '\0';
+  }
+#endif
+  id[strcspn(id, "\r\n")] = '\0';
+  return id;
+}
+
+// id as a workload ID, or empty when it isn't one. It is sent as a header
+// too, so beyond the metadata's rules it has no control characters and no
+// surrounding blanks; source names it in the error.
+std::string checked_workload_id(const char *id, const char *source) {
+  if (id == nullptr || id[0] == '\0') {
     return {};
   }
   size_t size = strnlen(id, LUPINE_WORKLOAD_ID_MAX_BYTES + 1);
@@ -319,18 +329,22 @@ void add_connect_header(void *request, const char *name, const char *value) {
 constexpr int kTunnelRedirect = 1;
 constexpr unsigned int kMaxRedirects = 4;
 
-// Sends the connection's CONNECT request with the connection library's
-// headers. 0 once the server accepts it, kTunnelRedirect with where the server
-// sends it in *location, else -1.
+// Sends the connection's CONNECT request, with its workload ID and the
+// connection library's headers. 0 once the server accepts it, kTunnelRedirect
+// with where the server sends it in *location, else -1.
 int open_tunnel(conn_t *conn, const lupine_client_endpoint &endpoint,
                 const std::string &headers, std::string *location) {
   const std::string authority = (endpoint.host.find(':') == std::string::npos
                                      ? endpoint.host
                                      : "[" + endpoint.host + "]") +
                                 ":" + endpoint.port;
+  std::string request =
+      "CONNECT " + authority + " HTTP/1.1\r\nHost: " + authority + "\r\n";
+  if (!endpoint.workload_id.empty()) {
+    request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
+  }
   std::string head;
-  if (!send_all(conn, "CONNECT " + authority + " HTTP/1.1\r\nHost: " +
-                          authority + "\r\n" + headers + "\r\n") ||
+  if (!send_all(conn, request + headers + "\r\n") ||
       !receive_head(conn, &head)) {
     return -1;
   }
@@ -759,13 +773,19 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
 
   std::vector<lupine_client_endpoint> endpoints;
   connect_headers_fn connect_headers = nullptr;
-  workload_id_fn library_workload_id = nullptr;
   if (parse_endpoints(servers, config.strict_endpoints, &endpoints) < 0 ||
-      !load_connection_library(&connect_headers, &library_workload_id)) {
+      !load_connection_library(&connect_headers)) {
     pthread_mutex_unlock(&state.mutex);
     return -1;
   }
-  const std::string workload_id = client_workload_id(library_workload_id);
+  // LUPINE_WORKLOAD_ID, else the machine's boot session ID: by default, every
+  // process on a machine identifies its connections alike.
+  std::string workload_id =
+      checked_workload_id(getenv("LUPINE_WORKLOAD_ID"), "LUPINE_WORKLOAD_ID");
+  if (workload_id.empty()) {
+    workload_id =
+        checked_workload_id(boot_session_id().c_str(), "the boot session ID");
+  }
   for (auto &endpoint : endpoints) {
     endpoint.connect_headers = connect_headers;
     endpoint.workload_id = workload_id;

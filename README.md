@@ -104,8 +104,8 @@ provider is a no-op; the server still drains and exits normally. The provider
 is loaded before the child's first CUDA call so it can observe RM/UVM activity
 needed to discover allocations.
 
-A client's workload ID (`LUPINE_WORKLOAD_ID`, see
-[Optional client id](#optional-client-id)) identifies its connection. The
+A connection's workload ID (see [Optional client id](#optional-client-id))
+identifies it. The
 optional provider receives it to restore the connection before its first CUDA
 RPC and checkpoint it after shutdown has drained. For a connection without
 one, restore is skipped and checkpoint receives a null identifier. Providers own storage configuration, file layout, and any fallback
@@ -418,8 +418,8 @@ clients, can take part in each connection through a library named by
 `lupine_client_connect_headers_v1` adds headers: the client still dials and
 secures each connection, then sends them in a `CONNECT` request, as a client
 does to a proxy, and speaks HTTP/2 once the service accepts, following a 307
-or 308 to its `Location`. Its `lupine_client_workload_id_v1` gives the
-workload ID in place of `LUPINE_WORKLOAD_ID`.
+or 308 to its `Location`. The `CONNECT` request carries the connection's
+workload ID too (see [Optional client id](#optional-client-id)).
 
 You can also use the local shell script to run your commands.
 
@@ -457,10 +457,11 @@ same address and hostname and with the same process name, share one series for
 a device. `client_pid` on `lupine_server_connection_info` stays the process id
 either way. The value is attribution metadata, not an authentication credential.
 
-Clients also send it as each connection's `x-lupine-workload-id` request
-header, so a checkpoint provider, or a service in front of the servers, can
-tell which workload a connection belongs to. A connection library can give it
-instead of the variable (see [Running the client](#running-the-client)).
+Each connection also carries a workload ID in its `x-lupine-workload-id`
+request header, so a checkpoint provider or a service in front of the servers
+can tell which workload it belongs to: `LUPINE_WORKLOAD_ID`, or by default the
+machine's boot session ID, which every process on the machine shares,
+including those in its containers. Metrics take only `LUPINE_WORKLOAD_ID`.
 
 The identifier must be valid UTF-8 and at most 256 bytes, without control
 characters or surrounding spaces. Empty means unset; invalid values are

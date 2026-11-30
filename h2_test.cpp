@@ -1066,9 +1066,12 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
 
 void test_client_metadata_report(bool old_receiver = false,
                                  const std::string &identity = "") {
+  if (identity.empty())
+    lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
+  else
+    lupine_test_setenv("LUPINE_WORKLOAD_ID", identity.c_str());
   h2_pair pair;
   init_pair_sockets(&pair);
-  pair.client.workload_id = identity;
 
   constexpr int kFollowupOp = 0x12345;
   constexpr int kFollowupValue = 17;

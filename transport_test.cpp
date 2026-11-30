@@ -20,6 +20,9 @@
 #ifdef LUPINE_TEST_CONNECTION_LIBRARY
 #include <dlfcn.h>
 #endif
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 namespace {
 
@@ -300,24 +303,52 @@ void test_fleet_publication_and_bulk_lanes() {
 
 // LUPINE_SERVER=[::1]:port used to split at the first colon, and the dial only
 // ever asked the resolver for IPv4 addresses.
-// The workload ID identifies each connection to its server; an invalid one is
-// ignored rather than sent.
+// The machine's boot session ID, as the client reads it, or empty.
+std::string boot_session_id() {
+  char id[64] = {};
+#ifdef __linux__
+  if (FILE *file = fopen("/proc/sys/kernel/random/boot_id", "r")) {
+    if (fgets(id, sizeof(id), file) == nullptr)
+      id[0] = '\0';
+    fclose(file);
+  }
+#elif defined(__APPLE__)
+  size_t size = sizeof(id) - 1;
+  if (sysctlbyname("kern.bootsessionuuid", id, &size, nullptr, 0) != 0)
+    id[0] = '\0';
+#endif
+  id[strcspn(id, "\r\n")] = '\0';
+  return id;
+}
+
+// A connection's workload ID is LUPINE_WORKLOAD_ID, else the machine's boot
+// session ID; an invalid LUPINE_WORKLOAD_ID is ignored rather than sent.
 void test_workload_id() {
   lupine_client_transport_config cfg;
   cfg.dial_policy = lupine_client_dial_policy::single_attempt;
   cfg.strict_endpoints = true;
-  for (auto [value, want] :
-       std::initializer_list<std::pair<const char *, const char *>>{
-           {"job-7:worker-0", "job-7:worker-0"}, {"bad\r\nid", nullptr}}) {
-    lupine_test_setenv("LUPINE_WORKLOAD_ID", value);
+  const std::string boot = boot_session_id();
+  struct workload_case {
+    const char *value, *want, *what;
+  };
+  for (const workload_case &c : std::initializer_list<workload_case>{
+           {"job-7:worker-0", "job-7:worker-0",
+            "LUPINE_WORKLOAD_ID identifies the connection"},
+           {nullptr, boot.c_str(),
+            "the boot session ID identifies the connection by default"},
+           {"bad\r\nid", boot.c_str(),
+            "an invalid LUPINE_WORKLOAD_ID is not sent"}}) {
+    if (c.value == nullptr)
+      lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
+    else
+      lupine_test_setenv("LUPINE_WORKLOAD_ID", c.value);
     mock_server srv;
     const std::string server = "127.0.0.1:" + srv.sock.port;
     int rc = lupine_client_transport_open(cfg, server.c_str());
     const char *got = rc == 0 ? rpc_http2_workload_id(&srv.peer) : "failed";
-    check(want == nullptr ? got == nullptr
-                          : got != nullptr && std::string(got) == want,
-          want == nullptr ? "an invalid LUPINE_WORKLOAD_ID is not sent"
-                          : "LUPINE_WORKLOAD_ID identifies the connection");
+    check(c.want[0] == '\0' ? got == nullptr
+                            : got != nullptr && std::string(got) == c.want,
+          c.what);
     lupine_client_transport_close();
   }
   lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
@@ -385,6 +416,7 @@ void test_connection_library() {
   lupine_test_setenv("LUPINE_CONNECTION_LIBRARY",
                      LUPINE_TEST_CONNECTION_LIBRARY);
   {
+    lupine_test_setenv("LUPINE_WORKLOAD_ID", "job-9");
     mock_server served("0123456789abcdef0123456789abcdef", nullptr, AF_INET,
                        "HTTP/1.1 200 OK\r\n\r\n");
     const std::string served_url = "http://127.0.0.1:" + served.sock.port;
@@ -413,9 +445,11 @@ void test_connection_library() {
                          lupine_client_transport_connection(0)) == nullptr,
           "no bulk lanes are dialed past the library");
     const char *workload = rpc_http2_workload_id(&served.peer);
-    check(workload != nullptr &&
-              std::string(workload) == "workload-from-library",
-          "the library's workload ID identifies the connection");
+    check(entry.tunnel_request.find("\r\nx-lupine-workload-id: job-9\r\n") !=
+                  std::string::npos &&
+              workload != nullptr && std::string(workload) == "job-9",
+          "the CONNECT and the HTTP/2 request carry the workload ID");
+    lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
     lupine_client_transport_close();
   }
   {

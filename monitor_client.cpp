@@ -111,11 +111,16 @@ int lupine_report_client_metadata(conn_t *conn, const char *connection_kind) {
   fill_hostname(extended.client.client_hostname,
                 sizeof(extended.client.client_hostname));
 
-  // The workload ID the connection was opened with, already checked there.
-  const std::string &id = conn->workload_id;
-  if (lupine_valid_workload_id(id.data(), id.size())) {
-    extended.workload_id_size = static_cast<uint32_t>(id.size());
-    memcpy(extended.workload_id, id.data(), id.size());
+  const char *id = getenv("LUPINE_WORKLOAD_ID");
+  size_t size =
+      id == nullptr ? 0 : strnlen(id, LUPINE_WORKLOAD_ID_MAX_BYTES + 1);
+  if (lupine_valid_workload_id(id, size)) {
+    extended.workload_id_size = static_cast<uint32_t>(size);
+    if (size)
+      memcpy(extended.workload_id, id, size);
+  } else {
+    LUPINE_LOG_ERROR(
+        "Ignoring invalid LUPINE_WORKLOAD_ID (UTF-8, max 256 bytes)");
   }
   header.payload_size = static_cast<uint32_t>(
       offsetof(lupine_client_metadata_extended, workload_id) +
