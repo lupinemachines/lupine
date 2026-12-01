@@ -812,6 +812,42 @@ static std::mutex &lupine_private_node_mutex() {
   return mutex;
 }
 
+static bool lupine_handle_is_lupine(void *candidate) {
+  if (candidate == nullptr) {
+    return false;
+  }
+  return lupine_real_dlsym(candidate, "cuInit") ==
+             reinterpret_cast<void *>(&cuInit) ||
+         lupine_real_dlsym(candidate, "lupine_prepare_rpc") != nullptr;
+}
+
+static void *lupine_try_open_local_libcuda(const char *path) {
+  if (path == nullptr || path[0] == '\0') {
+    return nullptr;
+  }
+#if defined(_WIN32)
+  HMODULE candidate = LoadLibraryA(path);
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  if (lupine_handle_is_lupine(reinterpret_cast<void *>(candidate))) {
+    FreeLibrary(candidate);
+    return nullptr;
+  }
+  return reinterpret_cast<void *>(candidate);
+#else
+  void *candidate = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+  if (candidate == nullptr) {
+    return nullptr;
+  }
+  if (lupine_handle_is_lupine(candidate)) {
+    dlclose(candidate);
+    return nullptr;
+  }
+  return candidate;
+#endif
+}
+
 static void *lupine_local_libcuda_handle() {
   static std::once_flag once;
   static void *handle = nullptr;
@@ -821,11 +857,9 @@ static void *lupine_local_libcuda_handle() {
 #endif
     const char *override_path = getenv("LUPINE_REAL_LIBCUDA");
 #if defined(_WIN32)
-    if (override_path != nullptr && override_path[0] != '\0') {
-      handle = reinterpret_cast<void *>(LoadLibraryA(override_path));
-      if (handle != nullptr) {
-        return;
-      }
+    handle = lupine_try_open_local_libcuda(override_path);
+    if (handle != nullptr) {
+      return;
     }
     char system_directory[MAX_PATH + 1] = {};
     UINT length = GetSystemDirectoryA(system_directory, MAX_PATH);
@@ -834,7 +868,7 @@ static void *lupine_local_libcuda_handle() {
     }
     std::string path(system_directory, length);
     path += "\\nvcuda.dll";
-    handle = reinterpret_cast<void *>(LoadLibraryA(path.c_str()));
+    handle = lupine_try_open_local_libcuda(path.c_str());
 #else
     const char *paths[] = {
         override_path,
@@ -847,10 +881,7 @@ static void *lupine_local_libcuda_handle() {
         nullptr,
     };
     for (const char *path : paths) {
-      if (path == nullptr || path[0] == '\0') {
-        continue;
-      }
-      handle = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+      handle = lupine_try_open_local_libcuda(path);
       if (handle != nullptr) {
         return;
       }
