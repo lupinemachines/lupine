@@ -1,4 +1,3 @@
-#include "client_bundle.h"
 #include "lupine_log.h"
 #include "process_handoff.h"
 #include "rpc.h"
@@ -205,11 +204,6 @@ struct h2_transport {
   bool shutdown_acknowledged = false;
   std::string peer_cuda_version;
   std::string peer_bulk_token;
-  std::string peer_client_etag;
-  std::string client_etag;
-  std::string client_platform;
-  std::string expected_client_etag;
-  const lupine_client_bundle_registry *client_bundles = nullptr;
   std::string server_version;
   std::string server_bulk_token;
   std::string workload_id;
@@ -555,8 +549,6 @@ constexpr char kLupineWorkloadIdHeader[] = "x-lupine-workload-id";
 constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
-constexpr char kLupineClientEtagHeader[] = "x-lupine-client-etag";
-constexpr char kLupineClientPlatformHeader[] = "x-lupine-client-platform";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
 constexpr char kContentEncodingHeader[] = "content-encoding";
@@ -599,8 +591,6 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
     status_text = "200";
   } else if (status == 409) {
     status_text = "409";
-  } else if (status == 426) {
-    status_text = "426";
   }
   std::array<nghttp2_nv, 9> headers;
   size_t count = 0;
@@ -611,10 +601,6 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (!transport->server_version.empty()) {
     headers[count++] =
         h2_nv(kLupineCudaVersionHeader, transport->server_version.c_str());
-  }
-  if (!transport->expected_client_etag.empty()) {
-    headers[count++] =
-        h2_nv(kLupineClientEtagHeader, transport->expected_client_etag.c_str());
   }
   if (!transport->server_bulk_token.empty()) {
     headers[count++] =
@@ -716,22 +702,6 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     transport->request_received = true;
     bool probe = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
     int status = 200;
-    if (!probe && status == 200 &&
-        (!transport->client_etag.empty() ||
-         !transport->client_platform.empty())) {
-      bool complete = !transport->client_etag.empty() &&
-                      !transport->client_platform.empty();
-      const lupine_client_bundle_payload *bundle =
-          complete ? lupine_client_bundle_lookup(transport->client_bundles,
-                                                 transport->client_platform)
-                   : nullptr;
-      if (bundle != nullptr) {
-        transport->expected_client_etag = bundle->etag;
-      }
-      if (bundle == nullptr || transport->client_etag != bundle->etag) {
-        status = 426;
-      }
-    }
     bool has_va_base = !stream.requested_va_base.empty();
     bool has_va_size = !stream.requested_va_size.empty();
     if (!probe && (has_va_base || has_va_size)) {
@@ -869,8 +839,6 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
     }
     h2_store_header(header, text,
                     {{kLupineWorkloadIdHeader, &transport->workload_id},
-                     {kLupineClientEtagHeader, &transport->client_etag},
-                     {kLupineClientPlatformHeader, &transport->client_platform},
                      {kLupineVaBaseHeader, &stream.requested_va_base},
                      {kLupineVaSizeHeader, &stream.requested_va_size}});
     return 0;
@@ -890,7 +858,6 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
   }
   h2_store_header(header, text,
                   {{kLupineCudaVersionHeader, &transport->peer_cuda_version},
-                   {kLupineClientEtagHeader, &transport->peer_client_etag},
                    {kLupineBulkTokenHeader, &transport->peer_bulk_token},
                    {kLupineVaWindowBaseHeader, &transport->peer_window_base},
                    {kLupineVaWindowSizeHeader, &transport->peer_window_size},
@@ -1486,7 +1453,6 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
                                    bool probe) {
   transport->peer_cuda_version.clear();
   transport->peer_bulk_token.clear();
-  transport->peer_client_etag.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
   transport->peer_window_base.clear();
@@ -1500,20 +1466,6 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   headers[count++] = h2_nv(":authority", "lupine");
   if (!probe) {
     count += h2_encoding_headers(transport->send_encoding, &headers[count]);
-    const char *client_etag = getenv("LUPINE_CLIENT_ETAG");
-    const char *client_platform = getenv("LUPINE_CLIENT_PLATFORM");
-    transport->client_etag =
-        client_etag == nullptr ? std::string() : client_etag;
-    transport->client_platform =
-        client_platform == nullptr ? std::string() : client_platform;
-    if (!transport->client_etag.empty()) {
-      headers[count++] =
-          h2_nv(kLupineClientEtagHeader, transport->client_etag.c_str());
-    }
-    if (!transport->client_platform.empty()) {
-      headers[count++] = h2_nv(kLupineClientPlatformHeader,
-                               transport->client_platform.c_str());
-    }
     if (!conn->workload_id.empty()) {
       headers[count++] =
           h2_nv(kLupineWorkloadIdHeader, conn->workload_id.c_str());
@@ -1571,9 +1523,6 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   }
   if (metadata != nullptr && metadata->bulk_token != nullptr) {
     transport->server_bulk_token = metadata->bulk_token;
-  }
-  if (metadata != nullptr) {
-    transport->client_bundles = metadata->client_bundles;
   }
 
   auto fail = [transport] {
@@ -2017,19 +1966,8 @@ int rpc_http2_client_await_ready(conn_t *conn) {
                        h2_parse_hex(transport->peer_va_base, &peer_base) &&
                        h2_parse_hex(transport->peer_va_size, &peer_size) &&
                        peer_base == conn->va_base && peer_size == conn->va_size;
-  std::string expected_client_etag = transport->peer_client_etag;
   pthread_mutex_unlock(&transport->session_mutex);
 
-  // The server can move to a new bundle between discovery and connect. Do not
-  // misreport that as an arena conflict; the launcher needs to refetch and
-  // restart the process before any CUDA state exists.
-  if (responded && status == 426) {
-    LUPINE_LOG_ERROR("LUPINE client bundle is no longer current"
-                     << (expected_client_etag.empty()
-                             ? ""
-                             : "; server expects " + expected_client_etag));
-    return LUPINE_RPC_HTTP2_CLIENT_MISMATCH;
-  }
   if (conn->va_size == 0) {
     return responded && status == 200 ? 0 : -1;
   }

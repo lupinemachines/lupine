@@ -54,10 +54,25 @@ jobs:
         working-directory: python
         run: uv run --python 3.10 --all-extras pytest
 
-      - name: Build Python packages
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: lupine-client-*
+          path: clients
+
+      - name: Build a wheel per platform, each with its client
         working-directory: python
         run: |
-          uv build --wheel --out-dir dist/lupine
+          set -euo pipefail
+          build() {
+            LUPINE_WHEEL_TAG="py3-none-$1" \
+            LUPINE_CLIENT_DIR="$GITHUB_WORKSPACE/clients/lupine-client-$2" \
+              uv build --wheel --out-dir dist/lupine
+          }
+          build manylinux_2_28_x86_64 linux-x86_64
+          build manylinux_2_28_aarch64 linux-aarch64
+          build macosx_26_0_universal2 macosx-universal2
+          build win_amd64 win-amd64
+          build win_arm64 win-arm64
           python verify_release.py --dist dist
 
       - name: Upload Python package artifacts
@@ -80,9 +95,15 @@ jobs:
         with:
           name: lupine-macos-runtime
           path: macos-runtime
-      - name: Build wheel with application dylibs and no driver
+      - uses: actions/download-artifact@v8
+        with:
+          name: lupine-client-macosx-arm64
+          path: macos-client
+      - name: Build wheel with the client and application dylibs
         working-directory: python
         env:
+          LUPINE_WHEEL_TAG: py3-none-macosx_26_0_arm64
+          LUPINE_CLIENT_DIR: ${{ github.workspace }}/macos-client
           LUPINE_MACOS_RUNTIME_DIR: ${{ github.workspace }}/macos-runtime
         run: |
           uv build --wheel --out-dir dist/macos

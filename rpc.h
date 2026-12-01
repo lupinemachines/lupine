@@ -451,9 +451,6 @@ public:
 
 constexpr int LUPINE_RPC_HTTP2_STREAM_END = -2;
 constexpr int LUPINE_RPC_HTTP2_VA_CONFLICT = -3;
-// The selected native client object no longer matches the server. Retrying an
-// arena slot cannot help; the launcher must fetch the advertised bundle.
-constexpr int LUPINE_RPC_HTTP2_CLIENT_MISMATCH = -4;
 // 0 once all `size` bytes arrived, else LUPINE_RPC_HTTP2_STREAM_END or -1.
 // With `ahead`, also takes up to *ahead already staged bytes into data + size
 // and sets *ahead to how many it took; it never waits for them.
@@ -470,21 +467,18 @@ extern int rpc_http2_client_init(conn_t *conn);
 // for its result.
 extern int rpc_http2_client_retry_handshake(conn_t *conn);
 // Waits for the peer's response headers on the session's own connection and
-// settles the client-bundle check and, when one was requested, the arena
-// verdict. rpc_http2_client_init already does this when an arena was requested;
-// callers that requested none run it themselves, and a caller with no live peer
-// skips it. Returns 0, LUPINE_RPC_HTTP2_VA_CONFLICT, or
-// LUPINE_RPC_HTTP2_CLIENT_MISMATCH.
+// settles, when one was requested, the arena verdict. rpc_http2_client_init
+// already does this when an arena was requested; callers that requested none
+// run it themselves, and a caller with no live peer skips it. Returns 0 or
+// LUPINE_RPC_HTTP2_VA_CONFLICT.
 extern int rpc_http2_client_await_ready(conn_t *conn);
 extern void rpc_http2_client_start_heartbeat(conn_t *conn);
 // Stop receiving and wake RPC waiters without closing the socket. Queued
 // output is drained when the transport is destroyed.
 extern void rpc_http2_shutdown(conn_t *conn);
 extern void rpc_http2_destroy(conn_t *conn);
-struct lupine_client_bundle_registry;
 struct rpc_http2_server_metadata {
   const char *backend_version = nullptr;
-  const lupine_client_bundle_registry *client_bundles = nullptr;
   const char *bulk_token = nullptr;
 };
 // The server routes extra TCP connections that open with the bulk preamble

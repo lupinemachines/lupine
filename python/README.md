@@ -1,25 +1,25 @@
 # lupine Python package
 
-CUDA on any host. The configured LUPINE server publishes its compatible native
-client for Linux (x86_64, aarch64), macOS (universal2), and Windows (amd64,
-arm64): the CUDA **driver API** (`libcuda` / `nvcuda.dll`) and **NVML**. The
-program's own CUDA runtime and libraries run against it: on Linux and Windows
-x86_64 the CUDA `torch` wheels bundle them, and a natively compiled program
-brings its own. NCCL and nvSHMEM cannot work through the driver alone, so
-their shims are loaded when the bundle names them and no native copy (an
-`nvidia-nccl-*` wheel or a system library) is installed.
+CUDA on any host. Each platform wheel carries the native LUPINE client for
+Linux (x86_64, aarch64), macOS (universal2), or Windows (amd64, arm64): the
+CUDA **driver API** (`libcuda` / `nvcuda.dll`) and **NVML**. The program's own
+CUDA runtime and libraries run against it: on Linux and Windows x86_64 the CUDA
+`torch` wheels bundle them, and a natively compiled program brings its own.
+NCCL and nvSHMEM cannot work through the driver alone, so the Linux wheels
+also carry their shims, which load when no native copy (an `nvidia-nccl-*`
+wheel or a system library) is installed.
 
-The ARM64 macOS wheel separately packages NVIDIA's CUDA 13.3 runtime, NVRTC, and cuBLAS,
-converted from its Linux binary by the vendored
+The ARM64 macOS runtime wheel also packages NVIDIA's CUDA 13.3 runtime, NVRTC,
+and cuBLAS, converted from its Linux binary by the vendored
 [machso](https://github.com/kevmo314/machso) compiler. The runtime runs locally
 and makes driver calls through Lupine. It loads with local visibility so its
-embedded Linux libc cannot replace Python's native libc. Intel macOS bundles
-continue to provide the native driver and NVML only.
+embedded Linux libc cannot replace Python's native libc. The macOS wheel on
+PyPI carries the driver and NVML only.
 
-The universal Python wheel contains the adapter and driver loader. ARM64
-macOS additionally needs the [runtime wheel](#arm64-macos-cuda-runtime), which
-packages the converted application dylibs. No local NVIDIA driver or CUDA
-toolkit is needed.
+Each wheel contains the adapter, the loader, and its platform's client. For the
+CUDA runtime on ARM64 macOS, install the
+[runtime wheel](#arm64-macos-cuda-runtime) instead. No local NVIDIA driver or
+CUDA toolkit is needed.
 
 ```python
 import lupine
@@ -35,12 +35,11 @@ with lupine.connect(host="gpu-host:14833") as session:
 ## How it works
 
 ```
-torch / any CUDA binary ─▶ selected shims ──RPC──▶ lupine server ─▶ GPU
+torch / any CUDA binary ─▶ Lupine shims ──RPC──▶ lupine server ─▶ GPU
 ```
 
-`lupine.connect()` exports `LUPINE_SERVER`, downloads and verifies the exact
-client object selected by that server, and preloads it with global visibility
-before CUDA initializes, so:
+`lupine.connect()` exports `LUPINE_SERVER` and preloads the wheel's client with
+global visibility before CUDA initializes, so:
 
 - **PyTorch builds with CUDA** keep their normal `torch.device("cuda:N")`
   dispatch; every driver call their bundled CUDA libraries make lands on the
@@ -57,8 +56,8 @@ before CUDA initializes, so:
 ## ARM64 macOS CUDA runtime
 
 Install the ARM64 macOS runtime wheel from the release assets. It contains
-`libcudart.dylib` and `liblupine_aten.dylib`, but no driver or NVML shim. The
-wheel is split into parts because the converted NVIDIA libraries are large:
+the client's `libcuda.dylib` and `libnvidia-ml.dylib`, and `libcudart.dylib`
+and `liblupine_aten.dylib`. The wheel is split into parts because the converted NVIDIA libraries are large:
 
 ```bash
 # Substitute the release version for VERSION.
@@ -96,9 +95,8 @@ resolves their wheel dependencies, records exact versions and wheel hashes in
 `packages.lock`, and extracts every ELF library as an additional root. Use
 `--requirements packages.lock` to replay those inputs with hash verification. It discovers
 their dependency closure from ELF metadata, and builds one shared libc/TLS
-image. Late-loaded helper SONAMEs resolve to this image automatically. The pure Python
-wheel downloads only driver shims from the selected server. This runtime
-does not supply PyTorch's compiled CUDA operators. Native macOS PyTorch can
+image. Late-loaded helper SONAMEs resolve to this image automatically. This
+runtime does not supply PyTorch's compiled CUDA operators. Native macOS PyTorch can
 use the custom Lupine backend below.
 
 The GPU integration checks in `tests/test_macos_runtime.py` cover discovery,
@@ -178,7 +176,7 @@ PyTorch CUDA operators. The build prepares this library separately and links it
 against the converted SDK so NVIDIA library blobs are shared.
 
 Run `tests/test_native_torch.py` separately on the Mac with
-`LUPINE_TEST_NATIVE_TORCH=1` and the server and bundle configured. It checks GPU arithmetic, strided views, exact int64
+`LUPINE_TEST_NATIVE_TORCH=1`, the server configured, and the runtime wheel installed. It checks GPU arithmetic, strided views, exact int64
 copies, reductions, matrix multiplication and its gradients against CPU
 PyTorch results, and explicit rejection of unsupported operators.
 
@@ -186,11 +184,10 @@ PyTorch results, and explicit rejection of unsupported operators.
 
 NVIDIA publishes no CUDA runtime for Windows arm64, so a CUDA PyTorch there
 is the x64 `torch` wheel with its bundled NVIDIA DLLs, running in an **x64
-Python** under the OS's built-in x64 emulation. The loader keys the bundle on
-the interpreter, not the machine: an x64 Python selects the `windows/amd64`
-client (`platform.machine()` reports the machine's `ARM64` for it, which
-would pick the wrong one), a native arm64 Python selects `windows/arm64`,
-which carries the driver and NVML. The shim is user mode and the GPU
+Python** under the OS's built-in x64 emulation. pip picks the wheel by the
+interpreter, not the machine: an x64 Python installs the `win_amd64` wheel,
+and a native arm64 Python the `win_arm64` wheel, which carries the driver and
+NVML. The shim is user mode and the GPU
 work is remote, so emulated CPU speed is acceptable.
 
 ```powershell
@@ -212,12 +209,12 @@ that CUDA torch needs the x64 interpreter.
   is the default. Returns a `Session`; usable with or without `with`.
 - `session.devices()` / `session.device(i=0)` — Lupine devices on macOS,
   or CUDA devices for a CUDA-enabled PyTorch on Linux/Windows.
-- `lupine.load_native()` / `lupine.libdir()` — load/inspect the selected
+- `lupine.load_native()` / `lupine.libdir()` — load/inspect the packaged
   shims without torch.
 - `LUPINE_LIBDIR` — load shims from a custom directory (e.g. a newer build).
-  The directory is filtered by the same names as a bundle: the driver and
-  NVML load, and NCCL and nvSHMEM when present and not installed natively.
-- `TRITON_LIBCUDA_PATH` — defaults to the selected shim directory so
+  The driver and NVML load from it, and NCCL and nvSHMEM when present and not
+  installed natively.
+- `TRITON_LIBCUDA_PATH` — defaults to the shim directory so
   `torch.compile` can link Triton's launcher; an explicit value is preserved.
 
 On macOS use `session.device()` or `device="lupine"` with the native backend.
@@ -230,12 +227,13 @@ The package depends on nothing but the standard library.
 ```
 lupine/
   __init__.py    Session / connect() adapter
-  _bundles.py    server bundle resolution, verification, and caching
   _native.py     shim discovery + preloading
+  _libs/         the platform's client, in a platform wheel
   _backend/      native PyTorch device registration, dylib bindings, and GPU kernels
 ```
 
-No native object ships in the wheel. Server workflows publish the clients
-for CMake to embed, and the bundle manifest names the shims it carries; the
-loader loads the driver, NVML, and the conditional NCCL / nvSHMEM shims by
-those names.
+`hatch_build.py` packages a platform's client into its wheel: the client
+native-clients.yml builds (`LUPINE_CLIENT_DIR`), with that platform's tag
+(`LUPINE_WHEEL_TAG`), and on ARM64 macOS the runtime
+(`LUPINE_MACOS_RUNTIME_DIR`). The loader loads the driver, NVML, and the
+conditional NCCL / nvSHMEM shims by name.
