@@ -41,6 +41,7 @@
 
 #include "cache.h"
 #include "codegen/gen_rpc_ids.h"
+#include "context_acquire_retry.h"
 #include "cuda_server.h"
 #include "cuda_server_memcpy.h"
 #include "events.h"
@@ -3080,13 +3081,26 @@ static int lupine_handle_context_acquire(conn_t *conn, bool primary) {
     return -1;
   }
   CUcontext context = nullptr;
+  size_t oom_retries = 0;
   lupine_server_begin_lifecycle_transaction(conn);
   lupine_monitoring_begin_context_create(device);
-  CUresult result = primary ? cuDevicePrimaryCtxRetain(&context, device)
-                            : cuCtxCreate_v2(&context, flags, device);
+  CUresult result = lupine::retry_context_acquire_on_oom(
+      CUDA_ERROR_OUT_OF_MEMORY,
+      [&] {
+        context = nullptr;
+        return primary ? cuDevicePrimaryCtxRetain(&context, device)
+                       : cuCtxCreate_v2(&context, flags, device);
+      },
+      lupine::kContextAcquireOomMaxRetries,
+      lupine::kContextAcquireOomRetryBudget, &oom_retries);
   lupine_monitoring_end_context_create(result == CUDA_SUCCESS);
   lupine_server_note_context(conn, context, result, primary ? device : -1);
   lupine_server_end_lifecycle_transaction(conn);
+  if (oom_retries > 0) {
+    LUPINE_TRACE_LOG("LUPINE context acquire primary="
+                     << primary << " device=" << device
+                     << " oom_retries=" << oom_retries << " result=" << result);
+  }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &context, sizeof(context)) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||

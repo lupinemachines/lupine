@@ -737,6 +737,10 @@ if(BUILD_TESTING)
     lupine_apply_sanitizer(fatbin_filter_test)
     add_test(NAME fatbin_filter_test COMMAND fatbin_filter_test)
 
+    add_executable(context_acquire_retry_test context_acquire_retry_test.cpp)
+    lupine_apply_sanitizer(context_acquire_retry_test)
+    add_test(NAME context_acquire_retry_test COMMAND context_acquire_retry_test)
+
     if(LUPINE_BUILD_CUDA)
         add_executable(deviceptr_allocations_test
             ${CMAKE_CURRENT_SOURCE_DIR}/deviceptr_allocations_test.cpp
