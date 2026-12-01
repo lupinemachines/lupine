@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lupine"
 version = "2.1.0"
-description = "CUDA on any host: server-selected LUPINE client plus PyTorch adapter"
+description = "CUDA on any host: the LUPINE client plus a PyTorch adapter"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -19,8 +19,8 @@ dev = ["pytest>=8.0"]
 
 [tool.hatch.build.targets.wheel]
 packages = ["lupine"]
-# Driver and NVML shims are always downloaded from the bound server.
-# The Mac wheel hook explicitly includes only its two application dylibs.
+# Native libraries reach lupine/_libs only through the build hook
+# (hatch_build.py), from the client a platform wheel packages.
 # The torch backend extension (lupine/_backend/_C) is built per torch release
 # from a checkout and never ships in the pure wheel either.
 exclude = ["lupine/_libs/**", "lupine/_backend/_C*", "lupine/_backend/build/**"]

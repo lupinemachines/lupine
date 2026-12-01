@@ -20,8 +20,6 @@ set(LUPINE_CUDA_VERSION_OVERRIDE "" CACHE STRING
     "CUDA version reported by an SDK-free server build")
 set(LUPINE_PRECOMPILED_OPS "" CACHE PATH
     "Optional directory containing precompiled device operations")
-set(LUPINE_CLIENT_BUNDLE_INPUT "" CACHE PATH
-    "Directory containing staged native clients to embed in the server")
 
 # Sanitizers are applied only to the CPU-only *_test executables. Set to a
 # -fsanitize value such as "address,undefined" or "thread"; empty disables.
@@ -315,7 +313,6 @@ add_library(lupine_rpc_core STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/h2.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_stdout.cpp
-    ${CMAKE_CURRENT_SOURCE_DIR}/client_bundle.cpp
 )
 lupine_internal_target(lupine_rpc_core)
 target_include_directories(lupine_rpc_core
@@ -666,84 +663,6 @@ if(LUPINE_BUILD_SERVER)
         ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(lupine_server_runtime PRIVATE
         lupine_rpc_core lupine_ipc ${CMAKE_DL_LIBS})
-    if(LUPINE_CLIENT_BUNDLE_INPUT)
-        if(NOT IS_DIRECTORY "${LUPINE_CLIENT_BUNDLE_INPUT}")
-            message(FATAL_ERROR
-                "LUPINE_CLIENT_BUNDLE_INPUT is not a directory: ${LUPINE_CLIENT_BUNDLE_INPUT}")
-        endif()
-        find_program(UV_EXECUTABLE uv REQUIRED)
-        set(LUPINE_CLIENT_BUNDLE_GENERATED_DIR
-            ${CMAKE_CURRENT_BINARY_DIR}/client-bundles)
-
-        # A bundle carries the driver, NVML and, where the platform builds
-        # them, the NCCL and nvSHMEM shims, which cannot work through the
-        # driver by itself. The NCCL and nvSHMEM majors move independently of
-        # the toolkit's, so their names come from the directory; only the two
-        # every client must have are required.
-        function(lupine_embed_client_bundle tag platforms)
-            set(input_dir
-                ${LUPINE_CLIENT_BUNDLE_INPUT}/lupine-client-${tag})
-            file(GLOB staged RELATIVE ${input_dir}
-                ${input_dir}/libcuda.so.* ${input_dir}/libnvidia-ml.so.*
-                ${input_dir}/libnccl.so.* ${input_dir}/libnvshmem_host.so.*
-                ${input_dir}/libcuda.dylib ${input_dir}/libnvidia-ml.dylib
-                ${input_dir}/nvcuda.dll ${input_dir}/nvml.dll)
-            list(SORT staged)
-            set(files ${staged})
-            foreach(required IN LISTS ARGN)
-                if(NOT required IN_LIST files)
-                    message(FATAL_ERROR
-                        "${tag} client bundle is missing ${required} in ${input_dir}")
-                endif()
-            endforeach()
-            set(output_dir ${LUPINE_CLIENT_BUNDLE_GENERATED_DIR}/${tag})
-            set(archive ${output_dir}/client.zip)
-            set(source ${LUPINE_CLIENT_BUNDLE_GENERATED_DIR}/${tag}.cpp)
-            string(REPLACE "-" "_" symbol ${tag})
-            set(inputs)
-            foreach(file IN LISTS files)
-                list(APPEND inputs ${input_dir}/${file})
-            endforeach()
-            add_custom_command(
-                OUTPUT ${source}
-                BYPRODUCTS ${archive}
-                COMMAND ${UV_EXECUTABLE} run --script
-                        ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_codegen.py
-                        ${input_dir} ${archive} "${platforms}"
-                        lupine_embedded_client_bundle_${symbol} ${source} ${files}
-                DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/bundle_codegen.py
-                        ${inputs}
-                COMMENT "Embedding ${tag} client bundle"
-                VERBATIM)
-            target_sources(lupine_server_runtime PRIVATE ${source})
-        endfunction()
-
-        lupine_embed_client_bundle(linux-x86_64 "linux/amd64"
-            libcuda.so.1 libnvidia-ml.so.1)
-        lupine_embed_client_bundle(linux-aarch64 "linux/arm64"
-            libcuda.so.1 libnvidia-ml.so.1)
-        # Serve the ARM64 driver built at this server revision. CUDA runtimes
-        # belong to the application and must never enter the driver bundle.
-        if(EXISTS ${LUPINE_CLIENT_BUNDLE_INPUT}/lupine-client-macosx-arm64/libcuda.dylib)
-            lupine_embed_client_bundle(macosx-universal2 "macos/amd64"
-                libcuda.dylib libnvidia-ml.dylib)
-            lupine_embed_client_bundle(macosx-arm64 "macos/arm64"
-                libcuda.dylib libnvidia-ml.dylib)
-            target_compile_definitions(lupine_server_runtime PRIVATE
-                LUPINE_EMBED_MACOS_ARM64_CLIENT)
-        else()
-            lupine_embed_client_bundle(macosx-universal2 "macos/amd64;macos/arm64"
-                libcuda.dylib libnvidia-ml.dylib)
-        endif()
-        lupine_embed_client_bundle(win-amd64 "windows/amd64"
-            nvcuda.dll nvml.dll)
-        lupine_embed_client_bundle(win-arm64 "windows/arm64"
-            nvcuda.dll nvml.dll)
-        target_compile_definitions(lupine_server_runtime PRIVATE
-            LUPINE_EMBED_CLIENT_BUNDLES)
-        message(STATUS
-            "Embedding server client bundles from: ${LUPINE_CLIENT_BUNDLE_INPUT}")
-    endif()
     if(LUPINE_BUILD_CUDA)
         target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_CUDA_BACKEND

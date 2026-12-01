@@ -1,4 +1,3 @@
-#include "client_bundle.h"
 #include "lupine_log.h"
 #include "monitoring.h"
 #include "process_handoff.h"
@@ -933,71 +932,6 @@ void test_head_probe_cuda_version_metadata(const char *expected_cuda_version) {
   }
 }
 
-constexpr char kClientBundleEtag[] =
-    "\"sha256:"
-    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"";
-const char kClientBundleData[] = "bundle";
-const lupine_client_bundle_chunk kClientBundleChunks[] = {
-    {kClientBundleData, sizeof(kClientBundleData) - 1},
-};
-const lupine_client_bundle_payload kClientBundle = {
-    kClientBundleEtag, "sha-256=:YnVuZGxl:", kClientBundleChunks, 1,
-    sizeof(kClientBundleData) - 1};
-const lupine_client_bundle_entry kClientBundleEntries[] = {
-    {"linux/amd64", &kClientBundle},
-};
-const lupine_client_bundle_registry kClientBundles = {kClientBundleEntries, 1};
-
-// The selected object's ETag rides the session's own connection, so the
-// server can close a discovery/connect race without a second dial.
-void test_client_await_ready_accepts_current_bundle() {
-  lupine_test_setenv("LUPINE_CLIENT_ETAG", kClientBundleEtag);
-  lupine_test_setenv("LUPINE_CLIENT_PLATFORM", "linux/amd64");
-  h2_pair pair;
-  init_pair_sockets(&pair);
-
-  int ready = -1;
-  std::thread client([&] {
-    require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
-    ready = rpc_http2_client_await_ready(&pair.client);
-  });
-  rpc_http2_server_metadata metadata = {nullptr, &kClientBundles};
-  require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 0,
-          "server rejected current client bundle");
-  client.join();
-
-  lupine_test_unsetenv("LUPINE_CLIENT_ETAG");
-  lupine_test_unsetenv("LUPINE_CLIENT_PLATFORM");
-  require(ready == 0, "current client bundle was not accepted");
-}
-
-void test_client_await_ready_rejects_stale_bundle() {
-  lupine_test_setenv(
-      "LUPINE_CLIENT_ETAG",
-      "\"sha256:"
-      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\"");
-  lupine_test_setenv("LUPINE_CLIENT_PLATFORM", "linux/amd64");
-  h2_pair pair;
-  init_pair_sockets(&pair);
-
-  int ready = 0;
-  std::thread client([&] {
-    require(rpc_http2_client_init(&pair.client) == 0, "client h2 init failed");
-    ready = rpc_http2_client_await_ready(&pair.client);
-  });
-  rpc_http2_server_metadata metadata = {nullptr, &kClientBundles};
-  require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 1,
-          "server dispatched a stale client bundle");
-  require(rpc_http2_server_graceful_shutdown(&pair.server) == 0,
-          "server did not finish the rejected handshake gracefully");
-  client.join();
-
-  lupine_test_unsetenv("LUPINE_CLIENT_ETAG");
-  lupine_test_unsetenv("LUPINE_CLIENT_PLATFORM");
-  require(ready == LUPINE_RPC_HTTP2_CLIENT_MISMATCH,
-          "stale client bundle did not report a client mismatch");
-}
-
 #if !defined(_WIN32) && !defined(__APPLE__)
 void test_client_retries_va_conflict_on_same_connection() {
   h2_pair pair;
@@ -1052,7 +986,6 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
     token = peer_token == nullptr ? "" : peer_token;
   });
   const rpc_http2_server_metadata metadata = {
-      nullptr,
       nullptr,
       advertise ? "0123456789abcdef0123456789abcdef" : nullptr,
   };
@@ -2957,8 +2890,6 @@ int main() {
   RUN_CASE(test_server_to_client_after_request_headers());
   RUN_CASE(test_head_probe_cuda_version_metadata(LUPINE_CUDA_VERSION));
   RUN_CASE(test_head_probe_cuda_version_metadata(nullptr));
-  RUN_CASE(test_client_await_ready_accepts_current_bundle());
-  RUN_CASE(test_client_await_ready_rejects_stale_bundle());
 #if !defined(_WIN32) && !defined(__APPLE__)
   RUN_CASE(test_client_retries_va_conflict_on_same_connection());
 #endif

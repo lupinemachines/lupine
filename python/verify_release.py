@@ -26,8 +26,8 @@ def _normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-# Required driver providers stay stable; the Mac wheel separately packages
-# its application runtime without changing the server's driver bundle.
+# Required driver providers stay stable; the ARM64 macOS wheel also packages
+# its application runtime.
 REQUIRED = {
     "linux": ("libcuda.so.1", "libnvidia-ml.so.1"),
     "darwin": ("libcuda.dylib", "libnvidia-ml.dylib"),
@@ -35,6 +35,15 @@ REQUIRED = {
 }
 CONDITIONAL = {"libnccl", "libnvshmem_host"}
 RUNTIMES = {"darwin": ("libcudart.dylib", "liblupine_aten.dylib")}
+# The platform wheels published to PyPI, each with its client's platform.
+PLATFORM_WHEELS = {
+    "manylinux_2_28_x86_64": "linux",
+    "manylinux_2_28_aarch64": "linux",
+    "macosx_26_0_universal2": "darwin",
+    "win_amd64": "win32",
+    "win_arm64": "win32",
+}
+MACOS_RUNTIME_WHEEL = "macosx_26_0_arm64"
 
 
 def verify_loader(source: bytes) -> None:
@@ -72,65 +81,71 @@ def verify_metadata(tag: str | None = None) -> str:
     return version
 
 
+def _wheel(path: Path, version: str) -> tuple[str, set[str]]:
+    """A lupine wheel's platform tag and the native files it packages."""
+
+    with zipfile.ZipFile(path) as archive:
+        names = set(archive.namelist())
+        metadata_paths = [name for name in names if name.endswith(".dist-info/METADATA")]
+        if len(metadata_paths) != 1:
+            raise ValueError(f"{path} has {len(metadata_paths)} METADATA files")
+        metadata = BytesParser().parsebytes(archive.read(metadata_paths[0]))
+        if _normalized(metadata["Name"]) != "lupine" or metadata["Version"] != version:
+            raise ValueError(f"{path.name} is not lupine {version}")
+        verify_loader(archive.read("lupine/_native.py"))
+        native = {name for name in names if name.startswith("lupine/_libs/")}
+        for name in native:
+            if archive.getinfo(name).file_size == 0:
+                raise ValueError(f"{path.name} packages an empty {name}")
+    return path.name.removesuffix(".whl").rsplit("-", 1)[1], native
+
+
+def _client(native: set[str], platform: str, extra: tuple[str, ...] = ()) -> None:
+    """Native files form the platform's client: its required shims, NCCL and
+    nvSHMEM on Linux, and extra."""
+
+    files = {name.removeprefix("lupine/_libs/") for name in native}
+    required = set(REQUIRED[platform]) | set(extra)
+    if not required <= files:
+        raise ValueError(f"{platform} wheel is missing {sorted(required - files)}")
+    stray = {
+        name for name in files - required if name.split(".", 1)[0] not in CONDITIONAL
+    }
+    if stray or (platform != "linux" and files != required):
+        raise ValueError(f"{platform} wheel packages unexpected files: {sorted(files - required)}")
+
+
 def verify_wheels(directory: Path, version: str) -> None:
-    found: dict[str, tuple[str, set[str]]] = {}
-
-    for wheel in directory.rglob("*.whl"):
-        with zipfile.ZipFile(wheel) as archive:
-            names = set(archive.namelist())
-            metadata_paths = [
-                name for name in names if name.endswith(".dist-info/METADATA")
-            ]
-            if len(metadata_paths) != 1:
-                raise ValueError(f"{wheel} has {len(metadata_paths)} METADATA files")
-            metadata = BytesParser().parsebytes(archive.read(metadata_paths[0]))
-            if "lupine/_native.py" in names:
-                verify_loader(archive.read("lupine/_native.py"))
-
-        name = _normalized(metadata["Name"])
-        if name in found:
-            raise ValueError(f"multiple wheels found for {name}")
-        native_files = {path for path in names if path.startswith("lupine/_libs/")}
-        found[name] = (metadata["Version"], native_files)
-
-    if set(found) != {"lupine"}:
-        raise ValueError(f"expected only the lupine wheel, found {sorted(found)}")
-
-    for name, (wheel_version, native_files) in found.items():
-        if wheel_version != version:
-            raise ValueError(
-                f"{name} wheel has version {wheel_version}, expected {version}"
-            )
-        if native_files:
-            raise ValueError(
-                f"{name} wheel must be pure Python, found {sorted(native_files)}"
-            )
+    found: dict[str, set[str]] = {}
+    for path in directory.rglob("*.whl"):
+        tag, native = _wheel(path, version)
+        if tag in found:
+            raise ValueError(f"multiple {tag} wheels")
+        found[tag] = native
+    if set(found) != set(PLATFORM_WHEELS):
+        raise ValueError(
+            f"expected the {sorted(PLATFORM_WHEELS)} wheels, found {sorted(found)}"
+        )
+    for tag, native in found.items():
+        _client(native, PLATFORM_WHEELS[tag])
 
 
 def verify_macos_wheel(directory: Path, version: str) -> None:
     wheels = list(directory.glob("*.whl"))
-    if len(wheels) != 1 or not wheels[0].name.endswith("-py3-none-macosx_26_0_arm64.whl"):
+    if len(wheels) != 1:
         raise ValueError("expected one ARM64 macOS runtime wheel")
-    expected = {f"lupine/_libs/{name}" for name in RUNTIMES["darwin"]}
+    tag, native = _wheel(wheels[0], version)
+    if tag != MACOS_RUNTIME_WHEEL:
+        raise ValueError(f"the ARM64 macOS runtime wheel is tagged {tag}")
+    _client(native, "darwin", RUNTIMES["darwin"])
     with zipfile.ZipFile(wheels[0]) as archive:
-        names = set(archive.namelist())
-        native = {name for name in names if name.endswith((".dylib", ".so", ".dll"))}
-        if native != expected:
-            raise ValueError(f"Mac wheel must contain only application dylibs: {native}")
-        metadata_path = next(name for name in names if name.endswith(".dist-info/METADATA"))
-        metadata = BytesParser().parsebytes(archive.read(metadata_path))
-        if metadata["Name"] != "lupine" or metadata["Version"] != version:
-            raise ValueError("Mac wheel metadata does not match the release")
-        verify_loader(archive.read("lupine/_native.py"))
-        for name in expected:
+        for name in sorted(native):
             with archive.open(name) as source:
                 digest = hashlib.sha256()
                 size = 0
                 while block := source.read(1024 * 1024):
                     digest.update(block)
                     size += len(block)
-                if not size:
-                    raise ValueError(f"Mac wheel runtime is empty: {name}")
                 print(f"Verified {name}: {size} bytes, sha256:{digest.hexdigest()}")
 
 
@@ -138,7 +153,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", help="GitHub release tag to validate")
     parser.add_argument("--dist", type=Path, help="directory containing built wheels")
-    parser.add_argument("--macos-dist", type=Path, help="directory containing the Mac runtime wheel")
+    parser.add_argument("--macos-dist", type=Path, help="directory containing the ARM64 macOS runtime wheel")
     args = parser.parse_args(argv)
 
     try:

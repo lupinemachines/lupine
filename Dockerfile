@@ -9,8 +9,6 @@ FROM nvidia/cuda:${CUDA_VERSION}-${CUDA_IMAGE_FLAVOR}-ubuntu${UBUNTU_VERSION} AS
 
 FROM --platform=${ROCM_SDK_PLATFORM} ${ROCM_SDK_IMAGE} AS rocm-sdk
 
-FROM ghcr.io/astral-sh/uv:0.9.18-python3.12-bookworm-slim@sha256:0b074d1ae15f5c3f1861354917d356e5afbd5a4c53c1190e81ad2f2add46e45b AS uv
-
 FROM cuda-sdk AS cuda-ops
 
 ARG DEBIAN_FRONTEND=noninteractive
@@ -64,7 +62,6 @@ FROM ubuntu:${UBUNTU_VERSION} AS builder
 
 ARG DEBIAN_FRONTEND=noninteractive
 ARG CMAKE_BUILD_TYPE=Release
-ARG LUPINE_CLIENT_BUNDLE_INPUT
 ARG CUDA_VERSION
 
 # Device operations are precompiled in their own SDK stages. The main builder
@@ -78,7 +75,6 @@ COPY --from=nvshmem-headers /opt/nvshmem/include/ /opt/nvshmem/include/
 COPY --from=cuda-sdk /usr/local/cuda/lib64/stubs/libcuda.so /usr/local/cuda/lib64/stubs/libcuda.so
 COPY --from=cuda-ops /opt/lupine-precompiled-ops/ /opt/lupine-precompiled-ops/
 COPY --from=rocm-sdk /opt/rocm/include/ /opt/rocm/include/
-COPY --from=uv /usr/local/bin/uv /usr/local/bin/uv
 
 ENV CUDA_HOME=/usr/local/cuda
 
@@ -102,7 +98,6 @@ RUN cmake -S /opt/lupine -B /opt/lupine/build \
       -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
       -DLUPINE_CUDA_DRIVER_LIBRARY="${CUDA_HOME}/lib64/stubs/libcuda.so" \
       -DLUPINE_CUDA_VERSION_OVERRIDE="${CUDA_VERSION}" \
-      -DLUPINE_CLIENT_BUNDLE_INPUT="${LUPINE_CLIENT_BUNDLE_INPUT}" \
       -DLUPINE_NVSHMEM_INCLUDE_DIR=/opt/nvshmem/include \
       -DLUPINE_PRECOMPILED_OPS=/opt/lupine-precompiled-ops
 
@@ -118,10 +113,6 @@ RUN cmake --build /opt/lupine/build --parallel \
        fi
 
 FROM builder AS server-build
-
-ARG LUPINE_CLIENT_BUNDLE_INPUT
-
-RUN test -n "${LUPINE_CLIENT_BUNDLE_INPUT}"
 
 RUN cmake --build /opt/lupine/build --parallel --target lupine_driver_server
 

@@ -419,7 +419,7 @@ jobs:
           esac
           ls -1 client
 
-      - name: Upload application runtime separately from server drivers
+      - name: Upload the application runtime separately from the client
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
         uses: actions/upload-artifact@v7
         with:
@@ -454,7 +454,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p client
-          # Only driver shims go into server client bundles.
+          # Each shim both thin clients carry, in both architectures.
           for path in thin/lupine-client-macosx-arm64/*.dylib; do
             lib="$(basename "$path")"
             test -f "thin/lupine-client-macosx-x86_64/$lib" || continue

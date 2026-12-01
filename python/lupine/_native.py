@@ -1,10 +1,9 @@
 """Native LUPINE client library loader.
 
-LUPINE servers publish the compatible client for every supported platform.
-The loader downloads the exact bundle selected by ``LUPINE_SERVER`` before
-CUDA consumers are imported. The ARM64 macOS wheel packages the converted
-CUDA runtime and operators; the wire-compatible driver and NVML always come
-from the selected server (or an explicit development ``LUPINE_LIBDIR``).
+Each platform wheel packages the native client in ``lupine/_libs``: the
+CUDA driver API and NVML shims, and on Linux the NCCL and nvSHMEM shims. The
+ARM64 macOS wheel also packages the converted CUDA runtime and operators. A
+development ``LUPINE_LIBDIR`` points at another client directory instead.
 
 ``load()`` preloads the driver and NVML shims, then the packaged CUDA runtime:
 
@@ -18,9 +17,8 @@ win-*         nvcuda.dll         nvml.dll
 ============= ================== ====================
 
 NCCL and nvSHMEM cannot work through the driver alone, so their shims are
-loaded when the bundle names them and the platform has no native copy (an
-``nvidia-nccl-*`` wheel or a system library). A bundle names its shims in its
-manifest; a ``LUPINE_LIBDIR`` directory is filtered by the same names.
+loaded when the client has them and the platform has no native copy (an
+``nvidia-nccl-*`` wheel or a system library).
 
 The shims are preloaded with global visibility so that CUDA consumers
 resolve them instead of (or, where a real NVIDIA stack exists, in front of)
@@ -41,12 +39,11 @@ import ctypes.util
 import importlib.util
 import os
 import sys
+import sysconfig
 from pathlib import Path
 
-from . import _bundles
-
-# Shims every bundle must carry, in load order: the driver first, because
-# every other shim links against it.
+# Shims every client carries, in load order: the driver first, because every
+# other shim links against it.
 _REQUIRED = {
     "linux": ("libcuda.so.1", "libnvidia-ml.so.1"),
     "darwin": ("libcuda.dylib", "libnvidia-ml.dylib"),
@@ -55,48 +52,39 @@ _REQUIRED = {
 
 _DRIVER = {"linux": "libcuda.so.1", "darwin": "libcuda.dylib", "win32": "nvcuda.dll"}
 
-# The ARM64 macOS wheel packages these application libraries independently of
-# server-selected drivers. Their embedded Linux libc must stay local.
+# The ARM64 macOS wheel also packages these application libraries. Their
+# embedded Linux libc must stay local.
 _RUNTIMES = {"darwin": ("libcudart.dylib", "liblupine_aten.dylib")}
 
-# Shims loaded only when the bundle carries them and no native library
-# answers to the same soname: soname stem -> (``nvidia.*`` wheel package,
+# Shims loaded only when the client has them and no native library answers to
+# the same soname: soname stem -> (``nvidia.*`` wheel package,
 # ``ctypes.util.find_library`` name).
 _CONDITIONAL = {
     "libnccl": ("nvidia.nccl", "nccl"),
     "libnvshmem_host": ("nvidia.nvshmem", "nvshmem_host"),
 }
 
+_SUFFIX = {"linux": ".so", "darwin": ".dylib", "win32": ".dll"}
+
 _loaded: dict[str, str] = {}
-_names: tuple[str, ...] = ()
 
 
-def libdir() -> Path | None:
-    """Directory holding the selected native client for this platform."""
+def libdir() -> Path:
+    """Directory holding the native client: ``LUPINE_LIBDIR``, else the wheel's."""
 
     override = os.environ.get("LUPINE_LIBDIR")
-    if override:
-        return Path(override)
-    from . import LupineError, _servers_from_env
+    return Path(override) if override else Path(__file__).parent / "_libs"
 
-    servers = _servers_from_env()
-    if servers:
-        required = _REQUIRED.get(sys.platform)
-        if required is None:
-            raise LupineError(f"Unsupported LUPINE client platform: {sys.platform}")
-        try:
-            directory, etag, platform_key, names = _bundles.resolve(servers, required)
-        except Exception as exc:
-            raise LupineError(
-                f"Could not resolve the server's LUPINE client: {exc}"
-            ) from exc
-        global _names
-        _names = names
-        os.environ["LUPINE_LIBDIR"] = str(directory)
-        os.environ["LUPINE_CLIENT_ETAG"] = etag
-        os.environ["LUPINE_CLIENT_PLATFORM"] = platform_key
-        return directory
-    return None
+
+def native_arm64_windows() -> bool:
+    """A native arm64 Python on Windows on ARM.
+
+    NVIDIA publishes no CUDA runtime for Windows arm64, so such a process gets
+    the driver and NVML only; a CUDA PyTorch needs an x64 Python, which the OS
+    runs under emulation.
+    """
+
+    return sys.platform == "win32" and sysconfig.get_platform() == "win-arm64"
 
 
 def _soname_stem(name: str) -> str:
@@ -118,27 +106,15 @@ def _native_available(package: str, library: str) -> bool:
 
 
 def _shim_names(directory: Path) -> tuple[str, ...]:
-    """The shims to load from the selected directory, driver first.
+    """The shims to load from the client directory, driver first."""
 
-    A resolved bundle names its files in its manifest; ``LUPINE_LIBDIR``
-    points at a plain directory instead, so its contents stand in. Either
-    way only driver shims are selected; runtimes come from the package.
-    """
-
-    if _names:
-        names = _names
-    else:
-        suffixes = {"linux": ".so", "darwin": ".dylib", "win32": ".dll"}
-        suffix = suffixes[sys.platform]
-        names = tuple(
-            sorted(
-                entry.name
-                for entry in directory.iterdir()
-                if suffix in entry.name and entry.is_file()
-            )
-        )
-    selected = [name for name in _REQUIRED[sys.platform] if name in names]
-    for name in names:
+    present = sorted(
+        entry.name
+        for entry in directory.iterdir()
+        if _SUFFIX[sys.platform] in entry.name and entry.is_file()
+    )
+    selected = [name for name in _REQUIRED[sys.platform] if name in present]
+    for name in present:
         native = _CONDITIONAL.get(_soname_stem(name))
         if native is not None and (name in _loaded or not _native_available(*native)):
             selected.append(name)
@@ -150,24 +126,20 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
 
     Returns a map of library name to loaded path. Idempotent: later calls
     only load libraries not already loaded into this process. Raises
-    ``LupineError`` (from :mod:`lupine`) when the client cannot be selected
-    and ``missing_ok`` is false.
+    ``LupineError`` (from :mod:`lupine`) when there is no client and
+    ``missing_ok`` is false.
     """
 
     from . import LupineError
 
-    try:
-        directory = libdir()
-    except LupineError:
-        if missing_ok:
-            return dict(_loaded)
-        raise
-    if sys.platform not in _REQUIRED or directory is None or not directory.is_dir():
+    directory = libdir()
+    if sys.platform not in _REQUIRED or not directory.is_dir():
         if missing_ok:
             return dict(_loaded)
         raise LupineError(
             "No LUPINE native client for this platform "
-            f"({sys.platform}); set LUPINE_SERVER or LUPINE_LIBDIR."
+            f"({sys.platform}): install a platform wheel of lupine, or set "
+            "LUPINE_LIBDIR."
         )
 
     names = _shim_names(directory)
@@ -175,7 +147,7 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
     if missing:
         if missing_ok:
             return dict(_loaded)
-        raise LupineError(f"Selected LUPINE client is missing: {sorted(missing)}")
+        raise LupineError(f"The LUPINE client is missing: {sorted(missing)}")
 
     if sys.platform == "win32":
         # LoadLibrary search order includes directories added here; CUDA
@@ -193,7 +165,7 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
         if not path.exists():
             if missing_ok:
                 continue
-            raise LupineError(f"Selected LUPINE library missing: {path}")
+            raise LupineError(f"LUPINE library missing: {path}")
         ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
         _loaded[name] = str(path)
     runtime_names = _RUNTIMES.get(sys.platform, ())

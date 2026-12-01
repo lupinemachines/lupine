@@ -141,22 +141,9 @@ def test_libdir_override(monkeypatch, tmp_path):
     assert _native.libdir() == tmp_path
 
 
-def test_libdir_keeps_configured_server(monkeypatch, tmp_path):
-    monkeypatch.setenv("LUPINE_SERVER", "https://gw-east.lupine.sh")
+def test_libdir_defaults_to_the_packaged_client(monkeypatch):
     monkeypatch.delenv("LUPINE_LIBDIR", raising=False)
-    monkeypatch.setattr(
-        _native._bundles,
-        "resolve",
-        lambda servers, names: (
-            tmp_path,
-            '"sha256:' + "a" * 64 + '"',
-            "linux/amd64",
-            names,
-        ),
-    )
-
-    assert _native.libdir() == tmp_path
-    assert os.environ["LUPINE_SERVER"] == "https://gw-east.lupine.sh"
+    assert _native.libdir() == Path(_native.__file__).parent / "_libs"
 
 
 def test_load_missing_ok_without_libs(monkeypatch, tmp_path):
@@ -218,7 +205,6 @@ _PROBE = {
 def _record_loads(monkeypatch):
     loaded = []
     monkeypatch.setattr(_native, "_loaded", {})
-    monkeypatch.setattr(_native, "_names", ())
     monkeypatch.setattr(
         _native.ctypes,
         "CDLL",
@@ -227,42 +213,30 @@ def _record_loads(monkeypatch):
     return loaded
 
 
-def test_load_takes_the_driver_and_nvml_from_the_bundle(monkeypatch, tmp_path):
+def test_load_takes_the_driver_and_nvml_from_the_client(monkeypatch, tmp_path):
+    """Only shims load from the client directory, the driver first."""
+
     libdir = tmp_path / "client"
-    names = _stage(libdir, (_PROBE,))
+    _stage(libdir, (_PROBE,))
+    (libdir / "notes.txt").write_bytes(b"")
+    driver = _native._DRIVER[sys.platform]
+    (libdir / driver.replace("cuda", "stray")).write_bytes(b"")
     loaded = _record_loads(monkeypatch)
-    monkeypatch.setattr(_native, "_names", names)
     monkeypatch.setenv("LUPINE_LIBDIR", str(libdir))
 
     result = _native.load(missing_ok=False)
 
     assert tuple(loaded) == _native._REQUIRED[sys.platform]
-    assert loaded[0] == _native._DRIVER[sys.platform]
+    assert loaded[0] == driver
     assert set(result) == set(_native._REQUIRED[sys.platform])
 
 
-def test_libdir_directory_is_filtered_like_a_bundle(monkeypatch, tmp_path):
-    """LUPINE_LIBDIR has no manifest; its contents are filtered the same way."""
-
-    libdir = tmp_path / "build"
-    _stage(libdir, (_PROBE,))
-    (libdir / "notes.txt").write_bytes(b"")
-    loaded = _record_loads(monkeypatch)
-    monkeypatch.setenv("LUPINE_LIBDIR", str(libdir))
-
-    _native.load(missing_ok=False)
-
-    assert tuple(loaded) == _native._REQUIRED[sys.platform]
-
-
-@pytest.mark.parametrize('manifest', [False, True])
-def test_macos_runtime_loads_locally_after_native_driver(monkeypatch, tmp_path, manifest):
+def test_macos_runtime_loads_locally_after_native_driver(monkeypatch, tmp_path):
     libdir = tmp_path/'client'
     monkeypatch.setattr(_native.sys, 'platform', 'darwin')
-    names = _stage(libdir, ('libcudart.dylib', 'liblupine_aten.dylib', 'unrelated.dylib'))
+    _stage(libdir, ('libcudart.dylib', 'liblupine_aten.dylib', 'unrelated.dylib'))
     loaded = []
     monkeypatch.setattr(_native, '_loaded', {})
-    monkeypatch.setattr(_native, '_names', names if manifest else ())
     monkeypatch.setenv('LUPINE_LIBDIR', str(libdir))
     monkeypatch.setattr(_native.ctypes, 'CDLL',
                         lambda path, mode: loaded.append((Path(path).name, mode)))
@@ -282,50 +256,14 @@ def test_macos_runtime_loads_locally_after_native_driver(monkeypatch, tmp_path, 
     assert set(result) == {name for name, mode in loaded}
 
 
-def test_macos_downloads_driver_but_uses_packaged_runtime(monkeypatch, tmp_path):
-    from test_bundles import bundle_bytes, bundle_server
-
-    monkeypatch.setattr(sys, "platform", "darwin")
-    monkeypatch.setattr(_native._bundles, "platform_name", lambda: "macos/arm64")
-    monkeypatch.setenv("LUPINE_CACHE_DIR", str(tmp_path / "cache"))
-    runtime = tmp_path / "runtime"
-    runtime.mkdir()
-    runtime_names = _native._RUNTIMES["darwin"]
-    for name in runtime_names:
-        (runtime / name).write_bytes(b"application-runtime")
-    monkeypatch.setenv("LUPINE_RUNTIME_LIBDIR", str(runtime))
-    calls = []
-    monkeypatch.setattr(_native.ctypes, "CDLL", lambda path, mode: calls.append(Path(path)))
-    monkeypatch.setattr(_native, "_loaded", {})
-    monkeypatch.setattr(_native, "_names", ())
-    # Even an older server carrying runtimes must not supply application code.
-    body = bundle_bytes(platforms=("macos/arm64",), names=(
-        *_native._REQUIRED["darwin"], *runtime_names,
-    ))
-    with bundle_server(body) as (server, etag, state):
-        monkeypatch.delenv("LUPINE_LIBDIR", raising=False)
-        monkeypatch.setenv("LUPINE_SERVER", server)
-        loaded = _native.load(missing_ok=False)
-        assert len(state["requests"]) == 1
-        assert os.environ["LUPINE_CLIENT_ETAG"] == etag
-        driver_directory = tmp_path / "cache" / "clients" / _native._bundles._etag_digest(etag)
-        assert calls == [
-            *(driver_directory / name for name in _native._REQUIRED["darwin"]),
-            *(runtime / name for name in runtime_names),
-        ]
-        assert Path(loaded["libcuda.dylib"]).read_bytes() == b"libcuda.dylib"
-        assert Path(loaded["libcudart.dylib"]).read_bytes() == b"application-runtime"
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="NCCL and nvSHMEM are Linux only")
-def test_nccl_shim_loads_only_when_named_and_absent_natively(monkeypatch, tmp_path):
+def test_nccl_shim_loads_only_when_present_and_absent_natively(monkeypatch, tmp_path):
     libdir = tmp_path / "client"
-    names = _stage(libdir, ("libnccl.so.2", "libnvshmem_host.so.3"))
+    _stage(libdir, ("libnccl.so.2", "libnvshmem_host.so.3"))
     monkeypatch.setenv("LUPINE_LIBDIR", str(libdir))
 
     # Nothing native: both conditional shims join the driver and NVML.
     loaded = _record_loads(monkeypatch)
-    monkeypatch.setattr(_native, "_names", names)
     monkeypatch.setattr(_native, "_native_available", lambda package, library: False)
     _native.load(missing_ok=False)
     assert tuple(loaded) == (
@@ -336,16 +274,15 @@ def test_nccl_shim_loads_only_when_named_and_absent_natively(monkeypatch, tmp_pa
 
     # A native NCCL (an nvidia-nccl wheel or a system library) wins.
     loaded = _record_loads(monkeypatch)
-    monkeypatch.setattr(_native, "_names", names)
     monkeypatch.setattr(
         _native, "_native_available", lambda package, library: library == "nccl"
     )
     _native.load(missing_ok=False)
     assert tuple(loaded) == (*_native._REQUIRED["linux"], "libnvshmem_host.so.3")
 
-    # A bundle that does not name NCCL never loads a stray copy of it.
+    # A client without NCCL loads none.
+    (libdir / "libnccl.so.2").unlink()
     loaded = _record_loads(monkeypatch)
-    monkeypatch.setattr(_native, "_names", tuple(n for n in names if "nccl" not in n))
     monkeypatch.setattr(_native, "_native_available", lambda package, library: False)
     _native.load(missing_ok=False)
     assert "libnccl.so.2" not in loaded
@@ -361,22 +298,6 @@ def test_native_available_finds_the_nvidia_wheel(monkeypatch, tmp_path):
     assert not _native._native_available("nvidia.lupine_absent", "lupine_absent")
     monkeypatch.setattr(_native.ctypes.util, "find_library", lambda name: "lib.so")
     assert _native._native_available("nvidia.lupine_absent", "lupine_absent")
-
-
-def test_load_uses_the_bundle_manifest_names(monkeypatch, tmp_path):
-    """A resolved bundle names its shims; a stray file must not be loaded."""
-
-    libdir = tmp_path / "client"
-    names = _stage(libdir)
-    driver = _native._DRIVER[sys.platform]
-    (libdir / driver.replace("cuda", "stray")).write_bytes(b"")
-    loaded = _record_loads(monkeypatch)
-    monkeypatch.setattr(_native, "_names", names)
-    monkeypatch.setenv("LUPINE_LIBDIR", str(libdir))
-
-    _native.load(missing_ok=False)
-
-    assert tuple(loaded) == names
 
 
 def _install_fake_torch(monkeypatch):
