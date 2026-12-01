@@ -210,6 +210,95 @@ int main() {
       !cu_ok(cuMemHostUnregister(aligned), "cuMemHostUnregister")) {
     return 1;
   }
+
+  // Page-aligned registrations preserve the caller's virtual address on the
+  // server, so kernels can dereference the registered host pointer directly
+  // without first querying cuMemHostGetDevicePointer. Re-registering the same
+  // page after unregistering must also reclaim that virtual address.
+  unsigned char *direct = block + page_size * 2;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (!cu_ok(
+            cuMemHostRegister(direct, page_size, CU_MEMHOSTREGISTER_PORTABLE),
+            "direct host-pointer cuMemHostRegister")) {
+      return 1;
+    }
+    direct[0] = static_cast<unsigned char>(41 + pass);
+    increment_byte<<<1, 1>>>(direct);
+    if (cudaGetLastError() != cudaSuccess ||
+        cudaDeviceSynchronize() != cudaSuccess || direct[0] != 42 + pass) {
+      std::fprintf(stderr,
+                   "direct host-pointer access pass %d produced %u, expected "
+                   "%d\n",
+                   pass, static_cast<unsigned int>(direct[0]), 42 + pass);
+      return 1;
+    }
+    CUdeviceptr direct_mapped = 0;
+    if (!cu_ok(cuMemHostGetDevicePointer(&direct_mapped, direct, 0),
+               "direct host-pointer cuMemHostGetDevicePointer") ||
+        direct_mapped != reinterpret_cast<CUdeviceptr>(direct)) {
+      std::fprintf(stderr,
+                   "direct host-pointer mapped to 0x%llx, expected %p\n",
+                   static_cast<unsigned long long>(direct_mapped),
+                   static_cast<void *>(direct));
+      return 1;
+    }
+    if (!cu_ok(cuMemHostUnregister(direct),
+               "direct host-pointer cuMemHostUnregister")) {
+      return 1;
+    }
+  }
+
+  // A page-aligned partial registration and a disjoint sub-page registration on
+  // the same page must coexist without clobbering each other or the gap
+  // between them.
+  unsigned char *aligned_head = direct;
+  unsigned char *sub_tail = direct + 128;
+  for (size_t i = 0; i < page_size; ++i) {
+    direct[i] = 0xCC;
+  }
+  if (!cu_ok(cuMemHostRegister(aligned_head, 64, 0),
+             "page-aligned partial cuMemHostRegister") ||
+      !cu_ok(cuMemHostRegister(sub_tail, 64, CU_MEMHOSTREGISTER_DEVICEMAP),
+             "disjoint sub-page cuMemHostRegister")) {
+    return 1;
+  }
+  CUdeviceptr head_mapped = 0;
+  CUdeviceptr tail_mapped = 0;
+  if (!cu_ok(cuMemHostGetDevicePointer(&head_mapped, aligned_head, 0),
+             "page-aligned partial cuMemHostGetDevicePointer") ||
+      head_mapped != reinterpret_cast<CUdeviceptr>(aligned_head) ||
+      !cu_ok(cuMemHostGetDevicePointer(&tail_mapped, sub_tail, 0),
+             "disjoint sub-page cuMemHostGetDevicePointer") ||
+      tail_mapped == 0) {
+    std::fprintf(stderr,
+                 "disjoint same-page device pointers invalid: head=0x%llx "
+                 "(want %p), tail=0x%llx\n",
+                 static_cast<unsigned long long>(head_mapped),
+                 static_cast<void *>(aligned_head),
+                 static_cast<unsigned long long>(tail_mapped));
+    return 1;
+  }
+  aligned_head[0] = 10;
+  sub_tail[0] = 20;
+  increment_byte<<<1, 1>>>(aligned_head);
+  increment_byte<<<1, 1>>>(reinterpret_cast<unsigned char *>(tail_mapped));
+  direct[96] = 0x33;
+  if (cudaGetLastError() != cudaSuccess ||
+      cudaDeviceSynchronize() != cudaSuccess || aligned_head[0] != 11 ||
+      sub_tail[0] != 21 || direct[96] != 0x33) {
+    std::fprintf(stderr,
+                 "disjoint same-page access produced head=%u tail=%u gap=0x%x\n",
+                 static_cast<unsigned int>(aligned_head[0]),
+                 static_cast<unsigned int>(sub_tail[0]),
+                 static_cast<unsigned int>(direct[96]));
+    return 1;
+  }
+  if (!cu_ok(cuMemHostUnregister(sub_tail),
+             "disjoint sub-page cuMemHostUnregister") ||
+      !cu_ok(cuMemHostUnregister(aligned_head),
+             "page-aligned partial cuMemHostUnregister")) {
+    return 1;
+  }
   std::free(block);
 
   void *pinned = nullptr;

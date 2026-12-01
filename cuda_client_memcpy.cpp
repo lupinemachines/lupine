@@ -3846,14 +3846,38 @@ static CUresult lupine_register_host(void *p, size_t bytesize,
 
   // UVA registrations can be queried for a GPU alias even without DEVICEMAP.
   // Keep the backing ready; expose it only when requested.
+  //
+  // Request the caller's own virtual address when it is page-aligned so kernels
+  // that pass the registered host pointer directly (without calling
+  // cuMemHostGetDevicePointer) dereference the same address on the server,
+  // matching portable host-allocation identity. If the server cannot place the
+  // mapping there (VA collision, page-size mismatch, non-Linux server, or an
+  // older peer), fall back to a server-chosen address.
   unsigned int host_flags = CU_MEMHOSTALLOC_DEVICEMAP;
   if ((Flags & CU_MEMHOSTREGISTER_PORTABLE) != 0) {
     host_flags |= CU_MEMHOSTALLOC_PORTABLE;
   }
   void *server_host = nullptr;
   CUdeviceptr device_ptr = 0;
-  CUresult result = lupine_remote_cuMemHostAlloc(&server_host, &device_ptr,
-                                                 bytesize, host_flags, route);
+  CUresult result = CUDA_ERROR_UNKNOWN;
+  if ((base % lupine_page_size()) == 0) {
+    result = lupine_remote_cuMemHostAlloc(&server_host, &device_ptr, bytesize,
+                                          host_flags, route, p);
+    if (result == CUDA_ERROR_OUT_OF_MEMORY ||
+        result == CUDA_ERROR_NOT_SUPPORTED ||
+        result == CUDA_ERROR_INVALID_VALUE) {
+      if (server_host != nullptr) {
+        (void)lupine_remote_cuMemFreeHost(server_host, route);
+      }
+      server_host = nullptr;
+      device_ptr = 0;
+      result = lupine_remote_cuMemHostAlloc(&server_host, &device_ptr, bytesize,
+                                            host_flags, route);
+    }
+  } else {
+    result = lupine_remote_cuMemHostAlloc(&server_host, &device_ptr, bytesize,
+                                          host_flags, route);
+  }
   if (result != CUDA_SUCCESS) {
     if (server_host != nullptr) {
       (void)lupine_remote_cuMemFreeHost(server_host, route);
