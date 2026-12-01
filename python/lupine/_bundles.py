@@ -263,9 +263,9 @@ def _download(
     selector = _selector_path(cache, server, platform_key)
     previous = _read_selector(selector)
     headers = {"Accept": "application/vnd.lupine.client-bundle.v1+zip"}
-    session = os.environ.get("LUPINE_SESSION")
-    if session:
-        headers["x-lupine-session"] = session
+    workload = os.environ.get("LUPINE_WORKLOAD_ID")
+    if workload:
+        headers["x-lupine-workload-id"] = workload
     if previous:
         candidate = cache / "clients" / _etag_digest(previous)
         if _validate_directory(candidate, previous, platform_key, required_names):

@@ -305,7 +305,7 @@ jobs:
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-abi.dylib
           clang -dynamiclib -arch arm64 python/tests/fixtures/native_abi.c -o build/host-abi.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_ABI_DYLIB="$PWD/build/native-abi.dylib" \
             LUPINE_TEST_NATIVE_ABI_HOST_DYLIB="$PWD/build/host-abi.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_abi.py
@@ -320,7 +320,7 @@ jobs:
             --native-library build/libscalar-provider.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-loader.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_LOOKUP_DYLIB="$PWD/build/native-loader.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_loader.py
 
@@ -334,7 +334,7 @@ jobs:
             --native-library build/libscalar-provider.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-query.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_QUERY_DYLIB="$PWD/build/native-query.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_function_pointers.py
 
@@ -346,7 +346,7 @@ jobs:
             --native-library build/libcuda.dylib
           uv run --project third_party/machso python third_party/machso/sign_bundle.py \
             build/native-cuda-query.dylib
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" \
+          PYTHONPATH="$PWD/python" \
             LUPINE_TEST_NATIVE_CUDA_QUERY_DYLIB="$PWD/build/native-cuda-query.dylib" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_cuda_queries.py
 
@@ -373,7 +373,7 @@ jobs:
             fi
             uv run --project third_party/machso python third_party/machso/sign_bundle.py "build/native-export-fixtures/$name.dylib"
           done
-          LUPINE_AUTO=0 PYTHONPATH="$PWD/python" LUPINE_TEST_NATIVE_EXPORTS="$PWD/build/native-export-fixtures" \
+          PYTHONPATH="$PWD/python" LUPINE_TEST_NATIVE_EXPORTS="$PWD/build/native-export-fixtures" \
             uv run --project third_party/machso --with pytest python -m pytest -q python/tests/test_native_exports.py
 
       - name: Build client (Windows)

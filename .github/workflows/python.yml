@@ -35,10 +35,6 @@ jobs:
     needs: clients
     runs-on: lupine
     timeout-minutes: 20
-    env:
-      # Unit tests exercise the hook explicitly. Do not activate it for the
-      # test runner itself.
-      LUPINE_AUTO: "0"
     steps:
       - uses: actions/checkout@v6
         with:
@@ -62,7 +58,6 @@ jobs:
         working-directory: python
         run: |
           uv build --wheel --out-dir dist/lupine
-          uv build --wheel auto --out-dir dist/lupine-auto
           python verify_release.py --dist dist
 
       - name: Upload Python package artifacts

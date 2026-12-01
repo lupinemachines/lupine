@@ -63,23 +63,7 @@ def verify_loader(source: bytes) -> None:
 
 
 def verify_metadata(tag: str | None = None) -> str:
-    lupine = _project(ROOT / "pyproject.toml")
-    auto = _project(ROOT / "auto" / "pyproject.toml")
-    version = lupine["version"]
-
-    if auto["version"] != version:
-        raise ValueError(
-            f"package versions differ: lupine={version}, "
-            f"lupine-auto={auto['version']}"
-        )
-
-    auto_requirement = f"lupine-auto=={version}"
-    if auto_requirement not in lupine["optional-dependencies"]["auto"]:
-        raise ValueError(f"lupine[auto] must require {auto_requirement}")
-
-    lupine_requirement = f"lupine=={version}"
-    if lupine_requirement not in auto["dependencies"]:
-        raise ValueError(f"lupine-auto must require {lupine_requirement}")
+    version = _project(ROOT / "pyproject.toml")["version"]
 
     if tag is not None and tag != f"v{version}":
         raise ValueError(f"release tag {tag!r} does not match version {version}")
@@ -89,11 +73,7 @@ def verify_metadata(tag: str | None = None) -> str:
 
 
 def verify_wheels(directory: Path, version: str) -> None:
-    expected = {
-        "lupine": f"lupine-auto=={version}",
-        "lupine-auto": f"lupine=={version}",
-    }
-    found: dict[str, tuple[str, list[str], set[str]]] = {}
+    found: dict[str, tuple[str, set[str]]] = {}
 
     for wheel in directory.rglob("*.whl"):
         with zipfile.ZipFile(wheel) as archive:
@@ -111,25 +91,16 @@ def verify_wheels(directory: Path, version: str) -> None:
         if name in found:
             raise ValueError(f"multiple wheels found for {name}")
         native_files = {path for path in names if path.startswith("lupine/_libs/")}
-        found[name] = (
-            metadata["Version"],
-            metadata.get_all("Requires-Dist", []),
-            native_files,
-        )
+        found[name] = (metadata["Version"], native_files)
 
-    if set(found) != set(expected):
-        raise ValueError(
-            f"expected wheels for {sorted(expected)}, found {sorted(found)}"
-        )
+    if set(found) != {"lupine"}:
+        raise ValueError(f"expected only the lupine wheel, found {sorted(found)}")
 
-    for name, requirement in expected.items():
-        wheel_version, requirements, native_files = found[name]
+    for name, (wheel_version, native_files) in found.items():
         if wheel_version != version:
             raise ValueError(
                 f"{name} wheel has version {wheel_version}, expected {version}"
             )
-        if not any(req.split(";", 1)[0].strip() == requirement for req in requirements):
-            raise ValueError(f"{name} wheel must require {requirement}")
         if native_files:
             raise ValueError(
                 f"{name} wheel must be pure Python, found {sorted(native_files)}"
