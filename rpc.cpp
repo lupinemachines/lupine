@@ -509,6 +509,9 @@ struct rpc_thread_io {
   conn_t *response_conn = nullptr;
   rpc_response_route response;
   pthread_mutex_t *held_exchange_lock = nullptr;
+  conn_t *last_request_conn = nullptr;
+  uintptr_t last_request_key = 0;
+  int last_request_op = 0;
 };
 
 static thread_local rpc_thread_io rpc_tls_io;
@@ -1087,10 +1090,25 @@ int rpc_write_start_request_on(conn_t *conn, const int op, uintptr_t key,
     rpc_scope_wait_for(conn, rpc_scope_snapshot(conn, RPC_SCOPE_HOST_WRITES));
     rpc_request_on(conn, key);
   }
+  if (client && !request_nested_in_response && !host_writes) {
+    rpc_tls_io.last_request_conn = conn;
+    rpc_tls_io.last_request_key = key;
+    rpc_tls_io.last_request_op = op;
+  }
   if (lupine_rpc_stats_path() != nullptr) {
     lupine_rpc_stats_record(op, 1, 0);
   }
   return 0;
+}
+
+int rpc_last_request_info(conn_t **conn_out, uintptr_t *key_out) {
+  if (conn_out != nullptr) {
+    *conn_out = rpc_tls_io.last_request_conn;
+  }
+  if (key_out != nullptr) {
+    *key_out = rpc_tls_io.last_request_key;
+  }
+  return rpc_tls_io.last_request_op;
 }
 
 // rpc_write_start_request starts a new request builder on the given connection

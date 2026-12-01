@@ -74,9 +74,13 @@ extern "C" bool lupine_routes_share_server(lupine_route first,
                                            lupine_route second);
 extern "C" bool
 lupine_connection_supports_concurrent_managed_access(conn_t *conn);
+extern "C" bool lupine_connection_supports_pageable_memory_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+void lupine_classify_tracked_deviceptrs(const uintptr_t *addrs, size_t count,
+                                        uint8_t *is_tracked,
+                                        uint8_t *prev_is_tracked);
 
 struct lupine_htod_routing_info {
   lupine_route dst_route{};
@@ -210,6 +214,10 @@ extern "C" int lupine_rpc_request_on_each(conn_t *conn,
                                           unsigned int count);
 // Records whether a stream this client created waits for the legacy stream.
 extern "C" void lupine_note_stream_blocking(CUstream stream, bool blocking);
+extern "C" bool lupine_stream_scope_is_blocking(uintptr_t scope);
+extern "C" void lupine_prepare_graph_launch_pageable_mirrors(conn_t *conn,
+                                                             CUstream stream);
+extern "C" void lupine_forget_pageable_stream(CUstream stream);
 extern "C" void lupine_forget_graph_exec_owner(CUgraphExec exec);
 
 // Resolves a driver entry point once per call site; name must be a literal.

@@ -43,7 +43,9 @@
 extern std::atomic<int> lupine_active_stream_captures;
 #include "lupine_attr_sizes.h"
 #include "lupine_log.h"
+#include "pageable_memory.h"
 #include <unordered_map>
+#include <unordered_set>
 
 static void lupine_pointer_attribute_cache_clear();
 #include "rpc.h"
@@ -2953,6 +2955,25 @@ extern "C" void lupine_retire_stale_fetch_stream(CUstream stream) {
   }
 }
 
+enum class lupine_pageable_sync_kind {
+  none,
+  all_streams,
+  stream,
+  legacy_stream,
+  event,
+};
+
+struct lupine_pageable_sync_target {
+  lupine_pageable_sync_kind kind = lupine_pageable_sync_kind::none;
+  conn_t *conn = nullptr;
+  uintptr_t scope = 0;
+};
+
+static bool lupine_has_active_pageable_mirrors();
+static lupine_pageable_sync_target lupine_capture_pageable_sync_target();
+static CUresult
+lupine_refresh_pageable_mirrors(const lupine_pageable_sync_target &target);
+
 extern "C" CUresult lupine_sync_mapped_device_to_host() {
   lupine_event_observe_synchronize(&lupine_events);
   return lupine_refresh_mapped_host();
@@ -2962,8 +2983,13 @@ CUresult lupine_refresh_mapped_host() {
   if (lupine_active_stream_captures.load(std::memory_order_relaxed) != 0) {
     return CUDA_SUCCESS;
   }
+  const bool have_pageable = lupine_has_active_pageable_mirrors();
+  const lupine_pageable_sync_target pageable_target =
+      have_pageable ? lupine_capture_pageable_sync_target()
+                    : lupine_pageable_sync_target{};
   if (!__atomic_exchange_n(&lupine_device_work_pending, 0, __ATOMIC_ACQ_REL)) {
-    return CUDA_SUCCESS;
+    return have_pageable ? lupine_refresh_pageable_mirrors(pageable_target)
+                         : CUDA_SUCCESS;
   }
 
   std::vector<lupine_mapped_host_snapshot> snapshots;
@@ -3072,7 +3098,11 @@ CUresult lupine_refresh_mapped_host() {
   // writes after invalidation so their pages remain readable. Staging-backed
   // copies need a later flush; direct pinned copies are already current
   // remotely.
-  return lupine_collect_all_pending_host_writes();
+  CUresult tracked_result = lupine_collect_all_pending_host_writes();
+  if (tracked_result != CUDA_SUCCESS || !have_pageable) {
+    return tracked_result;
+  }
+  return lupine_refresh_pageable_mirrors(pageable_target);
 }
 
 // A launch may write the managed memory it was passed. Until the next sync the
@@ -5446,3 +5476,798 @@ extern "C" CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
                                         CUstream hStream) {
   return lupine_memcpy3d_ptr(pCopy, hStream, lupine_memcpy3d_peer_async_api);
 }
+
+// Unregistered pageable host memory mirrors
+// (CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS).
+#if defined(__linux__) && defined(__LP64__)
+
+namespace {
+
+constexpr size_t kLupinePageableReadbackChunkBytes = 4 * 1024 * 1024;
+
+struct lupine_pageable_mirror {
+  uintptr_t client_start = 0;
+  uintptr_t client_end = 0;
+  void *server_host = nullptr;
+  CUdeviceptr device_ptr = 0;
+  conn_t *conn = nullptr;
+  int route_id = -2;
+  bool writable = false;
+  bool graph_pinned = false;
+  uint64_t last_prepared_launch_seq = 0;
+  std::unordered_map<uintptr_t, uint64_t> stream_last_launch_seq;
+  std::vector<unsigned char> snapshot;
+};
+
+struct lupine_pageable_event_stamp {
+  uintptr_t stream_scope = 0;
+  uint64_t launch_seq = 0;
+};
+
+std::atomic<size_t> lupine_pageable_mirror_count{0};
+std::atomic<uint64_t> lupine_pageable_launch_seq{0};
+thread_local CUevent lupine_tls_cached_sync_event = nullptr;
+
+std::mutex &lupine_pageable_mirror_mutex() {
+  static auto *mutex = new std::mutex();
+  return *mutex;
+}
+
+std::map<uintptr_t, lupine_pageable_mirror> &lupine_pageable_mirrors() {
+  static auto *mirrors = new std::map<uintptr_t, lupine_pageable_mirror>();
+  return *mirrors;
+}
+
+std::unordered_map<CUevent, lupine_pageable_event_stamp> &
+lupine_pageable_event_stamps() {
+  static auto *stamps =
+      new std::unordered_map<CUevent, lupine_pageable_event_stamp>();
+  return *stamps;
+}
+
+std::unordered_map<conn_t *, std::unordered_set<uintptr_t>> &
+lupine_pageable_server_device_pages() {
+  static auto *pages =
+      new std::unordered_map<conn_t *, std::unordered_set<uintptr_t>>();
+  return *pages;
+}
+
+bool lupine_addr_in_conn_va_arenas(conn_t *conn, uintptr_t addr) {
+  if (conn == nullptr || conn->va_size == 0) {
+    return false;
+  }
+  if (addr >= conn->va_base && addr - conn->va_base < conn->va_size) {
+    return true;
+  }
+  if (conn->w_offset != 0) {
+    uintptr_t w_base = conn->va_base + conn->w_offset;
+    if (addr >= w_base && addr - w_base < conn->va_size) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool lupine_read_proc_self_maps(std::string *out) {
+  out->clear();
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) {
+    return false;
+  }
+  char chunk[16384];
+  for (;;) {
+    ssize_t n = read(fd, chunk, sizeof(chunk));
+    if (n > 0) {
+      out->append(chunk, static_cast<size_t>(n));
+    } else if (n == 0) {
+      break;
+    } else if (errno != EINTR) {
+      close(fd);
+      return false;
+    }
+  }
+  close(fd);
+  return !out->empty();
+}
+
+bool lupine_client_range_is_mapped(uintptr_t start, size_t bytes) {
+  if (bytes == 0) {
+    return true;
+  }
+  size_t page_size = lupine_page_size();
+  unsigned char vec[1024];
+  size_t max_chunk = sizeof(vec) * page_size;
+  size_t offset = 0;
+  while (offset < bytes) {
+    size_t chunk = std::min(bytes - offset, max_chunk);
+    if (mincore(reinterpret_cast<void *>(start + offset), chunk, vec) != 0) {
+      return false;
+    }
+    offset += chunk;
+  }
+  return true;
+}
+
+bool lupine_clip_interval(uintptr_t addr, uintptr_t obs_start,
+                          uintptr_t obs_end, size_t page_size, uintptr_t *start,
+                          uintptr_t *end) {
+  if (obs_end <= *start || obs_start >= *end) {
+    return true;
+  }
+  if (addr >= obs_start && addr < obs_end) {
+    return false;
+  }
+  uintptr_t mask = static_cast<uintptr_t>(page_size) - 1;
+  if (obs_end <= addr) {
+    uintptr_t aligned = (obs_end + mask) & ~mask;
+    if (aligned < obs_end) {
+      return false;
+    }
+    *start = std::max(*start, aligned);
+  } else {
+    uintptr_t aligned = obs_start & ~mask;
+    *end = std::min(*end, aligned);
+  }
+  return *start < *end && addr >= *start && addr < *end;
+}
+
+bool lupine_clip_pageable_window_locked(conn_t *conn, uintptr_t addr,
+                                        size_t page_size, uintptr_t *start,
+                                        uintptr_t *end) {
+  if (conn != nullptr && conn->va_size != 0) {
+    if (!lupine_clip_interval(addr, conn->va_base,
+                              conn->va_base + conn->va_size, page_size, start,
+                              end)) {
+      return false;
+    }
+    if (conn->w_offset != 0) {
+      uintptr_t w_base = conn->va_base + conn->w_offset;
+      if (!lupine_clip_interval(addr, w_base, w_base + conn->va_size, page_size,
+                                start, end)) {
+        return false;
+      }
+    }
+  }
+  if (lupine_tracked_host_count.load(std::memory_order_acquire) != 0) {
+    std::lock_guard<std::mutex> host_lock(lupine_host_allocation_mutex());
+    const auto &allocs = lupine_mutable_host_allocations_locked();
+    auto it = allocs.lower_bound(reinterpret_cast<void *>(*start));
+    if (it != allocs.begin()) {
+      --it;
+    }
+    for (; it != allocs.end(); ++it) {
+      uintptr_t a_start = reinterpret_cast<uintptr_t>(it->first);
+      if (a_start >= *end) {
+        break;
+      }
+      uintptr_t a_end =
+          a_start + std::max(it->second.storage_size, it->second.size);
+      if (!lupine_clip_interval(addr, a_start, a_end, page_size, start, end)) {
+        return false;
+      }
+    }
+  }
+  const auto &mirrors = lupine_pageable_mirrors();
+  auto it = mirrors.lower_bound(*start);
+  if (it != mirrors.begin()) {
+    --it;
+  }
+  for (; it != mirrors.end(); ++it) {
+    if (it->second.client_start >= *end) {
+      break;
+    }
+    if (!lupine_clip_interval(addr, it->second.client_start,
+                              it->second.client_end, page_size, start, end)) {
+      return false;
+    }
+  }
+  return *start < *end && addr >= *start && addr < *end;
+}
+
+CUresult
+lupine_flush_pageable_spans(conn_t *conn, CUdeviceptr server_base,
+                            const unsigned char *data_base,
+                            const std::vector<lupine_byte_span> &spans) {
+  if (spans.empty()) {
+    return CUDA_SUCCESS;
+  }
+  std::array<std::array<unsigned char, LUPINE_MANAGED_HOST_FLUSH_HEADER_BYTES>,
+             LUPINE_MANAGED_HOST_FLUSH_BATCH_RANGES>
+      headers;
+  std::array<rpc_write_cursor, LUPINE_MANAGED_HOST_FLUSH_BATCH_RANGES * 2>
+      cursors;
+
+  auto send_batch = [&](uint32_t count) -> CUresult {
+    if (count == 0) {
+      return CUDA_SUCCESS;
+    }
+    if (rpc_write_start_request_on(conn, LUPINE_RPC_lupineManagedHostFlush,
+                                   RPC_SCOPE_HOST_WRITES) < 0 ||
+        rpc_write(conn, &count, sizeof(count)) < 0 ||
+        rpc_write_cursors(conn, cursors.data(), count * 2) < 0 ||
+        rpc_write_end(conn) < 0) {
+      return CUDA_ERROR_DEVICE_UNAVAILABLE;
+    }
+    __atomic_store_n(&conn->host_flushes_unsettled, 1, __ATOMIC_RELEASE);
+    return CUDA_SUCCESS;
+  };
+
+  uint32_t count = 0;
+  for (const auto &span : spans) {
+    if (span.bytes == 0) {
+      continue;
+    }
+    CUdeviceptr dst = server_base + span.offset;
+    const void *src = data_base + span.offset;
+    lupine_bulk_lanes *lanes = span.bytes >= LUPINE_BULK_COPY_MIN_BYTES
+                                   ? lupine_client_transport_bulk_lanes(conn)
+                                   : nullptr;
+    if (lanes != nullptr) {
+      CUresult result = send_batch(count);
+      count = 0;
+      if (result == CUDA_SUCCESS) {
+        result = lupine_bulk_push(conn, lanes, dst, src, span.bytes, true);
+      }
+      if (result == CUDA_SUCCESS) {
+        continue;
+      }
+      if (result != CUDA_ERROR_NOT_READY) {
+        return result;
+      }
+    }
+    std::memcpy(headers[count].data(), &dst, sizeof(dst));
+    std::memcpy(headers[count].data() + sizeof(dst), &span.bytes,
+                sizeof(span.bytes));
+    cursors[count * 2] = rpc_write_cursor(
+        headers[count].data(), LUPINE_MANAGED_HOST_FLUSH_HEADER_BYTES);
+    cursors[count * 2 + 1] = rpc_write_cursor(src, span.bytes);
+    ++count;
+    if (count == LUPINE_MANAGED_HOST_FLUSH_BATCH_RANGES) {
+      CUresult result = send_batch(count);
+      if (result != CUDA_SUCCESS) {
+        return result;
+      }
+      count = 0;
+    }
+  }
+  return send_batch(count);
+}
+
+bool lupine_remote_pointer_is_device(conn_t *conn, CUdeviceptr addr) {
+  unsigned int num_attrs = 1;
+  CUpointer_attribute attr = CU_POINTER_ATTRIBUTE_MEMORY_TYPE;
+  unsigned int mem_type = 0;
+  CUresult return_value = CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      rpc_write_start_request_on(conn, RPC_cuPointerGetAttributes,
+                                 RPC_SCOPE_NONE) < 0 ||
+      rpc_write(conn, &num_attrs, sizeof(num_attrs)) < 0 ||
+      rpc_write(conn, &attr, sizeof(attr)) < 0 ||
+      rpc_write(conn, &addr, sizeof(addr)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(return_value)) < 0) {
+    return false;
+  }
+  if (return_value == CUDA_SUCCESS &&
+      rpc_read(conn, &mem_type, sizeof(mem_type)) < 0) {
+    (void)rpc_read_end(conn);
+    return false;
+  }
+  (void)rpc_read_end(conn);
+  return return_value == CUDA_SUCCESS &&
+         (mem_type == CU_MEMORYTYPE_DEVICE || mem_type == CU_MEMORYTYPE_ARRAY);
+}
+
+CUresult lupine_readback_pageable_mirror(lupine_pageable_mirror &mirror,
+                                         bool keeping_alive) {
+  if (!mirror.writable) {
+    return CUDA_SUCCESS;
+  }
+  size_t total_bytes = mirror.client_end - mirror.client_start;
+  if (total_bytes == 0 ||
+      !lupine_client_range_is_mapped(mirror.client_start, total_bytes)) {
+    return CUDA_SUCCESS;
+  }
+  size_t chunk_cap = std::min(total_bytes, kLupinePageableReadbackChunkBytes);
+  std::vector<unsigned char> after_buf(chunk_cap);
+  auto *client_base = reinterpret_cast<unsigned char *>(mirror.client_start);
+  CUdeviceptr server_base = reinterpret_cast<CUdeviceptr>(mirror.server_host);
+  size_t offset = 0;
+  while (offset < total_bytes) {
+    size_t chunk = std::min(chunk_cap, total_bytes - offset);
+    CUresult result =
+        lupine_rpc_memcpy_htoh_1d(mirror.conn, RPC_SCOPE_LANE, after_buf.data(),
+                                  server_base + offset, chunk);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    (void)lupine_apply_diff_writeback(client_base + offset,
+                                      mirror.snapshot.data() + offset,
+                                      after_buf.data(), chunk, keeping_alive);
+    offset += chunk;
+  }
+  return CUDA_SUCCESS;
+}
+
+} // namespace
+
+lupine_cached_event_sync_guard::lupine_cached_event_sync_guard(CUevent event)
+    : previous_(lupine_tls_cached_sync_event) {
+  lupine_tls_cached_sync_event = event;
+}
+
+lupine_cached_event_sync_guard::~lupine_cached_event_sync_guard() {
+  lupine_tls_cached_sync_event = previous_;
+}
+
+static bool lupine_has_active_pageable_mirrors() {
+  return lupine_pageable_mirror_count.load(std::memory_order_acquire) != 0;
+}
+
+static lupine_pageable_sync_target lupine_capture_pageable_sync_target() {
+  lupine_pageable_sync_target target;
+  if (lupine_tls_cached_sync_event != nullptr) {
+    target.kind = lupine_pageable_sync_kind::event;
+    target.scope = reinterpret_cast<uintptr_t>(lupine_tls_cached_sync_event);
+    return target;
+  }
+  conn_t *conn = nullptr;
+  uintptr_t key = 0;
+  int op = rpc_last_request_info(&conn, &key);
+  target.conn = conn;
+  target.scope = key;
+  switch (op) {
+  case RPC_cuCtxSynchronize:
+#if CUDA_VERSION >= 13000
+  case RPC_cuCtxSynchronize_v2:
+#endif
+    target.kind = lupine_pageable_sync_kind::all_streams;
+    break;
+  case RPC_cuStreamSynchronize:
+  case RPC_cuStreamQuery:
+    target.kind = lupine_pageable_sync_kind::stream;
+    break;
+  case RPC_cuEventSynchronize:
+  case RPC_cuEventQuery:
+    target.kind = lupine_pageable_sync_kind::event;
+    break;
+  case RPC_cuMemcpyDtoH_v2:
+  case LUPINE_RPC_lupineMemcpyDtoHBulk:
+  case RPC_cuMemcpy2D_v2:
+  case RPC_cuMemcpy3D_v2:
+  case RPC_cuMemcpyDtoD_v2:
+  case RPC_cuMemsetD8_v2:
+  case RPC_cuMemsetD16_v2:
+  case RPC_cuMemsetD32_v2:
+  case RPC_cuMemsetD2D8_v2:
+  case RPC_cuMemsetD2D16_v2:
+  case RPC_cuMemsetD2D32_v2:
+    target.kind = lupine_pageable_sync_kind::legacy_stream;
+    target.scope = lupine_stream_scope(nullptr);
+    break;
+  default:
+    target.kind = lupine_pageable_sync_kind::none;
+    break;
+  }
+  return target;
+}
+
+static CUresult
+lupine_refresh_pageable_mirrors(const lupine_pageable_sync_target &target) {
+  if (target.kind == lupine_pageable_sync_kind::none ||
+      lupine_in_host_callback) {
+    return CUDA_SUCCESS;
+  }
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  auto &mirrors = lupine_pageable_mirrors();
+  if (mirrors.empty()) {
+    return CUDA_SUCCESS;
+  }
+
+  uintptr_t match_scope = target.scope;
+  uint64_t max_seq = UINT64_MAX;
+  bool match_all = target.kind == lupine_pageable_sync_kind::all_streams;
+  if (target.kind == lupine_pageable_sync_kind::event) {
+    auto &stamps = lupine_pageable_event_stamps();
+    auto it = stamps.find(reinterpret_cast<CUevent>(target.scope));
+    if (it == stamps.end()) {
+      return CUDA_SUCCESS;
+    }
+    match_scope = it->second.stream_scope;
+    max_seq = it->second.launch_seq;
+    stamps.erase(it);
+  }
+
+  const bool is_legacy =
+      !match_all && match_scope == lupine_stream_scope(nullptr);
+  std::vector<uintptr_t> to_refresh;
+  for (auto &entry : mirrors) {
+    auto &mirror = entry.second;
+    if (target.conn != nullptr && mirror.conn != target.conn) {
+      continue;
+    }
+    bool touched = false;
+    for (auto it = mirror.stream_last_launch_seq.begin();
+         it != mirror.stream_last_launch_seq.end();) {
+      if (match_all || it->first == match_scope ||
+          (is_legacy && lupine_stream_scope_is_blocking(it->first))) {
+        touched = true;
+        it = it->second <= max_seq ? mirror.stream_last_launch_seq.erase(it)
+                                   : std::next(it);
+      } else {
+        ++it;
+      }
+    }
+    if (touched) {
+      to_refresh.push_back(entry.first);
+    }
+  }
+
+  CUresult status = CUDA_SUCCESS;
+  for (uintptr_t key : to_refresh) {
+    auto it = mirrors.find(key);
+    if (it == mirrors.end()) {
+      continue;
+    }
+    auto &mirror = it->second;
+    bool free_after =
+        mirror.stream_last_launch_seq.empty() && !mirror.graph_pinned;
+    CUresult rb = lupine_readback_pageable_mirror(mirror, !free_after);
+    if (rb != CUDA_SUCCESS && status == CUDA_SUCCESS) {
+      status = rb;
+    }
+    if (free_after) {
+      (void)lupine_remote_cuMemFreeHost(
+          mirror.server_host, lupine_route_from_identity(mirror.route_id));
+      mirrors.erase(it);
+    }
+  }
+  if (mirrors.empty()) {
+    lupine_pageable_event_stamps().clear();
+  }
+  lupine_pageable_mirror_count.store(mirrors.size(), std::memory_order_release);
+  return status;
+}
+
+CUresult lupine_prepare_pageable_kernel_params(
+    lupine_route route, CUstream stream, bool graph_pinned,
+    void *const *kernel_params, const std::vector<size_t> &sizes,
+    std::vector<lupine_param_rewrite> *rewrites) {
+  if (rewrites != nullptr) {
+    rewrites->clear();
+  }
+  if (lupine_route_is_local(route) || sizes.empty() ||
+      kernel_params == nullptr) {
+    return CUDA_SUCCESS;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (!lupine_connection_supports_pageable_memory_access(conn)) {
+    return CUDA_SUCCESS;
+  }
+  if (lupine_active_stream_captures.load(std::memory_order_relaxed) != 0) {
+    graph_pinned = true;
+  }
+
+  struct candidate_slot {
+    uintptr_t addr;
+    size_t param_index;
+    size_t byte_offset;
+  };
+  std::vector<candidate_slot> candidates;
+  std::vector<uintptr_t> candidate_addrs;
+  for (size_t i = 0; i < sizes.size(); ++i) {
+    const auto *bytes = static_cast<const unsigned char *>(kernel_params[i]);
+    for (size_t offset = 0; offset + sizeof(CUdeviceptr) <= sizes[i];
+         offset += alignof(CUdeviceptr)) {
+      CUdeviceptr value = 0;
+      std::memcpy(&value, bytes + offset, sizeof(value));
+      uintptr_t addr = static_cast<uintptr_t>(value);
+      if (lupine_is_plausible_pageable_addr(addr) &&
+          !lupine_addr_in_conn_va_arenas(conn, addr)) {
+        candidates.push_back({addr, i, offset});
+        candidate_addrs.push_back(addr);
+      }
+    }
+  }
+  if (candidates.empty()) {
+    return CUDA_SUCCESS;
+  }
+
+  std::vector<uint8_t> dev_tracked_buf(candidates.size(), 0);
+  std::vector<uint8_t> prev_dev_tracked_buf(candidates.size(), 0);
+  lupine_classify_tracked_deviceptrs(
+      candidate_addrs.data(), candidate_addrs.size(), dev_tracked_buf.data(),
+      prev_dev_tracked_buf.data());
+
+  std::vector<uint8_t> host_tracked_buf(candidates.size(), 0);
+  std::vector<uint8_t> prev_host_tracked_buf(candidates.size(), 0);
+  if (lupine_tracked_host_count.load(std::memory_order_acquire) != 0) {
+    std::lock_guard<std::mutex> host_lock(lupine_host_allocation_mutex());
+    const auto &allocs = lupine_mutable_host_allocations_locked();
+    for (size_t k = 0; k < candidates.size(); ++k) {
+      uintptr_t addr = candidates[k].addr;
+      host_tracked_buf[k] = lupine_find_host_allocation_locked(
+                                reinterpret_cast<void *>(addr)) != allocs.end()
+                                ? 1
+                                : 0;
+      if (prev_dev_tracked_buf[k] && addr > 0) {
+        prev_host_tracked_buf[k] =
+            lupine_find_host_allocation_locked(
+                reinterpret_cast<void *>(addr - 1)) != allocs.end()
+                ? 1
+                : 0;
+      }
+    }
+  }
+
+  std::vector<candidate_slot> live_candidates;
+  for (size_t k = 0; k < candidates.size(); ++k) {
+    if (dev_tracked_buf[k] || host_tracked_buf[k]) {
+      continue;
+    }
+    if (prev_dev_tracked_buf[k] && !prev_host_tracked_buf[k]) {
+      continue;
+    }
+    if (lupine_is_client_mapped_address(
+            static_cast<CUdeviceptr>(candidates[k].addr))) {
+      live_candidates.push_back(candidates[k]);
+    }
+  }
+  if (live_candidates.empty()) {
+    return CUDA_SUCCESS;
+  }
+
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  auto &mirrors = lupine_pageable_mirrors();
+  auto &device_pages = lupine_pageable_server_device_pages()[conn];
+  const size_t page_size = lupine_page_size();
+  const uintptr_t page_mask = ~(static_cast<uintptr_t>(page_size) - 1);
+  const uint64_t launch_seq =
+      lupine_pageable_launch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uintptr_t stream_scope = lupine_stream_scope(stream);
+  const int route_id = lupine_route_identity(route);
+
+  std::string maps_text;
+  bool maps_loaded = false;
+  std::vector<lupine_byte_span> spans;
+
+  for (const auto &slot : live_candidates) {
+    uintptr_t addr = slot.addr;
+    if (device_pages.find(addr & page_mask) != device_pages.end()) {
+      continue;
+    }
+
+    auto it = mirrors.upper_bound(addr);
+    if (it != mirrors.begin()) {
+      --it;
+      if (addr >= it->second.client_start && addr < it->second.client_end &&
+          it->second.conn == conn) {
+        auto &mirror = it->second;
+        size_t total_bytes = mirror.client_end - mirror.client_start;
+        if (!lupine_client_range_is_mapped(mirror.client_start, total_bytes)) {
+          (void)lupine_remote_cuMemFreeHost(
+              mirror.server_host, lupine_route_from_identity(mirror.route_id));
+          mirrors.erase(it);
+          lupine_pageable_mirror_count.store(mirrors.size(),
+                                             std::memory_order_release);
+        } else {
+          if (mirror.writable &&
+              mirror.last_prepared_launch_seq != launch_seq) {
+            lupine_collect_dirty_spans(
+                reinterpret_cast<const unsigned char *>(mirror.client_start),
+                mirror.snapshot.data(), total_bytes, &spans);
+            CUresult flush_res = lupine_flush_pageable_spans(
+                conn, reinterpret_cast<CUdeviceptr>(mirror.server_host),
+                mirror.snapshot.data(), spans);
+            if (flush_res != CUDA_SUCCESS) {
+              return flush_res;
+            }
+          }
+          mirror.last_prepared_launch_seq = launch_seq;
+          mirror.graph_pinned |= graph_pinned;
+          if (!graph_pinned) {
+            mirror.stream_last_launch_seq[stream_scope] = launch_seq;
+          }
+          if (rewrites != nullptr && mirror.device_ptr != mirror.client_start) {
+            rewrites->push_back(
+                {slot.param_index, slot.byte_offset,
+                 mirror.device_ptr + (addr - mirror.client_start)});
+          }
+          continue;
+        }
+      }
+    }
+
+    if (!maps_loaded) {
+      maps_loaded = lupine_read_proc_self_maps(&maps_text);
+      if (!maps_loaded) {
+        return CUDA_SUCCESS;
+      }
+    }
+    lupine_vma_region vma;
+    if (!lupine_find_mirrorable_vma_in_maps(maps_text.data(), maps_text.size(),
+                                            addr, &vma)) {
+      continue;
+    }
+    uintptr_t mirror_start = 0;
+    uintptr_t mirror_end = 0;
+    lupine_compute_pageable_mirror_window(vma, addr, page_size, &mirror_start,
+                                          &mirror_end);
+    if (!lupine_clip_pageable_window_locked(conn, addr, page_size,
+                                            &mirror_start, &mirror_end)) {
+      continue;
+    }
+    size_t mirror_bytes = mirror_end - mirror_start;
+    if (!lupine_client_range_is_mapped(mirror_start, mirror_bytes)) {
+      continue;
+    }
+
+    void *server_host = nullptr;
+    CUdeviceptr device_ptr = 0;
+    const unsigned int alloc_flags =
+        CU_MEMHOSTALLOC_DEVICEMAP | CU_MEMHOSTALLOC_PORTABLE;
+    CUresult alloc_res = lupine_remote_cuMemHostAlloc(
+        &server_host, &device_ptr, mirror_bytes, alloc_flags, route,
+        reinterpret_cast<void *>(mirror_start));
+    if (alloc_res == CUDA_ERROR_OUT_OF_MEMORY ||
+        alloc_res == CUDA_ERROR_NOT_SUPPORTED ||
+        alloc_res == CUDA_ERROR_INVALID_VALUE) {
+      if (lupine_remote_pointer_is_device(conn,
+                                          static_cast<CUdeviceptr>(addr))) {
+        device_pages.insert(addr & page_mask);
+        continue;
+      }
+      alloc_res = lupine_remote_cuMemHostAlloc(
+          &server_host, &device_ptr, mirror_bytes, alloc_flags, route, nullptr);
+    }
+    if (alloc_res != CUDA_SUCCESS) {
+      return alloc_res;
+    }
+
+    lupine_pageable_mirror mirror;
+    mirror.client_start = mirror_start;
+    mirror.client_end = mirror_end;
+    mirror.server_host = server_host;
+    mirror.device_ptr = device_ptr;
+    mirror.conn = conn;
+    mirror.route_id = route_id;
+    mirror.writable = vma.writable;
+    mirror.graph_pinned = graph_pinned;
+    mirror.last_prepared_launch_seq = launch_seq;
+    if (!graph_pinned) {
+      mirror.stream_last_launch_seq[stream_scope] = launch_seq;
+    }
+    const auto *client_bytes =
+        reinterpret_cast<const unsigned char *>(mirror_start);
+    const unsigned char *upload_src = client_bytes;
+    if (vma.writable) {
+      mirror.snapshot.assign(client_bytes, client_bytes + mirror_bytes);
+      upload_src = mirror.snapshot.data();
+    }
+    lupine_collect_nonzero_page_spans(upload_src, mirror_bytes, page_size,
+                                      &spans);
+    CUresult flush_res = lupine_flush_pageable_spans(
+        conn, reinterpret_cast<CUdeviceptr>(server_host), upload_src, spans);
+    if (flush_res != CUDA_SUCCESS) {
+      (void)lupine_remote_cuMemFreeHost(server_host, route);
+      return flush_res;
+    }
+
+    mirrors.emplace(mirror_start, std::move(mirror));
+    lupine_pageable_mirror_count.store(mirrors.size(),
+                                       std::memory_order_release);
+    if (rewrites != nullptr && device_ptr != mirror_start) {
+      rewrites->push_back({slot.param_index, slot.byte_offset,
+                           device_ptr + (addr - mirror_start)});
+    }
+  }
+  return CUDA_SUCCESS;
+}
+
+extern "C" void lupine_prepare_graph_launch_pageable_mirrors(conn_t *conn,
+                                                             CUstream stream) {
+  if (conn == nullptr || !lupine_has_active_pageable_mirrors() ||
+      lupine_active_stream_captures.load(std::memory_order_relaxed) != 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  auto &mirrors = lupine_pageable_mirrors();
+  const uint64_t launch_seq =
+      lupine_pageable_launch_seq.fetch_add(1, std::memory_order_relaxed) + 1;
+  const uintptr_t stream_scope = lupine_stream_scope(stream);
+  std::vector<lupine_byte_span> spans;
+  for (auto it = mirrors.begin(); it != mirrors.end();) {
+    auto &mirror = it->second;
+    if (mirror.conn != conn || !mirror.graph_pinned) {
+      ++it;
+      continue;
+    }
+    size_t total_bytes = mirror.client_end - mirror.client_start;
+    if (!lupine_client_range_is_mapped(mirror.client_start, total_bytes)) {
+      (void)lupine_remote_cuMemFreeHost(
+          mirror.server_host, lupine_route_from_identity(mirror.route_id));
+      it = mirrors.erase(it);
+      continue;
+    }
+    if (mirror.writable) {
+      lupine_collect_dirty_spans(
+          reinterpret_cast<const unsigned char *>(mirror.client_start),
+          mirror.snapshot.data(), total_bytes, &spans);
+      (void)lupine_flush_pageable_spans(
+          conn, reinterpret_cast<CUdeviceptr>(mirror.server_host),
+          mirror.snapshot.data(), spans);
+    }
+    mirror.stream_last_launch_seq[stream_scope] = launch_seq;
+    ++it;
+  }
+  lupine_pageable_mirror_count.store(mirrors.size(), std::memory_order_release);
+}
+
+void lupine_note_pageable_event_record(CUevent event, CUstream stream) {
+  if (event == nullptr || !lupine_has_active_pageable_mirrors() ||
+      lupine_active_stream_captures.load(std::memory_order_relaxed) != 0) {
+    return;
+  }
+  uint64_t seq = lupine_pageable_launch_seq.load(std::memory_order_acquire);
+  uintptr_t scope = lupine_stream_scope(stream);
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  lupine_pageable_event_stamps()[event] = {scope, seq};
+}
+
+extern "C" void lupine_forget_pageable_stream(CUstream stream) {
+  if (!lupine_has_active_pageable_mirrors()) {
+    return;
+  }
+  uintptr_t scope = lupine_stream_scope(stream);
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  for (auto &entry : lupine_pageable_mirrors()) {
+    entry.second.stream_last_launch_seq.erase(scope);
+  }
+}
+
+void lupine_discard_pageable_mirrors(conn_t *conn) {
+  std::lock_guard<std::mutex> lock(lupine_pageable_mirror_mutex());
+  auto &mirrors = lupine_pageable_mirrors();
+  for (auto it = mirrors.begin(); it != mirrors.end();) {
+    if (conn == nullptr || it->second.conn == conn) {
+      it = mirrors.erase(it);
+    } else {
+      ++it;
+    }
+  }
+  lupine_pageable_mirror_count.store(mirrors.size(), std::memory_order_release);
+  if (conn == nullptr) {
+    lupine_pageable_server_device_pages().clear();
+    lupine_pageable_event_stamps().clear();
+  } else {
+    lupine_pageable_server_device_pages().erase(conn);
+  }
+}
+
+#else
+
+lupine_cached_event_sync_guard::lupine_cached_event_sync_guard(CUevent) {}
+lupine_cached_event_sync_guard::~lupine_cached_event_sync_guard() {}
+static bool lupine_has_active_pageable_mirrors() { return false; }
+static lupine_pageable_sync_target lupine_capture_pageable_sync_target() {
+  return {};
+}
+static CUresult
+lupine_refresh_pageable_mirrors(const lupine_pageable_sync_target &) {
+  return CUDA_SUCCESS;
+}
+CUresult lupine_prepare_pageable_kernel_params(
+    lupine_route, CUstream, bool, void *const *, const std::vector<size_t> &,
+    std::vector<lupine_param_rewrite> *rewrites) {
+  if (rewrites != nullptr) {
+    rewrites->clear();
+  }
+  return CUDA_SUCCESS;
+}
+extern "C" void lupine_prepare_graph_launch_pageable_mirrors(conn_t *,
+                                                             CUstream) {}
+void lupine_note_pageable_event_record(CUevent, CUstream) {}
+extern "C" void lupine_forget_pageable_stream(CUstream) {}
+void lupine_discard_pageable_mirrors(conn_t *) {}
+
+#endif

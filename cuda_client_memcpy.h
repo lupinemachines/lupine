@@ -55,6 +55,28 @@ void lupine_prepare_mapped_host_pointers(
     std::vector<CUdeviceptr> *managed = nullptr);
 CUresult lupine_prepare_portable_host_allocations(lupine_route route,
                                                   bool expose_portable);
+struct lupine_param_rewrite {
+  size_t param_index = 0;
+  size_t byte_offset = 0;
+  CUdeviceptr value = 0;
+};
+
+CUresult lupine_prepare_pageable_kernel_params(
+    lupine_route route, CUstream stream, bool graph_pinned,
+    void *const *kernel_params, const std::vector<size_t> &sizes,
+    std::vector<lupine_param_rewrite> *rewrites);
+void lupine_note_pageable_event_record(CUevent event, CUstream stream);
+void lupine_discard_pageable_mirrors(conn_t *conn);
+
+class lupine_cached_event_sync_guard {
+public:
+  explicit lupine_cached_event_sync_guard(CUevent event);
+  ~lupine_cached_event_sync_guard();
+
+private:
+  CUevent previous_ = nullptr;
+};
+
 extern "C" CUresult lupine_sync_mapped_device_to_host();
 // The refresh alone: an event query has observed only its own record.
 CUresult lupine_refresh_mapped_host();

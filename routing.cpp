@@ -243,6 +243,16 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn) {
              });
 }
 
+extern "C" bool
+lupine_connection_supports_pageable_memory_access(conn_t *conn) {
+#if defined(__linux__) && defined(__LP64__)
+  return lupine_connection_supports_concurrent_managed_access(conn);
+#else
+  (void)conn;
+  return false;
+#endif
+}
+
 extern "C" CUresult cuDeviceGetCount(int *count) {
   if (count == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
@@ -622,8 +632,23 @@ extern "C" void lupine_note_stream_blocking(CUstream stream, bool blocking) {
   lupine_set_stream_blocking(reinterpret_cast<uintptr_t>(stream), blocking);
 }
 
+extern "C" bool lupine_stream_scope_is_blocking(uintptr_t scope) {
+  if (scope == kLegacyStreamScope) {
+    return true;
+  }
+  if (lupine_blocking_stream_count.load(std::memory_order_acquire) == 0) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_blocking_streams_mutex());
+  const auto &streams = lupine_blocking_streams();
+  return std::find(streams.begin(), streams.end(), scope) != streams.end();
+}
+
 extern "C" int lupine_rpc_start_on_stream(conn_t *conn, int op, CUstream stream,
                                           unsigned flags) {
+  if (op == RPC_cuGraphLaunch) {
+    lupine_prepare_graph_launch_pageable_mirrors(conn, stream);
+  }
   uintptr_t key = lupine_stream_scope(stream);
   if (key == RPC_SCOPE_LANE) {
     return rpc_write_start_request_on(conn, op, RPC_SCOPE_LANE, flags);
@@ -679,6 +704,7 @@ extern "C" int lupine_rpc_request_on_each(conn_t *conn,
 
 extern "C" void lupine_forget_stream_owner(CUstream stream) {
   lupine_retire_stale_fetch_stream(stream);
+  lupine_forget_pageable_stream(stream);
   conn_t *conn = lupine_route_remote_conn(lupine_route_for_stream(stream));
   uintptr_t key = reinterpret_cast<uintptr_t>(stream);
   // A destroyed stream's scope only matters while the legacy stream still
@@ -782,6 +808,25 @@ static bool lupine_lookup_deviceptr_route_locked(
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   return lupine_lookup_deviceptr_route_locked(ptr, nullptr);
+}
+
+void lupine_classify_tracked_deviceptrs(const uintptr_t *addrs, size_t count,
+                                        uint8_t *is_tracked,
+                                        uint8_t *prev_is_tracked) {
+  if (addrs == nullptr || count == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  for (size_t i = 0; i < count; ++i) {
+    CUdeviceptr ptr = static_cast<CUdeviceptr>(addrs[i]);
+    bool tracked = lupine_lookup_deviceptr_route_locked(ptr, nullptr);
+    is_tracked[i] = tracked ? 1 : 0;
+    prev_is_tracked[i] =
+        (!tracked && ptr != 0 &&
+         lupine_lookup_deviceptr_route_locked(ptr - 1, nullptr))
+            ? 1
+            : 0;
+  }
 }
 
 extern "C" lupine_route lupine_route_for_deviceptr(CUdeviceptr ptr) {

@@ -345,6 +345,9 @@ static inline int rpc_write_start_request(conn_t *conn, const int op) {
 }
 // Adds a second object the request being built is ordered by.
 extern int rpc_request_on(conn_t *conn, uintptr_t key);
+// Returns the op code, connection, and scope key of the last non-flush client
+// request started on this thread.
+extern int rpc_last_request_info(conn_t **conn_out, uintptr_t *key_out);
 // Orders the request being built behind an object's earlier requests without
 // later requests on that object ordering behind it.
 extern int rpc_request_after(conn_t *conn, uintptr_t key);
