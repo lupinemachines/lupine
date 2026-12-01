@@ -42,10 +42,6 @@ void load_client() {
                                   &server, &error)) {
     LUPINE_LOG_ERROR("Lupine could not get its client: " << error);
   } else {
-    // The client asserts the bundle it came from when it connects: a server
-    // it dials afresh refuses it rather than mismatching.
-    setenv("LUPINE_CLIENT_ETAG", etag.c_str(), 1);
-    setenv("LUPINE_CLIENT_PLATFORM", lupine_loader_platform(), 1);
     std::string path = directory + "/" + library.file;
     // Its own calls to the functions it exports must reach its own
     // definitions, not the loader's stubs of the same names.
@@ -56,6 +52,12 @@ void load_client() {
     }
   }
   if (connection.fd >= 0) {
+    // The client asserts the bundle it came from on each connection it opens,
+    // so a server it dials afresh refuses it rather than mismatching. It is
+    // the client's own to know, not the process's: the CUDA and NVML loaders
+    // may load clients from different bundles.
+    connection.bundle_etag = etag.c_str();
+    connection.bundle_platform = lupine_loader_platform();
     using adopt_fn = int (*)(const lupine_client_connection_v1 *);
     auto adopt = loaded == nullptr
                      ? nullptr

@@ -1,9 +1,12 @@
 // The client loader's bundle: fetched on a bootstrap connection to the server
 // the client connects to (bootstrap.h), checked against its strong ETag and
 // its manifest's file hashes, and kept in the cache the Python client keeps
-// (python/lupine/_bundles.py): one directory per bundle under clients/, and a
-// selector per server and platform naming the bundle last served, so an
-// unchanged one costs a 304. The CUDA and NVML loaders share the bundle.
+// (python/lupine/_bundles.py). The cache is content addressed: a bundle's
+// directory under clients/ is named by its SHA-256, which it takes only once
+// verified, so a start trusts it rather than hashing it again. A selector per
+// server and platform names the bundle last served, whose ETag the request
+// carries, so an unchanged one costs a 304. The CUDA and NVML loaders share
+// the bundle.
 
 #include "client_loader.h"
 #include "transport.h"
@@ -179,10 +182,20 @@ bool parse_manifest(const std::string &json, std::vector<bundle_file> *files) {
   return !files->empty();
 }
 
+// Whether the cache holds the bundle etag names, with file: its directory was
+// verified before it took its name.
+bool cached(const std::string &directory, const std::string &etag,
+            const char *file) {
+  std::string stored;
+  std::error_code error;
+  return read_file(directory + "/.etag", &stored) && trim(stored) == etag &&
+         std::filesystem::is_regular_file(directory + "/" + file, error);
+}
+
 // Whether directory holds the bundle etag names, with file among its files and
 // every file as its manifest hashes it.
-bool valid_directory(const std::string &directory, const std::string &etag,
-                     const char *file) {
+bool verified(const std::string &directory, const std::string &etag,
+              const char *file) {
   std::string stored, manifest, contents;
   std::vector<bundle_file> files;
   if (!read_file(directory + "/.etag", &stored) || trim(stored) != etag ||
@@ -300,7 +313,7 @@ bool install(const std::string &cache, const std::string &body,
     return false;
   }
   *directory = cache + "/clients/" + digest;
-  if (valid_directory(*directory, etag, file)) {
+  if (cached(*directory, etag, file)) {
     return true;
   }
   char staging[] = "/.tmp-XXXXXX";
@@ -313,9 +326,9 @@ bool install(const std::string &cache, const std::string &body,
   bool installed = extract(body, temporary, error) &&
                    write_file(temporary + "/.etag", etag + "\n",
                               std::filesystem::perms(0644)) &&
-                   valid_directory(temporary, etag, file);
+                   verified(temporary, etag, file);
   if (installed && ::rename(temporary.c_str(), directory->c_str()) != 0 &&
-      !valid_directory(*directory, etag, file)) {
+      !cached(*directory, etag, file)) {
     // Not another process's install: a damaged one, which this replaces.
     remove_directory(*directory);
     installed = ::rename(temporary.c_str(), directory->c_str()) == 0;
@@ -327,11 +340,18 @@ bool install(const std::string &cache, const std::string &body,
   return installed;
 }
 
+// Replaces the selector atomically: each writer has a file of its own until
+// its rename, so the CUDA and NVML loaders and other processes can race.
 void write_selector(const std::string &path, const std::string &etag) {
-  std::string temporary = path + ".tmp";
-  temporary += std::to_string(::getpid());
-  if (make_directories(path.substr(0, path.rfind('/'))) &&
-      write_file(temporary, etag + "\n", std::filesystem::perms(0644))) {
+  std::string temporary = path + ".XXXXXX";
+  int fd = make_directories(path.substr(0, path.rfind('/')))
+               ? ::mkstemp(&temporary[0])
+               : -1;
+  if (fd < 0) {
+    return;
+  }
+  ::close(fd);
+  if (write_file(temporary, etag + "\n", std::filesystem::perms(0644))) {
     ::rename(temporary.c_str(), path.c_str());
   }
   ::unlink(temporary.c_str());
@@ -360,10 +380,10 @@ bool lupine_loader_fetch_bundle(const char *file, std::string *directory,
   read_file(selector, &previous);
   previous = trim(previous);
   const std::string digest = etag_digest(previous);
-  const std::string cached = cache + "/clients/" + digest;
+  const std::string previous_directory = cache + "/clients/" + digest;
   lupine_bootstrap_headers headers = {
       {"accept", "application/vnd.lupine.client-bundle.v1+zip"}};
-  if (!digest.empty() && valid_directory(cached, previous, file)) {
+  if (!digest.empty() && cached(previous_directory, previous, file)) {
     headers.emplace_back("if-none-match", previous);
   } else {
     previous.clear();
@@ -378,7 +398,7 @@ bool lupine_loader_fetch_bundle(const char *file, std::string *directory,
   connection->server = server->c_str();
   bool fetched = false;
   if (response.status == 304 && !previous.empty()) {
-    *directory = cached;
+    *directory = previous_directory;
     *etag = previous;
     fetched = true;
   } else if (response.status == 200) {

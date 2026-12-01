@@ -72,15 +72,17 @@ def mapped(address):
             if low <= address < high:
                 return rest[-1] if len(rest) == 5 else ""
     return ""
+loader.dlsym.restype = ctypes.c_void_p
+stub = loader.dlsym(None, b"cuInit")
 pfn = ctypes.c_void_p()
 status = ctypes.c_int()
 result = loader.cuGetProcAddress_v2(b"cuInit", ctypes.byref(pfn), 12000,
                                     ctypes.c_uint64(0), ctypes.byref(status))
-loader.dlsym.restype = ctypes.c_void_p
-stub = loader.dlsym(None, b"cuInit")
+loaded = loader.dlsym(None, b"cuInit")
 init = loader.cuInit(0) if result == 0 else result
 print(json.dumps({"result": result, "resolved": mapped(pfn.value or 0),
-                  "stub": mapped(stub or 0), "init": init}))
+                  "stub": mapped(stub or 0), "loaded": mapped(loaded or 0),
+                  "init": init}))
 """
 
 NVML_PROBE = r"""
@@ -127,10 +129,13 @@ with tempfile.TemporaryDirectory() as work:
         return items
 
     def adopted(connections):
-        """Whether the client started its RPC session on the bootstrap connection."""
-        return any(c["bootstrap"] and c["rpc"] and c["path"] == "/" and
-                   c["client_etag"] == ETAG and c["workload"] == WORKLOAD
-                   for c in connections)
+        """Whether the client started its RPC session on the bootstrap
+        connection, and asserted its bundle on every connection it opened:
+        the handover names the bundle, as no environment variable does."""
+        sessions = [c for c in connections if c["rpc"]]
+        return any(c["bootstrap"] and c["path"] == "/" and
+                   c["workload"] == WORKLOAD for c in sessions) and \
+            all(c["client_etag"] == ETAG for c in sessions)
 
     cache = os.path.join(work, "cache")
     expected = os.path.join(cache, "clients", ETAG[8:-1], "libcuda.so.1")
@@ -139,8 +144,10 @@ with tempfile.TemporaryDirectory() as work:
     connections = drain(reports)
     check(out.get("result") == 0 and out.get("resolved") == expected,
           f"the first driver call loads the served client from the cache: {out} {err[-2000:]}")
-    check(out.get("stub", "").endswith("client-loader/libcuda.so.1"),
-          "dlsym hands out the loader's own stub for a driver function")
+    check(out.get("stub", "").endswith("client-loader/libcuda.so.1") and
+          out.get("loaded") == expected,
+          "dlsym hands out the loader's stub until the client is loaded, then "
+          "the client's own function")
     check(drain(answers) == ["200"], "the bootstrap request fetches the bundle")
     check(adopted(connections),
           f"the client starts its RPC session on the connection it was fetched on: {connections}")
@@ -151,12 +158,11 @@ with tempfile.TemporaryDirectory() as work:
           f"a later process revalidates its cached client with a 304: {out}")
 
     if os.path.exists(expected):
-        with open(expected, "r+b") as damaged:
-            damaged.write(b"\0")
+        os.remove(expected)
     out, err = probe(CUDA_PROBE, cuda_loader, cache, address)
     drain(reports)
     check(out.get("resolved") == expected and drain(answers) == ["200"],
-          "a damaged cached client is fetched again")
+          "a cache missing its client fetches it again")
 
     out, err = probe(NVML_PROBE, nvml_loader, cache, address)
     connections = drain(reports)

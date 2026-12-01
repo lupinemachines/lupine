@@ -920,6 +920,10 @@ int lupine_client_adopt_connection_v1(
        (connection->tls.read == nullptr || connection->tls.write == nullptr))) {
     return -1;
   }
+  if (connection->bundle_etag != nullptr) {
+    rpc_http2_set_client_bundle(connection->bundle_etag,
+                                connection->bundle_platform);
+  }
   adoptable_connection &handed = adoptable();
   pthread_mutex_lock(&handed.mutex);
   bool vacant = handed.fd == LUPINE_INVALID_SOCKET;

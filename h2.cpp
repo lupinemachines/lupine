@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <deque>
 #include <errno.h>
+#include <mutex>
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
     defined(_M_IX86)
 #include <immintrin.h>
@@ -574,6 +575,18 @@ constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
 constexpr char kLupineClientEtagHeader[] = "x-lupine-client-etag";
+
+// The bundle rpc_http2_set_client_bundle names, set once, before any handshake.
+struct h2_client_bundle {
+  std::mutex mutex;
+  std::string etag;
+  std::string platform;
+};
+
+h2_client_bundle &h2_loaded_bundle() {
+  static auto *bundle = new h2_client_bundle;
+  return *bundle;
+}
 constexpr char kLupineClientPlatformHeader[] = "x-lupine-client-platform";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
@@ -1515,12 +1528,20 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   headers[count++] = h2_nv(":authority", "lupine");
   if (!probe) {
     count += h2_encoding_headers(transport->send_encoding, &headers[count]);
-    const char *client_etag = getenv("LUPINE_CLIENT_ETAG");
-    const char *client_platform = getenv("LUPINE_CLIENT_PLATFORM");
-    transport->client_etag =
-        client_etag == nullptr ? std::string() : client_etag;
-    transport->client_platform =
-        client_platform == nullptr ? std::string() : client_platform;
+    {
+      h2_client_bundle &loaded = h2_loaded_bundle();
+      std::lock_guard<std::mutex> lock(loaded.mutex);
+      transport->client_etag = loaded.etag;
+      transport->client_platform = loaded.platform;
+    }
+    if (transport->client_etag.empty()) {
+      const char *client_etag = getenv("LUPINE_CLIENT_ETAG");
+      const char *client_platform = getenv("LUPINE_CLIENT_PLATFORM");
+      transport->client_etag =
+          client_etag == nullptr ? std::string() : client_etag;
+      transport->client_platform =
+          client_platform == nullptr ? std::string() : client_platform;
+    }
     if (!transport->client_etag.empty()) {
       headers[count++] =
           h2_nv(kLupineClientEtagHeader, transport->client_etag.c_str());
@@ -1689,6 +1710,13 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 }
 
 } // namespace
+
+void rpc_http2_set_client_bundle(const char *etag, const char *platform) {
+  h2_client_bundle &loaded = h2_loaded_bundle();
+  std::lock_guard<std::mutex> lock(loaded.mutex);
+  loaded.etag = etag == nullptr ? "" : etag;
+  loaded.platform = platform == nullptr ? "" : platform;
+}
 
 #ifdef LUPINE_TLS_OPENSSL
 lupine_tls lupine_openssl_tls(void *ssl, bool owned) {

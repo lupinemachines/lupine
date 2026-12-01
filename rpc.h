@@ -517,6 +517,9 @@ constexpr size_t LUPINE_BULK_PREAMBLE_BYTES =
 // The returned pointer remains valid until rpc_http2_destroy() or
 // rpc_conn_destroy(); the probe connection must not be reused for RPC.
 extern const char *rpc_http2_client_probe(conn_t *conn);
+// The client bundle this client was loaded from, which its handshakes assert;
+// without one, LUPINE_CLIENT_ETAG and LUPINE_CLIENT_PLATFORM name it.
+extern void rpc_http2_set_client_bundle(const char *etag, const char *platform);
 // The bulk-connection token the server handed out, or nullptr. Valid until
 // rpc_http2_destroy().
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);

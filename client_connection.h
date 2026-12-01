@@ -37,6 +37,10 @@ struct lupine_client_connection_v1 {
   // LUPINE_SERVER's first entry, else its connection library's.
   const char *server;
   struct lupine_client_tls_v1 tls;
+  // The bundle the client was loaded from, which every connection the client
+  // opens asserts, so a server of another build refuses it.
+  const char *bundle_etag;
+  const char *bundle_platform;
 };
 
 #if defined(__linux__)

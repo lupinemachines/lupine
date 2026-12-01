@@ -1,7 +1,7 @@
 // The CUDA driver's client loader, client-loader/libcuda.so.1 (see
 // client_loader.cpp). Like its client, it implements dlsym and the open
-// family itself: dlsym hands out the stubs for driver functions, and opening a
-// remote GPU device is a first GPU use, which loads the client.
+// family itself: dlsym hands out driver functions, and opening a remote GPU
+// device is a first GPU use, which loads the client.
 
 #include "client_loader.h"
 
@@ -95,14 +95,20 @@ extern "C" {
 __attribute__((visibility("default"))) void *dlsym(void *handle,
                                                    const char *name) noexcept {
   if (looks_like_driver_api(name)) {
-    for (size_t i = 0; i < lupine_loader_symbol_count; ++i) {
-      if (strcmp(lupine_loader_symbols[i].name, name) == 0) {
-        return reinterpret_cast<void *>(lupine_loader_symbols[i].stub);
+    void *loaded = lupine_loader_loaded();
+    if (loaded == nullptr) {
+      // Until the client is loaded, the loader's stub, whose first call loads
+      // it.
+      for (size_t i = 0; i < lupine_loader_symbol_count; ++i) {
+        if (strcmp(lupine_loader_symbols[i].name, name) == 0) {
+          return reinterpret_cast<void *>(lupine_loader_symbols[i].stub);
+        }
       }
+      loaded = lupine_loader_load();
     }
-    // A driver function this loader has no stub for: the client's dlsym
-    // answers for it, as it would were it loaded directly.
-    if (void *loaded = lupine_loader_load()) {
+    // Then the client's dlsym answers with its own functions, as it would were
+    // it loaded directly, so calls skip the stubs.
+    if (loaded != nullptr) {
       if (auto client_dlsym = reinterpret_cast<dlsym_fn>(
               lupine_loader_dlsym(loaded, "dlsym"))) {
         return client_dlsym(handle, name);
