@@ -7,6 +7,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <sys/uio.h>
+#include <unistd.h>
 #include <vector>
 
 static constexpr size_t kBytes = 128 * 1024;
@@ -133,6 +135,68 @@ static void exercise(int kind, bool implicit_mapping) {
   for (size_t i = 0; i < kBytes; ++i) {
     expect(host[i] == static_cast<unsigned char>(expected[i] + 3),
            "mapped writes remain coherent after tracking starts");
+  }
+
+  // Non-DEVICEMAP pinned allocations (cudaMallocHost / cuMemAllocHost) must
+  // remain writable for kernel-originated syscalls (readv/writev/fread) even
+  // after their device pointer has been exposed.
+  if (kind == 0 || kind == 2) {
+    int fds[2] = {-1, -1};
+    expect(pipe(fds) == 0, "pipe");
+    unsigned char tag[4] = {0x11, 0x22, 0x33, 0x44};
+    struct iovec wiov = {tag, sizeof(tag)};
+    expect(writev(fds[1], &wiov, 1) == sizeof(tag), "writev(pipe)");
+    struct iovec riov = {host, sizeof(tag)};
+    expect(readv(fds[0], &riov, 1) == sizeof(tag),
+           "readv into exposed non-DEVICEMAP pinned memory");
+    // Idle synchronize and unrelated GPU work must not overwrite CPU/syscall
+    // writes with a stale server snapshot.
+    check(cudaStreamSynchronize(stream));
+    expect(memcmp(host, tag, sizeof(tag)) == 0,
+           "idle sync preserves post-exposure readv bytes");
+    increment<<<kBytes / 256, 256, 0, stream>>>(device);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    expect(memcmp(host, tag, sizeof(tag)) == 0,
+           "unrelated kernel sync preserves post-exposure readv bytes");
+    struct iovec out_iov = {host, sizeof(tag)};
+    expect(writev(fds[1], &out_iov, 1) == sizeof(tag),
+           "writev from exposed non-DEVICEMAP pinned memory");
+    unsigned char echoed[4] = {};
+    expect(read(fds[0], echoed, sizeof(echoed)) == sizeof(echoed), "read");
+    expect(memcmp(echoed, tag, sizeof(tag)) == 0, "writev/readv payload");
+    close(fds[0]);
+    close(fds[1]);
+
+    read_pattern(file, host, expected);
+    check(cudaStreamSynchronize(stream));
+    expect(memcmp(host, expected.data(), kBytes) == 0,
+           "idle sync preserves post-exposure fread bytes");
+    increment<<<kBytes / 256, 256, 0, stream>>>(mapped);
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    for (size_t i = 0; i < kBytes; ++i) {
+      expect(host[i] == static_cast<unsigned char>(expected[i] + 1),
+             "kernel sees post-exposure fread bytes");
+    }
+
+    // Same-stream async DtoH -> HtoD through an exposed non-DEVICEMAP buffer
+    // must transfer the server-side DtoH bytes rather than stale client bytes.
+    unsigned char *device2 = nullptr;
+    check(cudaMalloc(&device2, kBytes));
+    check(cudaMemsetAsync(device, 0x5a, kBytes, stream));
+    check(cudaMemsetAsync(device2, 0, kBytes, stream));
+    check(cudaMemcpyAsync(host, device, kBytes, cudaMemcpyDeviceToHost, stream));
+    check(cudaMemcpyAsync(device2, host, kBytes, cudaMemcpyHostToDevice, stream));
+    std::vector<unsigned char> bounced(kBytes, 0);
+    check(cudaMemcpyAsync(bounced.data(), device2, kBytes,
+                          cudaMemcpyDeviceToHost, stream));
+    check(cudaStreamSynchronize(stream));
+    for (size_t i = 0; i < kBytes; ++i) {
+      expect(bounced[i] == 0x5a && host[i] == 0x5a,
+             "same-stream async DtoH -> HtoD through exposed buffer");
+    }
+    check(cudaFree(device2));
   }
 
   check(cudaStreamDestroy(stream));

@@ -53,6 +53,7 @@ bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
 void lupine_prepare_mapped_host_pointers(
     const uintptr_t *candidates, size_t count, bool *portable = nullptr,
     std::vector<CUdeviceptr> *managed = nullptr);
+extern "C" void lupine_prepare_untracked_host_launch();
 CUresult lupine_prepare_portable_host_allocations(lupine_route route,
                                                   bool expose_portable);
 extern "C" CUresult lupine_sync_mapped_device_to_host();

@@ -5069,6 +5069,7 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
     lupine_prepare_mapped_host_pointers(candidates, candidate_count, &portable,
                                         managed);
   }
+  lupine_prepare_untracked_host_launch();
   return lupine_prepare_portable_host_allocations(route, portable);
 }
 
@@ -7271,6 +7272,7 @@ static int lupine_write_void_response(conn_t *conn, int request_id) {
 
 static int lupine_answer_callback(conn_t *conn, int request_id) {
   rpc_begin_callback_reply(conn);
+  lupine_prepare_untracked_host_launch();
   int flushed =
       lupine_prepare_rpc(conn) < 0 || lupine_settle_host_flushes(conn) < 0 ? -1
                                                                            : 0;

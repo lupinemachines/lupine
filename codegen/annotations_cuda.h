@@ -3235,6 +3235,7 @@ CUresult cuGraphUpload(CUgraphExec hGraphExec, CUstream hStream);
  * @disabled server
  */
 CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream) {
+  lupine_prepare_untracked_host_launch();
   CUresult return_value = LUPINE_GENERATED_CALL();
   // The graph may re-record events it does not name here, so no cached
   // completion can be trusted past the launch.
