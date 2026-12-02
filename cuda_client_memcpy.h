@@ -48,11 +48,11 @@ extern "C" int lupine_write_cross_route_device_source(conn_t *destination_conn,
                                                       int request_id,
                                                       CUdeviceptr source,
                                                       size_t bytes);
-bool lupine_tracked_host_bounds(uintptr_t *min_addr, uintptr_t *max_addr);
 bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
-void lupine_prepare_mapped_host_pointers(
-    const uintptr_t *candidates, size_t count, bool *portable = nullptr,
-    std::vector<CUdeviceptr> *managed = nullptr);
+bool lupine_scan_host_pointers(const void *data, size_t bytes,
+                               bool *portable = nullptr,
+                               std::vector<CUdeviceptr> *managed = nullptr);
+bool lupine_has_pending_host_flushes();
 CUresult lupine_prepare_portable_host_allocations(lupine_route route,
                                                   bool expose_portable);
 extern "C" CUresult lupine_sync_mapped_device_to_host();

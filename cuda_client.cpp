@@ -5038,36 +5038,12 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
       return CUDA_ERROR_INVALID_VALUE;
     }
   }
-  uintptr_t min_addr = 0;
-  uintptr_t max_addr = 0;
-  if (!lupine_tracked_host_bounds(&min_addr, &max_addr)) {
-    return CUDA_SUCCESS;
-  }
   bool portable = false;
-  uintptr_t candidates[128];
-  size_t candidate_count = 0;
   for (size_t i = 0; i < sizes.size(); ++i) {
     // Pointers also travel inside by-value structs (spans, iterators, tensor
     // descriptors), at pointer-aligned offsets within the parameter's bytes.
-    const auto *bytes = static_cast<const unsigned char *>(kernel_params[i]);
-    for (size_t offset = 0; offset + sizeof(CUdeviceptr) <= sizes[i];
-         offset += alignof(CUdeviceptr)) {
-      CUdeviceptr value = 0;
-      memcpy(&value, bytes + offset, sizeof(value));
-      uintptr_t addr = static_cast<uintptr_t>(value);
-      if (addr != 0 && addr >= min_addr && addr < max_addr) {
-        candidates[candidate_count++] = addr;
-        if (candidate_count == std::size(candidates)) {
-          lupine_prepare_mapped_host_pointers(candidates, candidate_count,
-                                              &portable, managed);
-          candidate_count = 0;
-        }
-      }
-    }
-  }
-  if (candidate_count != 0) {
-    lupine_prepare_mapped_host_pointers(candidates, candidate_count, &portable,
-                                        managed);
+    (void)lupine_scan_host_pointers(kernel_params[i], sizes[i], &portable,
+                                    managed);
   }
   return lupine_prepare_portable_host_allocations(route, portable);
 }
@@ -5794,6 +5770,20 @@ cuGraphAddKernelNode_v2(CUgraphNode *phGraphNode, CUgraph hGraph,
   return lupine_finish_graph_add_node(conn, route, phGraphNode);
 }
 
+static inline bool lupine_mul_ok(size_t a, size_t b, size_t *out) {
+  if (b != 0 && a > SIZE_MAX / b)
+    return false;
+  *out = a * b;
+  return true;
+}
+
+static inline bool lupine_add_ok(size_t a, size_t b, size_t *out) {
+  if (a > SIZE_MAX - b)
+    return false;
+  *out = a + b;
+  return true;
+}
+
 extern "C" CUresult
 cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
                      const CUgraphNode *dependencies, size_t numDependencies,
@@ -5806,14 +5796,32 @@ cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
 
   // A host source travels as its copied rows alone.
   size_t host_src_bytes = 0;
-  size_t src_slice = copyParams->srcHeight * copyParams->srcPitch;
-  const char *src_rows =
-      (const char *)copyParams->srcHost + copyParams->srcZ * src_slice +
-      copyParams->srcY * copyParams->srcPitch + copyParams->srcXInBytes;
-  if (copyParams->srcMemoryType == CU_MEMORYTYPE_HOST) {
-    host_src_bytes =
-        copyParams->WidthInBytes * copyParams->Height * copyParams->Depth;
-    if (host_src_bytes != 0 && copyParams->srcHost == nullptr)
+  size_t src_slice = 0;
+  const char *src_rows = nullptr;
+  if (copyParams->srcMemoryType == CU_MEMORYTYPE_HOST &&
+      copyParams->WidthInBytes != 0 && copyParams->Height != 0 &&
+      copyParams->Depth != 0) {
+    size_t plane_bytes = 0, z_off = 0, y_off = 0, base_off = 0;
+    size_t y_span = 0, z_span = 0, total_span = 0;
+    if (copyParams->srcHost == nullptr ||
+        !lupine_mul_ok(copyParams->WidthInBytes, copyParams->Height,
+                       &plane_bytes) ||
+        !lupine_mul_ok(plane_bytes, copyParams->Depth, &host_src_bytes) ||
+        !lupine_mul_ok(copyParams->srcHeight, copyParams->srcPitch,
+                       &src_slice) ||
+        !lupine_mul_ok(copyParams->srcZ, src_slice, &z_off) ||
+        !lupine_mul_ok(copyParams->srcY, copyParams->srcPitch, &y_off) ||
+        !lupine_add_ok(z_off, y_off, &base_off) ||
+        !lupine_add_ok(base_off, copyParams->srcXInBytes, &base_off) ||
+        base_off >
+            UINTPTR_MAX - reinterpret_cast<uintptr_t>(copyParams->srcHost) ||
+        !lupine_mul_ok(copyParams->Height - 1, copyParams->srcPitch, &y_span) ||
+        !lupine_mul_ok(copyParams->Depth - 1, src_slice, &z_span) ||
+        !lupine_add_ok(z_span, y_span, &total_span) ||
+        !lupine_add_ok(total_span, copyParams->WidthInBytes, &total_span))
+      return CUDA_ERROR_INVALID_VALUE;
+    src_rows = static_cast<const char *>(copyParams->srcHost) + base_off;
+    if (total_span > UINTPTR_MAX - reinterpret_cast<uintptr_t>(src_rows))
       return CUDA_ERROR_INVALID_VALUE;
   }
 
@@ -5825,6 +5833,35 @@ cuGraphAddMemcpyNode(CUgraphNode *phGraphNode, CUgraph hGraph,
     if (r == CUDA_SUCCESS)
       lupine_note_graph_node_owner_route(*phGraphNode, route);
     return r;
+  }
+
+  bool portable = false;
+  if (host_src_bytes != 0) {
+    for (size_t z = 0; z < copyParams->Depth; ++z) {
+      const char *slice = src_rows + z * src_slice;
+      for (size_t y = 0; y < copyParams->Height; ++y) {
+        (void)lupine_scan_host_pointers(slice + y * copyParams->srcPitch,
+                                        copyParams->WidthInBytes, &portable);
+      }
+    }
+  }
+  for (auto [mem_type, dev_ptr] :
+       {std::pair{copyParams->srcMemoryType, copyParams->srcDevice},
+        std::pair{copyParams->dstMemoryType, copyParams->dstDevice}}) {
+    if ((mem_type == CU_MEMORYTYPE_DEVICE ||
+         mem_type == CU_MEMORYTYPE_UNIFIED) &&
+        dev_ptr != 0) {
+      bool entry_portable = false;
+      (void)lupine_prepare_mapped_host_pointer(dev_ptr, &entry_portable);
+      portable = portable || entry_portable;
+    }
+  }
+  if (portable) {
+    CUresult portable_result =
+        lupine_prepare_portable_host_allocations(route, false);
+    if (portable_result != CUDA_SUCCESS &&
+        portable_result != CUDA_ERROR_INVALID_CONTEXT)
+      return portable_result;
   }
 
   conn_t *conn = lupine_route_remote_conn(route);
@@ -7440,10 +7477,25 @@ void *rpc_client_dispatch_thread(void *arg) {
         LUPINE_LOG_ERROR("Failed to read host-memory side-effect request.");
         goto close_connection;
       }
-      size_t span = read.width + (read.rows - 1) * read.row_stride +
-                    (read.slices - 1) * read.slice_stride;
+      size_t span = 0;
+      bool span_valid = true;
+      if (read.bytes != 0) {
+        size_t plane_bytes = 0, total_logical = 0, row_span = 0, slice_span = 0;
+        span_valid =
+            data != nullptr && read.width != 0 && read.rows != 0 &&
+            read.slices != 0 &&
+            lupine_mul_ok(read.width, read.rows, &plane_bytes) &&
+            lupine_mul_ok(plane_bytes, read.slices, &total_logical) &&
+            read.logical_offset <= total_logical &&
+            read.bytes <= total_logical - read.logical_offset &&
+            lupine_mul_ok(read.rows - 1, read.row_stride, &row_span) &&
+            lupine_mul_ok(read.slices - 1, read.slice_stride, &slice_span) &&
+            lupine_add_ok(row_span, read.width, &row_span) &&
+            lupine_add_ok(slice_span, row_span, &span) &&
+            span <= UINTPTR_MAX - reinterpret_cast<uintptr_t>(data);
+      }
       int request_id = rpc_read_end(conn);
-      if (request_id < 0) {
+      if (request_id < 0 || !span_valid) {
         LUPINE_LOG_ERROR("Invalid host-memory side-effect request.");
         break;
       }
@@ -7466,28 +7518,67 @@ void *rpc_client_dispatch_thread(void *arg) {
 
       read.source = static_cast<const unsigned char *>(
           lupine_mapped_host_read_source(data, span));
+      auto for_each_chunk = [&](auto &&fn) {
+        size_t offset = read.logical_offset;
+        size_t remaining = read.bytes;
+        while (remaining != 0) {
+          size_t row_index = offset / read.width;
+          size_t x = offset - row_index * read.width;
+          size_t slice = row_index / read.rows;
+          size_t row = row_index - slice * read.rows;
+          size_t chunk = std::min(remaining, read.width - x);
+          const void *source = read.source + slice * read.slice_stride +
+                               row * read.row_stride + x;
+          if (!fn(source, chunk)) {
+            return false;
+          }
+          offset += chunk;
+          remaining -= chunk;
+        }
+        return true;
+      };
+      bool exposed_nested = false;
+      bool found_portable = false;
+      for_each_chunk([&](const void *source, size_t chunk) {
+        if (lupine_scan_host_pointers(source, chunk, &found_portable)) {
+          exposed_nested = true;
+        }
+        return true;
+      });
+      if (exposed_nested || found_portable ||
+          lupine_has_pending_host_flushes()) {
+        rpc_begin_callback_reply(conn);
+        int flushed = 0;
+        if (found_portable) {
+          CUresult portable_result = lupine_prepare_portable_host_allocations(
+              lupine_remote_route_for_conn(conn), false);
+          if (portable_result != CUDA_SUCCESS &&
+              portable_result != CUDA_ERROR_INVALID_CONTEXT) {
+            flushed = -1;
+          }
+        }
+        if (flushed == 0 && (lupine_prepare_rpc(conn) < 0 ||
+                             lupine_settle_host_flushes(conn) < 0)) {
+          flushed = -1;
+        }
+        rpc_end_callback_reply();
+        if (flushed < 0) {
+          lupine_in_host_callback = false;
+          LUPINE_LOG_ERROR("Failed to flush nested host allocations.");
+          goto close_connection;
+        }
+      }
       lupine_in_host_callback = false;
 
       if (rpc_write_start_response(conn, request_id) < 0) {
         LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
         break;
       }
-      size_t offset = read.logical_offset;
-      size_t remaining = read.bytes;
-      while (remaining != 0) {
-        size_t row_index = offset / read.width;
-        size_t x = offset - row_index * read.width;
-        size_t slice = row_index / read.rows;
-        size_t row = row_index - slice * read.rows;
-        size_t chunk = std::min(remaining, read.width - x);
-        const void *source =
-            read.source + slice * read.slice_stride + row * read.row_stride + x;
-        if (rpc_write(conn, source, chunk) < 0) {
-          LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
-          goto close_connection;
-        }
-        offset += chunk;
-        remaining -= chunk;
+      if (!for_each_chunk([&](const void *source, size_t chunk) {
+            return rpc_write(conn, source, chunk) == 0;
+          })) {
+        LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
+        goto close_connection;
       }
       if (rpc_write_end(conn) < 0) {
         LUPINE_LOG_ERROR("Failed to return host-memory side effect.");

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <vector>
 
 namespace {
 
@@ -16,6 +17,14 @@ struct SpanArg {
   uint32_t count;
 };
 
+struct ChainNode {
+  ChainNode *next;
+  uint32_t *interior;
+  uint32_t tag;
+  uint32_t payload;
+  uint32_t out;
+};
+
 __global__ void write_span(SpanArg arg) {
   for (uint32_t i = 0; i < arg.count; ++i) {
     arg.ptr[i] = arg.value + i;
@@ -23,6 +32,25 @@ __global__ void write_span(SpanArg arg) {
 }
 
 __global__ void copy_word(uint32_t *dst, const uint32_t *src) { *dst = *src; }
+
+__global__ void walk_chain(ChainNode *root, ChainNode **slot, int hops,
+                           uint32_t addend) {
+  ChainNode *cur = slot ? *slot : root;
+  uint32_t sum = addend;
+  for (int i = 0; i < hops; ++i) {
+    sum += cur->tag + (cur->interior ? *cur->interior : 0);
+    cur = cur->next;
+  }
+  cur->out = sum;
+}
+
+__global__ void write_word_delayed(uint32_t *dst, uint32_t val,
+                                   uint64_t cycles) {
+  uint64_t start = clock64();
+  while (clock64() - start < cycles) {
+  }
+  *dst = val;
+}
 
 void check(cudaError_t result, const char *what) {
   if (result == cudaSuccess) {
@@ -151,6 +179,152 @@ int main() {
   check(cudaGraphDestroy(graph), "cudaGraphDestroy");
   check(cudaFreeHost(graph_b), "cudaFreeHost(graph_b)");
   check(cudaFreeHost(graph_a), "cudaFreeHost(graph_a)");
+
+  // 4. 16-hop cyclic host pointer chain with an interior pointer and back-edge:
+  // exercised via by-value arg, pushed HtoD, deferred HtoD, and child swap.
+  auto make_chain = [](int hops, uint32_t base_tag,
+                       std::vector<ChainNode *> &nodes) {
+    nodes.resize(hops, nullptr);
+    for (int i = 0; i < hops; ++i) {
+      check(cudaHostAlloc(&nodes[i], sizeof(ChainNode), cudaHostAllocMapped),
+            "cudaHostAlloc(chain)");
+      nodes[i]->tag = base_tag + static_cast<uint32_t>(i);
+      nodes[i]->payload = 100u + static_cast<uint32_t>(i);
+      nodes[i]->out = 0;
+    }
+    for (int i = 0; i < hops; ++i) {
+      nodes[i]->next = nodes[(i + 1) % hops];
+      nodes[i]->interior = &nodes[(i + 1) % hops]->payload;
+    }
+  };
+  auto expect_eq = [&](uint32_t got, uint32_t want, const char *label) {
+    if (got != want) {
+      std::fprintf(stderr, "FAIL: %s: got %u, want %u\n", label, got, want);
+      ++failures;
+    }
+  };
+  constexpr int kHops = 16;
+  auto chain_sum = [&](uint32_t base_tag, uint32_t addend) {
+    uint32_t sum = addend;
+    for (int i = 0; i < kHops; ++i) {
+      sum += (base_tag + static_cast<uint32_t>(i)) +
+             (100u + static_cast<uint32_t>((i + 1) % kHops));
+    }
+    return sum;
+  };
+
+  // 4a. By-value kernel arg directly to a fresh 16-hop cyclic chain.
+  std::vector<ChainNode *> c1;
+  make_chain(kHops, 1, c1);
+  walk_chain<<<1, 1, 0, stream>>>(c1[0], nullptr, kHops, 7);
+  check(cudaStreamSynchronize(stream), "sync(4a)");
+  expect_eq(static_cast<volatile ChainNode *>(c1[0])->out, chain_sum(1, 7),
+            "16-hop by-value cyclic chain");
+  for (ChainNode *n : c1)
+    check(cudaFreeHost(n), "cudaFreeHost(4a)");
+
+  // 4b. Device slot populated via pushed HtoD, then child swapped on host.
+  std::vector<ChainNode *> c2;
+  make_chain(kHops, 20, c2);
+  ChainNode **d_slot = nullptr;
+  check(cudaMalloc(&d_slot, sizeof(ChainNode *)), "cudaMalloc(d_slot)");
+  check(cudaMemcpy(d_slot, &c2[0], sizeof(ChainNode *), cudaMemcpyHostToDevice),
+        "cudaMemcpy(pushed HtoD)");
+  walk_chain<<<1, 1, 0, stream>>>(nullptr, d_slot, kHops, 3);
+  check(cudaStreamSynchronize(stream), "sync(4b)");
+  expect_eq(static_cast<volatile ChainNode *>(c2[0])->out, chain_sum(20, 3),
+            "16-hop pushed HtoD cyclic chain");
+
+  ChainNode *fresh_child = nullptr;
+  check(cudaHostAlloc(&fresh_child, sizeof(ChainNode), cudaHostAllocMapped),
+        "cudaHostAlloc(fresh_child)");
+  *fresh_child = {c2[1], &c2[1]->payload, 500, 700, 0};
+  c2[0]->next = fresh_child;
+  c2[0]->interior = &fresh_child->payload;
+  walk_chain<<<1, 1, 0, stream>>>(nullptr, d_slot, 2, 11);
+  check(cudaStreamSynchronize(stream), "sync(4b-swap)");
+  expect_eq(static_cast<volatile ChainNode *>(c2[1])->out,
+            11u + c2[0]->tag + 700u + 500u + c2[1]->payload,
+            "child replacement through already-exposed slot");
+  check(cudaFreeHost(fresh_child), "cudaFreeHost(fresh_child)");
+  for (ChainNode *n : c2)
+    check(cudaFreeHost(n), "cudaFreeHost(4b)");
+
+  // 4c. Deferred HtoD (unexposed pinned source pulled via host-read callback)
+  // populating a device slot with a fresh 16-hop chain.
+  std::vector<ChainNode *> c3;
+  make_chain(kHops, 40, c3);
+  ChainNode **pinned_src = nullptr;
+  check(cudaMallocHost(&pinned_src, sizeof(ChainNode *)),
+        "cudaMallocHost(pinned_src)");
+  *pinned_src = c3[0];
+  check(cudaMemcpyAsync(d_slot, pinned_src, sizeof(ChainNode *),
+                        cudaMemcpyHostToDevice, stream),
+        "cudaMemcpyAsync(deferred HtoD)");
+  walk_chain<<<1, 1, 0, stream>>>(nullptr, d_slot, kHops, 5);
+  check(cudaStreamSynchronize(stream), "sync(4c)");
+  expect_eq(static_cast<volatile ChainNode *>(c3[0])->out, chain_sum(40, 5),
+            "16-hop deferred HtoD cyclic chain");
+  check(cudaFreeHost(pinned_src), "cudaFreeHost(pinned_src)");
+  for (ChainNode *n : c3)
+    check(cudaFreeHost(n), "cudaFreeHost(4c)");
+
+  // 4d. Graph memcpy node copying an unexposed host pointer into a device slot.
+  std::vector<ChainNode *> c4;
+  make_chain(kHops, 60, c4);
+  cudaGraph_t mgraph = nullptr;
+  cudaGraphNode_t mnode = nullptr;
+  cudaGraphExec_t mexec = nullptr;
+  check(cudaGraphCreate(&mgraph, 0), "cudaGraphCreate(memcpy)");
+  check(cudaGraphAddMemcpyNode1D(&mnode, mgraph, nullptr, 0, d_slot, &c4[0],
+                                 sizeof(ChainNode *), cudaMemcpyHostToDevice),
+        "cudaGraphAddMemcpyNode1D");
+  check(cudaGraphInstantiate(&mexec, mgraph, nullptr, nullptr, 0),
+        "cudaGraphInstantiate(memcpy)");
+  check(cudaGraphLaunch(mexec, stream), "cudaGraphLaunch(memcpy)");
+  walk_chain<<<1, 1, 0, stream>>>(nullptr, d_slot, kHops, 9);
+  check(cudaStreamSynchronize(stream), "sync(4d)");
+  expect_eq(static_cast<volatile ChainNode *>(c4[0])->out, chain_sum(60, 9),
+            "graph memcpy node nested host chain");
+  check(cudaGraphExecDestroy(mexec), "cudaGraphExecDestroy(memcpy)");
+  check(cudaGraphDestroy(mgraph), "cudaGraphDestroy(memcpy)");
+  check(cudaFree(d_slot), "cudaFree(d_slot)");
+  for (ChainNode *n : c4)
+    check(cudaFreeHost(n), "cudaFreeHost(4d)");
+
+  // 5. Partial async DtoH issued before exposure: exposing the destination
+  // while the DtoH is in flight must preserve both the DtoH word and a
+  // subsequent host write to a sibling word on the same page.
+  uint32_t *d_src = nullptr;
+  uint32_t *race_host = nullptr;
+  check(cudaMalloc(&d_src, sizeof(uint32_t)), "cudaMalloc(d_src)");
+  check(cudaHostAlloc(&race_host, 4096, cudaHostAllocMapped),
+        "cudaHostAlloc(race_host)");
+  race_host[0] = 0x11111111u;
+  race_host[1] = 0x22222222u;
+  write_word_delayed<<<1, 1, 0, stream>>>(d_src, 0xabcdef01u, 200000);
+  check(cudaMemcpyAsync(&race_host[0], d_src, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, stream),
+        "cudaMemcpyAsync(pre-expose partial DtoH)");
+  // Expose race_host while the unmirrored DtoH is still in flight.
+  void *race_dev = nullptr;
+  check(cudaHostGetDevicePointer(&race_dev, race_host, 0),
+        "cudaHostGetDevicePointer(race_host)");
+  check(cudaStreamSynchronize(stream), "sync(race stream)");
+  race_host[1] = 0x44444444u;
+  expect_eq(static_cast<volatile uint32_t *>(race_host)[0], 0xabcdef01u,
+            "partial DtoH before exposure preserved");
+  expect_eq(static_cast<volatile uint32_t *>(race_host)[1], 0x44444444u,
+            "sibling write after partial DtoH preserved");
+  copy_word<<<1, 1, 0, stream>>>(d_src, &race_host[0]);
+  uint32_t roundtrip = 0;
+  check(cudaMemcpyAsync(&roundtrip, d_src, sizeof(uint32_t),
+                        cudaMemcpyDeviceToHost, stream),
+        "cudaMemcpyAsync(roundtrip)");
+  check(cudaStreamSynchronize(stream), "sync(roundtrip)");
+  expect_eq(roundtrip, 0xabcdef01u, "partial DtoH flushed to server backing");
+  check(cudaFreeHost(race_host), "cudaFreeHost(race_host)");
+  check(cudaFree(d_src), "cudaFree(d_src)");
   check(cudaStreamDestroy(stream), "cudaStreamDestroy");
 
   if (failures != 0) {

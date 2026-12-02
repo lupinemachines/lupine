@@ -139,6 +139,9 @@ struct lupine_host_allocation {
   volatile sig_atomic_t full_dirty = 0;
   volatile sig_atomic_t retiring = 0;
   uint32_t pending_dirty_ranges = 0;
+  // Minimum flushed host epoch required before refresh may invalidate client
+  // pages (protects initial exposure and unmirrored pushed DtoH writes).
+  uint64_t min_flush_epoch = 0;
   uintptr_t host_base = 0;
   CUdeviceptr device_alloc_base = 0;
   int route_id = -2;
@@ -176,6 +179,9 @@ static std::atomic<size_t> lupine_tracked_host_count{0};
 static std::atomic<uintptr_t> lupine_tracked_host_min{UINTPTR_MAX};
 static std::atomic<uintptr_t> lupine_tracked_host_max{0};
 static std::atomic<size_t> lupine_exposed_or_managed_host_count{0};
+static std::atomic<size_t> lupine_unexposed_host_count{0};
+static std::atomic<size_t> lupine_portable_host_count{0};
+static std::atomic<size_t> lupine_managed_host_count{0};
 
 static std::mutex &lupine_portable_registration_mutex() {
   return lupine_leaked<std::mutex>([] {});
@@ -214,6 +220,22 @@ static void lupine_expand_tracked_host_bounds_locked(uintptr_t base,
   }
 }
 
+static inline bool
+lupine_is_unexposed_host(const lupine_host_allocation &allocation) {
+  return !allocation.managed && !allocation.device_pointer_exposed &&
+         allocation.size != 0 &&
+         __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) == 0 &&
+         (!allocation.local_cuda ||
+          (allocation.flags & CU_MEMHOSTALLOC_PORTABLE) != 0);
+}
+
+static inline bool
+lupine_is_portable_host(const lupine_host_allocation &allocation) {
+  return !allocation.managed && allocation.size != 0 &&
+         (allocation.flags & CU_MEMHOSTALLOC_PORTABLE) != 0 &&
+         __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) == 0;
+}
+
 static void lupine_note_host_allocation_inserted_locked(
     lupine_host_allocation_map::const_iterator it) {
   lupine_expand_tracked_host_bounds_locked(
@@ -230,6 +252,15 @@ static void lupine_note_host_allocation_inserted_locked(
     lupine_exposed_or_managed_host_count.fetch_add(1,
                                                    std::memory_order_release);
   }
+  if (lupine_is_unexposed_host(it->second)) {
+    lupine_unexposed_host_count.fetch_add(1, std::memory_order_release);
+  }
+  if (lupine_is_portable_host(it->second)) {
+    lupine_portable_host_count.fetch_add(1, std::memory_order_release);
+  }
+  if (it->second.managed) {
+    lupine_managed_host_count.fetch_add(1, std::memory_order_release);
+  }
   lupine_tracked_host_count.fetch_add(1, std::memory_order_release);
 }
 
@@ -239,6 +270,9 @@ static void lupine_recompute_host_allocation_summary_locked() {
   uintptr_t min_addr = UINTPTR_MAX;
   uintptr_t max_addr = 0;
   size_t exposed_or_managed = 0;
+  size_t unexposed = 0;
+  size_t portable = 0;
+  size_t managed = 0;
   auto include_range = [&](uintptr_t base, size_t span) {
     min_addr = std::min(min_addr, base);
     max_addr = std::max(max_addr, lupine_clamped_end(base, span));
@@ -254,6 +288,9 @@ static void lupine_recompute_host_allocation_summary_locked() {
     }
     exposed_or_managed +=
         (entry.second.managed || entry.second.device_pointer_exposed) ? 1 : 0;
+    unexposed += lupine_is_unexposed_host(entry.second) ? 1 : 0;
+    portable += lupine_is_portable_host(entry.second) ? 1 : 0;
+    managed += entry.second.managed ? 1 : 0;
   }
   for (const auto &base_entry : bases) {
     auto it = allocations.find(base_entry.second);
@@ -264,11 +301,15 @@ static void lupine_recompute_host_allocation_summary_locked() {
   lupine_tracked_host_max.store(max_addr, std::memory_order_release);
   lupine_exposed_or_managed_host_count.store(exposed_or_managed,
                                              std::memory_order_release);
+  lupine_unexposed_host_count.store(unexposed, std::memory_order_release);
+  lupine_portable_host_count.store(portable, std::memory_order_release);
+  lupine_managed_host_count.store(managed, std::memory_order_release);
   lupine_tracked_host_count.store(allocations.size() + bases.size(),
                                   std::memory_order_release);
 }
 
-bool lupine_tracked_host_bounds(uintptr_t *min_addr, uintptr_t *max_addr) {
+static bool lupine_tracked_host_bounds(uintptr_t *min_addr,
+                                       uintptr_t *max_addr) {
   if (lupine_tracked_host_count.load(std::memory_order_acquire) == 0) {
     return false;
   }
@@ -713,16 +754,17 @@ lupine_reserve_dirty_host_range(lupine_dirty_host_range_queue &queue,
   return true;
 }
 
-static void lupine_require_dirty_host_flush() {
-  __atomic_add_fetch(&lupine_dirty_host_epoch, 1, __ATOMIC_ACQ_REL);
+static uint64_t lupine_require_dirty_host_flush() {
+  return __atomic_add_fetch(&lupine_dirty_host_epoch, 1, __ATOMIC_ACQ_REL);
 }
 
-static void lupine_queue_dirty_host_range(lupine_host_allocation *allocation,
-                                          uintptr_t start, uintptr_t end) {
+static uint64_t
+lupine_queue_dirty_host_range(lupine_host_allocation *allocation,
+                              uintptr_t start, uintptr_t end) {
   int route_id = allocation->route_id;
   if (start >= end || route_id < 0 ||
       route_id >= static_cast<int>(LUPINE_MAX_MANAGED_HOST_FLUSH_ROUTES)) {
-    return;
+    return 0;
   }
 
   auto &queue = lupine_dirty_host_range_queues[route_id];
@@ -731,14 +773,13 @@ static void lupine_queue_dirty_host_range(lupine_host_allocation *allocation,
   if (lupine_reserve_dirty_host_range(queue, &slot)) {
     queue.ranges[slot] = {allocation, start, end};
     __atomic_store_n(&queue.ready[slot], 1, __ATOMIC_RELEASE);
-    lupine_require_dirty_host_flush();
-    return;
+    return lupine_require_dirty_host_flush();
   }
 
   __atomic_sub_fetch(&allocation->pending_dirty_ranges, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&allocation->full_dirty, 1, __ATOMIC_RELEASE);
   __atomic_store_n(&queue.full_dirty_pending, 1, __ATOMIC_RELEASE);
-  lupine_require_dirty_host_flush();
+  return lupine_require_dirty_host_flush();
 }
 
 static void lupine_sigsegv_handler(int sig, siginfo_t *info, void *uctx) {
@@ -1032,14 +1073,42 @@ static void lupine_disable_dirty_tracking(void *host,
   allocation.tracking_enabled = false;
 }
 
-static void
-lupine_expose_host_device_pointer(void *host,
-                                  lupine_host_allocation &allocation) {
-  if (!allocation.device_pointer_exposed) {
+static bool lupine_expose_host_device_pointer(
+    void *host, lupine_host_allocation &allocation,
+    std::vector<lupine_host_allocation *> *newly_exposed = nullptr,
+    bool walk_existing = false, bool *stale_walk_hit = nullptr,
+    bool only_unexposed = false) {
+  bool initial_expose = !allocation.device_pointer_exposed;
+  if (only_unexposed && !initial_expose) {
+    return false;
+  }
+  if (newly_exposed != nullptr && !allocation.managed &&
+      allocation.user_size != 0 &&
+      __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) == 0) {
+    bool stale =
+        !initial_expose && walk_existing &&
+        ((allocation.io_alias == nullptr && allocation.tracking_enabled) ||
+         __atomic_load_n(&allocation.device_stale, __ATOMIC_ACQUIRE) != 0);
+    if (stale) {
+      if (stale_walk_hit != nullptr) {
+        *stale_walk_hit = true;
+      }
+    } else if ((initial_expose || walk_existing) &&
+               std::find(newly_exposed->begin(), newly_exposed->end(),
+                         &allocation) == newly_exposed->end()) {
+      __atomic_add_fetch(&allocation.pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
+      newly_exposed->push_back(&allocation);
+    }
+  }
+  if (initial_expose) {
+    bool was_unexposed = lupine_is_unexposed_host(allocation);
     allocation.device_pointer_exposed = true;
     if (!allocation.managed) {
       lupine_exposed_or_managed_host_count.fetch_add(1,
                                                      std::memory_order_release);
+    }
+    if (was_unexposed) {
+      lupine_unexposed_host_count.fetch_sub(1, std::memory_order_release);
     }
     // Ordinary pinned buffers stay writable for read(2)/fread until device
     // code can access them directly. Include writes made before tracking began.
@@ -1048,13 +1117,23 @@ lupine_expose_host_device_pointer(void *host,
     if (allocation.owned && !allocation.managed && !allocation.local_cuda &&
         lupine_enable_dirty_tracking_locked(host, &allocation) &&
         allocation.tracking_enabled) {
-      lupine_queue_dirty_host_range(&allocation, allocation.host_base,
-                                    allocation.host_base + allocation.size);
+      uint64_t epoch =
+          lupine_queue_dirty_host_range(&allocation, allocation.host_base,
+                                        allocation.host_base + allocation.size);
+      if (epoch != 0) {
+        allocation.min_flush_epoch =
+            std::max(allocation.min_flush_epoch, epoch);
+      }
+      return true;
     }
   } else if (allocation.tracking_enabled) {
-    return;
+    return false;
   }
-  lupine_require_dirty_host_flush();
+  uint64_t epoch = lupine_require_dirty_host_flush();
+  if (!allocation.tracking_enabled) {
+    allocation.min_flush_epoch = std::max(allocation.min_flush_epoch, epoch);
+  }
+  return initial_expose;
 }
 
 static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
@@ -1114,15 +1193,22 @@ lupine_find_mapped_host_pointer_locked(CUdeviceptr pointer, size_t *offset) {
   return allocations.end();
 }
 
-static bool lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument,
-                                                     bool *portable,
-                                                     bool accumulate = false) {
+static bool lupine_expose_mapped_host_pointer_locked(
+    CUdeviceptr argument, bool *portable, bool accumulate = false,
+    std::vector<lupine_host_allocation *> *newly_exposed = nullptr,
+    bool walk_existing = false, bool *exposed_new = nullptr,
+    bool *stale_walk_hit = nullptr, bool only_unexposed = false) {
   size_t offset = 0;
   auto it = lupine_find_mapped_host_pointer_locked(argument, &offset);
   if (it == lupine_mutable_host_allocations_locked().end()) {
     return false;
   }
-  lupine_expose_host_device_pointer(it->first, it->second);
+  if (lupine_expose_host_device_pointer(it->first, it->second, newly_exposed,
+                                        walk_existing, stale_walk_hit,
+                                        only_unexposed) &&
+      exposed_new != nullptr) {
+    *exposed_new = true;
+  }
   if (portable != nullptr) {
     bool is_portable = !it->second.managed &&
                        (it->second.flags & CU_MEMHOSTALLOC_PORTABLE) != 0;
@@ -1131,34 +1217,174 @@ static bool lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument,
   return it->second.managed;
 }
 
+static void lupine_append_all_managed_locked(std::vector<CUdeviceptr> *managed,
+                                             bool *added_all_managed) {
+  if (managed == nullptr || added_all_managed == nullptr ||
+      *added_all_managed) {
+    return;
+  }
+  *added_all_managed = true;
+  for (const auto &entry : lupine_mutable_host_allocations_locked()) {
+    if (entry.second.managed && entry.second.device_ptr != 0 &&
+        __atomic_load_n(&entry.second.retiring, __ATOMIC_ACQUIRE) == 0) {
+      managed->push_back(entry.second.device_ptr);
+    }
+  }
+}
+
+static bool lupine_scan_span_for_host_pointers(
+    const void *data, size_t bytes, bool *portable,
+    std::vector<CUdeviceptr> *managed,
+    std::vector<lupine_host_allocation *> *worklist,
+    bool *added_all_managed = nullptr, bool only_unexposed = false) {
+  uintptr_t min_addr = 0;
+  uintptr_t max_addr = 0;
+  if (data == nullptr || bytes < sizeof(CUdeviceptr) ||
+      !lupine_tracked_host_bounds(&min_addr, &max_addr)) {
+    return false;
+  }
+  bool walk_existing =
+      !only_unexposed && managed != nullptr &&
+      (added_all_managed == nullptr || !*added_all_managed) &&
+      lupine_managed_host_count.load(std::memory_order_acquire) != 0;
+  bool exposed_any = false;
+  uintptr_t candidates[128];
+  size_t count = 0;
+  auto flush = [&] {
+    if (count == 0) {
+      return;
+    }
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    bool stale_walk_hit = false;
+    for (size_t i = 0; i < count; ++i) {
+      CUdeviceptr arg = static_cast<CUdeviceptr>(candidates[i]);
+      if (lupine_expose_mapped_host_pointer_locked(
+              arg, portable, true, worklist, walk_existing, &exposed_any,
+              &stale_walk_hit, only_unexposed) &&
+          managed != nullptr) {
+        managed->push_back(arg);
+      }
+    }
+    if (stale_walk_hit) {
+      lupine_append_all_managed_locked(managed, added_all_managed);
+      walk_existing = false;
+    }
+    count = 0;
+  };
+  auto scan_from = [&](const unsigned char *base, size_t len) {
+    for (size_t off = 0; off + sizeof(CUdeviceptr) <= len;
+         off += alignof(CUdeviceptr)) {
+      CUdeviceptr value = 0;
+      memcpy(&value, base + off, sizeof(value));
+      uintptr_t addr = static_cast<uintptr_t>(value);
+      if (addr != 0 && addr >= min_addr && addr < max_addr) {
+        candidates[count++] = addr;
+        if (count == std::size(candidates)) {
+          flush();
+        }
+      }
+    }
+  };
+  const auto *ptr = static_cast<const unsigned char *>(data);
+  scan_from(ptr, bytes);
+  size_t misalign = reinterpret_cast<uintptr_t>(ptr) % alignof(CUdeviceptr);
+  if (misalign != 0 && bytes > alignof(CUdeviceptr) - misalign) {
+    size_t delta = alignof(CUdeviceptr) - misalign;
+    scan_from(ptr + delta, bytes - delta);
+  }
+  flush();
+  return exposed_any;
+}
+
+static bool lupine_drain_exposed_host_worklist(
+    std::vector<lupine_host_allocation *> &list, bool *portable,
+    std::vector<CUdeviceptr> *managed = nullptr,
+    bool *added_all_managed = nullptr, bool only_unexposed = false) {
+  bool exposed_any = false;
+  auto fallback_all_managed = [&] {
+    if (managed != nullptr &&
+        (added_all_managed == nullptr || !*added_all_managed) &&
+        lupine_managed_host_count.load(std::memory_order_acquire) != 0) {
+      std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+      lupine_append_all_managed_locked(managed, added_all_managed);
+    }
+  };
+  for (size_t i = 0; i < list.size(); ++i) {
+    auto *allocation = list[i];
+    if (__atomic_load_n(&allocation->device_stale, __ATOMIC_ACQUIRE) != 0) {
+      fallback_all_managed();
+      __atomic_sub_fetch(&allocation->pending_dirty_ranges, 1,
+                         __ATOMIC_RELEASE);
+      continue;
+    }
+    if ((managed != nullptr &&
+         (added_all_managed == nullptr || !*added_all_managed) &&
+         lupine_managed_host_count.load(std::memory_order_acquire) != 0) ||
+        lupine_unexposed_host_count.load(std::memory_order_acquire) != 0 ||
+        (portable != nullptr && !*portable &&
+         lupine_portable_host_count.load(std::memory_order_acquire) != 0)) {
+      const unsigned char *base =
+          allocation->io_alias != nullptr
+              ? static_cast<const unsigned char *>(allocation->io_alias)
+              : reinterpret_cast<const unsigned char *>(allocation->host_base);
+      if (lupine_scan_span_for_host_pointers(
+              base + allocation->data_offset, allocation->user_size, portable,
+              managed, &list, added_all_managed, only_unexposed)) {
+        exposed_any = true;
+      }
+      if (__atomic_load_n(&allocation->device_stale, __ATOMIC_ACQUIRE) != 0) {
+        fallback_all_managed();
+      }
+    }
+    __atomic_sub_fetch(&allocation->pending_dirty_ranges, 1, __ATOMIC_RELEASE);
+  }
+  return exposed_any;
+}
+
 bool lupine_prepare_mapped_host_pointer(CUdeviceptr argument, bool *portable) {
   if (argument == 0 ||
       !lupine_addr_in_tracked_host_bounds(static_cast<uintptr_t>(argument))) {
     return false;
   }
-  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
-  return lupine_expose_mapped_host_pointer_locked(argument, portable, false);
+  std::vector<lupine_host_allocation *> worklist;
+  bool is_managed = false;
+  {
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    is_managed = lupine_expose_mapped_host_pointer_locked(argument, portable,
+                                                          false, &worklist);
+  }
+  (void)lupine_drain_exposed_host_worklist(worklist, portable);
+  return is_managed;
 }
 
-void lupine_prepare_mapped_host_pointers(const uintptr_t *candidates,
-                                         size_t count, bool *portable,
-                                         std::vector<CUdeviceptr> *managed) {
-  if (candidates == nullptr || count == 0 ||
-      lupine_tracked_host_count.load(std::memory_order_acquire) == 0) {
-    return;
+static bool lupine_scan_host_pointers_impl(const void *data, size_t bytes,
+                                           bool *portable,
+                                           std::vector<CUdeviceptr> *managed,
+                                           bool only_unexposed) {
+  if (managed == nullptr &&
+      lupine_unexposed_host_count.load(std::memory_order_acquire) == 0 &&
+      (portable == nullptr || *portable ||
+       lupine_portable_host_count.load(std::memory_order_acquire) == 0)) {
+    return false;
   }
-  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
-  if (lupine_mutable_host_allocations_locked().empty()) {
-    return;
-  }
-  for (size_t i = 0; i < count; ++i) {
-    CUdeviceptr argument = static_cast<CUdeviceptr>(candidates[i]);
-    if (argument != 0 &&
-        lupine_expose_mapped_host_pointer_locked(argument, portable, true) &&
-        managed != nullptr) {
-      managed->push_back(argument);
-    }
-  }
+  std::vector<lupine_host_allocation *> worklist;
+  bool added_all_managed = false;
+  bool exposed = lupine_scan_span_for_host_pointers(
+      data, bytes, portable, managed, &worklist, &added_all_managed,
+      only_unexposed);
+  return lupine_drain_exposed_host_worklist(
+             worklist, portable, managed, &added_all_managed, only_unexposed) ||
+         exposed;
+}
+
+bool lupine_scan_host_pointers(const void *data, size_t bytes, bool *portable,
+                               std::vector<CUdeviceptr> *managed) {
+  return lupine_scan_host_pointers_impl(data, bytes, portable, managed, false);
+}
+
+bool lupine_has_pending_host_flushes() {
+  return lupine_flushed_host_epoch.load(std::memory_order_acquire) <
+         __atomic_load_n(&lupine_dirty_host_epoch, __ATOMIC_ACQUIRE);
 }
 
 // A copy or memset into a host allocation's device address writes it from the
@@ -1175,7 +1401,7 @@ extern "C" void lupine_note_device_write(CUdeviceptr ptr) {
 
 CUresult lupine_prepare_portable_host_allocations(lupine_route route,
                                                   bool expose_portable) {
-  if (lupine_tracked_host_count.load(std::memory_order_acquire) == 0) {
+  if (lupine_portable_host_count.load(std::memory_order_acquire) == 0) {
     return CUDA_SUCCESS;
   }
   // Registrations stay until their allocation is freed, so a route that had
@@ -1263,7 +1489,8 @@ CUresult lupine_prepare_portable_host_allocations(lupine_route route,
       return result;
     }
     allocation.portable_routes.push_back(route_id);
-    lupine_require_dirty_host_flush();
+    uint64_t epoch = lupine_require_dirty_host_flush();
+    allocation.min_flush_epoch = std::max(allocation.min_flush_epoch, epoch);
   }
   if (slot >= complete_generation.size()) {
     complete_generation.resize(slot + 1, UINT64_MAX);
@@ -1580,67 +1807,89 @@ static CUresult lupine_collect_host_allocation_writes(conn_t *conn) {
 
   std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
   for (const auto &write : writes) {
-    uintptr_t start = write.start;
-    bool pinned_destination = false;
-    auto it =
-        lupine_find_host_allocation_locked(reinterpret_cast<void *>(start));
-    if (it == lupine_mutable_host_allocations_locked().end()) {
-      it = lupine_find_io_alias_locked(
-          start, write.size,
-          lupine_route_identity(lupine_remote_route_for_conn(conn)));
-      if (it != lupine_mutable_host_allocations_locked().end()) {
-        start = reinterpret_cast<uintptr_t>(it->first) + start -
-                reinterpret_cast<uintptr_t>(it->second.io_alias);
-        pinned_destination = true;
+    uintptr_t cursor = write.start;
+    size_t remaining = write.size;
+    while (remaining != 0) {
+      uintptr_t start = cursor;
+      bool pinned_destination = false;
+      auto it =
+          lupine_find_host_allocation_locked(reinterpret_cast<void *>(start));
+      if (it == lupine_mutable_host_allocations_locked().end()) {
+        it = lupine_find_io_alias_locked(
+            start, 1,
+            lupine_route_identity(lupine_remote_route_for_conn(conn)));
+        if (it != lupine_mutable_host_allocations_locked().end()) {
+          start = reinterpret_cast<uintptr_t>(it->first) + start -
+                  reinterpret_cast<uintptr_t>(it->second.io_alias);
+          pinned_destination = true;
+        }
       }
-    }
-    if (it == lupine_mutable_host_allocations_locked().end() ||
-        !it->second.tracking_enabled) {
-      continue;
-    }
-    auto &allocation = it->second;
-    uintptr_t base = reinterpret_cast<uintptr_t>(it->first);
-    size_t offset = start - base;
-    size_t bytes = std::min(write.size, allocation.size - offset);
-    if (bytes == 0) {
-      continue;
-    }
-    uintptr_t end = start + bytes;
-    if (!pinned_destination) {
-      lupine_queue_dirty_host_range(&allocation, start, end);
-    } else {
-      uintptr_t page_start = start - start % allocation.page_size;
-      uintptr_t page_end = lupine_round_up(end, allocation.page_size);
-      if (!lupine_protect_host_range(reinterpret_cast<void *>(page_start),
-                                     page_end - page_start, PROT_READ)) {
-        return CUDA_ERROR_UNKNOWN;
+      if (it == lupine_mutable_host_allocations_locked().end()) {
+        break;
       }
-    }
+      auto &allocation = it->second;
+      uintptr_t base = reinterpret_cast<uintptr_t>(it->first);
+      size_t offset = start - base;
+      size_t bytes = std::min(remaining, allocation.size - offset);
+      if (bytes == 0) {
+        break;
+      }
+      cursor += bytes;
+      remaining -= bytes;
+      if (!allocation.tracking_enabled) {
+        continue;
+      }
+      uintptr_t end = start + bytes;
+      if (!pinned_destination) {
+        uint64_t epoch = lupine_queue_dirty_host_range(&allocation, start, end);
+        if (epoch != 0) {
+          allocation.min_flush_epoch =
+              std::max(allocation.min_flush_epoch, epoch);
+        }
+      } else {
+        uintptr_t page_start = start - start % allocation.page_size;
+        uintptr_t page_end = lupine_round_up(end, allocation.page_size);
+        if (!lupine_protect_host_range(reinterpret_cast<void *>(page_start),
+                                       page_end - page_start, PROT_READ)) {
+          return CUDA_ERROR_UNKNOWN;
+        }
+      }
 
-    if (__atomic_load_n(&allocation.device_stale, __ATOMIC_ACQUIRE) != 1) {
-      continue;
-    }
-    if (allocation.fresh_chunks != nullptr) {
-      size_t chunk_bytes = LUPINE_DEMAND_FETCH_CHUNK_BYTES;
-      size_t first_chunk = lupine_round_up(offset, chunk_bytes) / chunk_bytes;
-      size_t last_chunk = (end - base) / chunk_bytes;
-      for (size_t index = first_chunk;
-           index < last_chunk && index < allocation.fresh_chunk_count;
-           ++index) {
-        __atomic_store_n(&allocation.fresh_chunks[index], 1, __ATOMIC_RELEASE);
+      if (__atomic_load_n(&allocation.device_stale, __ATOMIC_ACQUIRE) != 1) {
+        continue;
       }
+      if (allocation.fresh_chunks != nullptr) {
+        size_t chunk_bytes = LUPINE_DEMAND_FETCH_CHUNK_BYTES;
+        size_t first_chunk =
+            offset <= allocation.data_offset
+                ? 0
+                : lupine_round_up(offset, chunk_bytes) / chunk_bytes;
+        size_t last_chunk =
+            (end - base >= allocation.data_offset + allocation.user_size)
+                ? allocation.fresh_chunk_count
+                : (end - base) / chunk_bytes;
+        for (size_t index = first_chunk;
+             index < last_chunk && index < allocation.fresh_chunk_count;
+             ++index) {
+          __atomic_store_n(&allocation.fresh_chunks[index], 1,
+                           __ATOMIC_RELEASE);
+        }
+      }
+      size_t first_page = offset / allocation.page_size;
+      size_t last_page = (end - 1 - base) / allocation.page_size;
+      uintptr_t protect_start = base + first_page * allocation.page_size;
+      size_t protect_size = (last_page - first_page + 1) * allocation.page_size;
+      lupine_protect_host_range(reinterpret_cast<void *>(protect_start),
+                                protect_size, PROT_READ);
     }
-    size_t first_page = offset / allocation.page_size;
-    size_t last_page = (end - 1 - base) / allocation.page_size;
-    uintptr_t protect_start = base + first_page * allocation.page_size;
-    size_t protect_size = (last_page - first_page + 1) * allocation.page_size;
-    lupine_protect_host_range(reinterpret_cast<void *>(protect_start),
-                              protect_size, PROT_READ);
   }
   return CUDA_SUCCESS;
 }
 
-static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
+static CUresult
+lupine_flush_dirty_host_pages_to_route(size_t route_id,
+                                       uint64_t untracked_after_epoch = 0,
+                                       bool *exposed_new = nullptr) {
   conn_t *conn = lupine_route_remote_conn(
       lupine_route_from_identity(static_cast<int>(route_id)));
   if (conn == nullptr) {
@@ -1727,6 +1976,10 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
       }
       bool primary = allocation.route_id == static_cast<int>(route_id);
       if (primary && (allocation.tracking_enabled || allocation.local_cuda)) {
+        continue;
+      }
+      if (untracked_after_epoch != 0 &&
+          allocation.min_flush_epoch <= untracked_after_epoch) {
         continue;
       }
       __atomic_add_fetch(&allocation.pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
@@ -1849,6 +2102,11 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
     if (allocation.io_alias != nullptr) {
       source = static_cast<unsigned char *>(allocation.io_alias) + offset;
     }
+    if (lupine_unexposed_host_count.load(std::memory_order_acquire) != 0 &&
+        lupine_scan_host_pointers_impl(source, bytes, nullptr, nullptr, true) &&
+        exposed_new != nullptr) {
+      *exposed_new = true;
+    }
     lupine_bulk_lanes *lanes = bytes >= LUPINE_BULK_COPY_MIN_BYTES
                                    ? lupine_client_transport_bulk_lanes(conn)
                                    : nullptr;
@@ -1890,20 +2148,6 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
   return CUDA_SUCCESS;
 }
 
-static CUresult lupine_flush_all_dirty_host_routes_locked() {
-  uint64_t flush_epoch =
-      __atomic_load_n(&lupine_dirty_host_epoch, __ATOMIC_ACQUIRE);
-  for (int route_id = 0; route_id < rpc_size(); ++route_id) {
-    CUresult result =
-        lupine_flush_dirty_host_pages_to_route(static_cast<size_t>(route_id));
-    if (result != CUDA_SUCCESS) {
-      return result;
-    }
-  }
-  lupine_flushed_host_epoch.store(flush_epoch, std::memory_order_release);
-  return CUDA_SUCCESS;
-}
-
 static CUresult lupine_collect_all_pending_host_writes() {
   for (int route_id = 0; route_id < rpc_size(); ++route_id) {
     conn_t *conn =
@@ -1920,6 +2164,34 @@ static CUresult lupine_collect_all_pending_host_writes() {
   return CUDA_SUCCESS;
 }
 
+static CUresult lupine_flush_all_dirty_host_routes_locked() {
+  uint64_t untracked_after_epoch = 0;
+  uint64_t flush_epoch = 0;
+  for (;;) {
+    CUresult collect_result = lupine_collect_all_pending_host_writes();
+    if (collect_result != CUDA_SUCCESS) {
+      return collect_result;
+    }
+    flush_epoch = __atomic_load_n(&lupine_dirty_host_epoch, __ATOMIC_ACQUIRE);
+    bool exposed_new = false;
+    for (int route_id = 0; route_id < rpc_size(); ++route_id) {
+      CUresult result = lupine_flush_dirty_host_pages_to_route(
+          static_cast<size_t>(route_id), untracked_after_epoch, &exposed_new);
+      if (result != CUDA_SUCCESS) {
+        return result;
+      }
+    }
+    if (!exposed_new && (untracked_after_epoch != 0 ||
+                         __atomic_load_n(&lupine_dirty_host_epoch,
+                                         __ATOMIC_ACQUIRE) == flush_epoch)) {
+      break;
+    }
+    untracked_after_epoch = flush_epoch;
+  }
+  lupine_flushed_host_epoch.store(flush_epoch, std::memory_order_release);
+  return CUDA_SUCCESS;
+}
+
 static CUresult lupine_flush_dirty_host_pages_to_server() {
   std::lock_guard<std::mutex> flush_lock(lupine_host_flush_mutex);
   return lupine_flush_all_dirty_host_routes_locked();
@@ -1929,7 +2201,6 @@ extern "C" int lupine_prepare_rpc(conn_t *conn) {
   if (conn == nullptr) {
     return -1;
   }
-  __atomic_store_n(&lupine_device_work_pending, 1, __ATOMIC_RELEASE);
   if (lupine_collect_all_pending_host_writes() != CUDA_SUCCESS) {
     return -1;
   }
@@ -1946,6 +2217,7 @@ extern "C" int lupine_prepare_rpc(conn_t *conn) {
       }
     }
   }
+  __atomic_store_n(&lupine_device_work_pending, 1, __ATOMIC_RELEASE);
   return 0;
 }
 
@@ -1961,10 +2233,9 @@ lupine_drain_retiring_dirty_ranges(lupine_host_allocation *allocation) {
     std::lock_guard<std::mutex> flush_lock(lupine_host_flush_mutex);
     result = lupine_flush_dirty_host_pages_to_route(
         static_cast<size_t>(allocation->route_id));
-    while (result == CUDA_SUCCESS &&
-           __atomic_load_n(&allocation->pending_dirty_ranges,
-                           __ATOMIC_ACQUIRE) != 0) {
-    }
+  }
+  while (__atomic_load_n(&allocation->pending_dirty_ranges, __ATOMIC_ACQUIRE) !=
+         0) {
   }
   if (allocation->fresh_chunks != nullptr) {
     lupine_drain_fault_handlers();
@@ -2126,13 +2397,14 @@ static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
     return false;
   }
   size_t offset = address - reinterpret_cast<uintptr_t>(it->first);
+  bool mirrored = server_host != nullptr && exposed;
   if (client_alias != nullptr && !refreshed) {
     *client_alias =
-        allocation.io_alias != nullptr
+        mirrored && allocation.io_alias != nullptr
             ? static_cast<unsigned char *>(allocation.io_alias) + offset
             : destination;
   }
-  if (server_host != nullptr && exposed) {
+  if (mirrored) {
     *server_host =
         reinterpret_cast<void *>(allocation.server_host_ptr + offset);
   }
@@ -2966,11 +3238,16 @@ CUresult lupine_refresh_mapped_host() {
     return CUDA_SUCCESS;
   }
 
+  CUresult pre_collect = lupine_collect_all_pending_host_writes();
+  if (pre_collect != CUDA_SUCCESS) {
+    return pre_collect;
+  }
   std::vector<lupine_mapped_host_snapshot> snapshots;
   if (lupine_exposed_or_managed_host_count.load(std::memory_order_acquire) !=
       0) {
     snapshots = lupine_mapped_host_snapshots();
   }
+  bool deferred_refresh = false;
   for (const auto &mapping : snapshots) {
     // Resolved outside lupine_host_allocation_mutex(): the fault handler that
     // consumes it cannot reach the routing table.
@@ -2998,6 +3275,12 @@ CUresult lupine_refresh_mapped_host() {
         conn_t *conn = lupine_route_remote_conn(
             lupine_route_from_identity(allocation.route_id));
         if (__atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) != 0) {
+          skip = true;
+          break;
+        }
+        if (lupine_flushed_host_epoch.load(std::memory_order_acquire) <
+            allocation.min_flush_epoch) {
+          deferred_refresh = true;
           skip = true;
           break;
         }
@@ -3068,6 +3351,9 @@ CUresult lupine_refresh_mapped_host() {
     }
   }
 
+  if (deferred_refresh) {
+    __atomic_store_n(&lupine_device_work_pending, 1, __ATOMIC_RELEASE);
+  }
   // Pushed DtoH payloads land through the writable alias. Apply those
   // writes after invalidation so their pages remain readable. Staging-backed
   // copies need a later flush; direct pinned copies are already current
@@ -3084,6 +3370,11 @@ extern "C" void lupine_invalidate_launched_managed(CUdeviceptr pointer,
     return;
   }
   CUcontext fetch_context = lupine_demand_fetch_context(pointer);
+  int stream_route_id = -2;
+  if (stream != nullptr && stream != CU_STREAM_LEGACY &&
+      stream != CU_STREAM_PER_THREAD) {
+    stream_route_id = lupine_route_identity(lupine_route_for_stream(stream));
+  }
   uintptr_t call_scope = lupine_stream_scope(stream);
   pid_t call_ptds_tid = stream == CU_STREAM_PER_THREAD ? lupine_gettid() : 0;
   for (;;) {
@@ -3095,6 +3386,9 @@ extern "C" void lupine_invalidate_launched_managed(CUdeviceptr pointer,
         return;
       }
       auto &allocation = it->second;
+      if (stream_route_id >= -1 && stream_route_id != allocation.route_id) {
+        return;
+      }
       conn_t *conn = lupine_route_remote_conn(
           lupine_route_from_identity(allocation.route_id));
       if (!allocation.tracking_enabled || conn == nullptr ||
@@ -3184,10 +3478,14 @@ extern "C" void lupine_adopt_managed_global(lupine_route route,
       return;
     }
     if (!allocation.device_pointer_exposed) {
+      bool was_unexposed = lupine_is_unexposed_host(allocation);
       allocation.device_pointer_exposed = true;
       if (!allocation.managed) {
         lupine_exposed_or_managed_host_count.fetch_add(
             1, std::memory_order_release);
+      }
+      if (was_unexposed) {
+        lupine_unexposed_host_count.fetch_sub(1, std::memory_order_release);
       }
     }
   }
@@ -3553,6 +3851,7 @@ static lupine_host_allocation *
 lupine_begin_retiring_allocation_locked(void *host,
                                         lupine_host_allocation &allocation) {
   __atomic_store_n(&allocation.retiring, 1, __ATOMIC_RELEASE);
+  lupine_recompute_host_allocation_summary_locked();
   lupine_pointer_attribute_cache_clear();
   lupine_disable_dirty_tracking(host, allocation);
   return &allocation;
@@ -4810,6 +5109,25 @@ static bool lupine_send_htod_rpc(conn_t *conn, int rpc_op, CUdeviceptr &dst,
 // with room for the copy, and never a host allocation's device alias, which the
 // application could read back with no CUDA call at all. Everything else keeps
 // the reply, so an argument error is still returned by the call that made it.
+static CUresult lupine_prepare_portable_for_copy(lupine_route route,
+                                                 bool found_portable) {
+  if (!found_portable) {
+    return CUDA_SUCCESS;
+  }
+  CUresult result = lupine_prepare_portable_host_allocations(route, false);
+  return result == CUDA_ERROR_INVALID_CONTEXT ? CUDA_SUCCESS : result;
+}
+
+static CUresult lupine_prepare_host_copy_source(lupine_route route,
+                                                const void *src, size_t bytes) {
+  if (bytes == 0) {
+    return CUDA_SUCCESS;
+  }
+  bool found_portable = false;
+  (void)lupine_scan_host_pointers(src, bytes, &found_portable);
+  return lupine_prepare_portable_for_copy(route, found_portable);
+}
+
 extern "C" CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
                                     size_t ByteCount) {
   lupine_htod_routing_info routing =
@@ -4830,6 +5148,11 @@ extern "C" CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
   conn_t *conn = lupine_route_remote_conn(route);
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
+  CUresult portable_result =
+      lupine_prepare_host_copy_source(route, srcHost, state.pushed_bytes);
+  if (portable_result != CUDA_SUCCESS) {
+    return portable_result;
+  }
   lupine_bulk_lanes *lanes = (state.pushed_bytes == ByteCount &&
                               ByteCount >= LUPINE_BULK_COPY_MIN_BYTES)
                                  ? lupine_client_transport_bulk_lanes(conn)
@@ -4898,6 +5221,11 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
   }
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
+  CUresult portable_result =
+      lupine_prepare_host_copy_source(route, srcHost, state.pushed_bytes);
+  if (portable_result != CUDA_SUCCESS) {
+    return portable_result;
+  }
   bool inline_pageable =
       state.pushed_bytes == ByteCount && ByteCount <= LUPINE_INLINE_HTOD_BYTES;
   bool fire_and_forget =
@@ -5005,6 +5333,11 @@ static CUresult lupine_memcpy_htoa(CUarray dstArray, size_t dstOffset,
       dstArray == nullptr ? 0
                           : lupine_htod_pushed_bytes(is_server_authoritative,
                                                      srcHost, ByteCount);
+  CUresult portable_result =
+      lupine_prepare_host_copy_source(route, srcHost, pushed_bytes);
+  if (portable_result != CUDA_SUCCESS) {
+    return portable_result;
+  }
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn,
                                  hStream != nullptr ? RPC_cuMemcpyHtoAAsync_v2
@@ -5337,6 +5670,22 @@ static CUresult lupine_memcpy3d(CUDA_MEMCPY3D copy, CUstream hStream,
     }
     return return_value == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
                                         : return_value;
+  }
+  if (push_source) {
+    bool found_portable = false;
+    for (size_t z = 0; z < copy.Depth; ++z) {
+      const char *slice =
+          static_cast<const char *>(src_base) + z * src_slice_pitch;
+      for (size_t y = 0; y < copy.Height; ++y) {
+        (void)lupine_scan_host_pointers(slice + y * copy.srcPitch,
+                                        copy.WidthInBytes, &found_portable);
+      }
+    }
+    CUresult portable_result =
+        lupine_prepare_portable_for_copy(route, found_portable);
+    if (portable_result != CUDA_SUCCESS) {
+      return portable_result;
+    }
   }
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, api.op, hStream) < 0 ||
