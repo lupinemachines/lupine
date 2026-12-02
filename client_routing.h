@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <mutex>
 #include <type_traits>
 #include <utility>
 
@@ -77,6 +78,14 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+struct lupine_deviceptr_lookup_info {
+  lupine_route route = {};
+  uint64_t generation = 0;
+  bool tracked = false;
+  bool vmm = false;
+  bool non_uniform_access = false;
+};
+lupine_deviceptr_lookup_info lupine_lookup_deviceptr_info(CUdeviceptr ptr);
 
 struct lupine_htod_routing_info {
   lupine_route dst_route{};
@@ -176,6 +185,14 @@ extern "C" void lupine_note_deviceptr_owner_route(CUdeviceptr ptr,
 extern "C" void lupine_note_deviceptr_allocation_route(CUdeviceptr ptr,
                                                        size_t size,
                                                        lupine_route route);
+extern "C" void lupine_note_vmm_allocation_route(CUdeviceptr ptr, size_t size,
+                                                 lupine_route route);
+std::mutex &lupine_vmm_lifecycle_mutex();
+extern "C" void lupine_forget_deviceptr_allocation_range(CUdeviceptr ptr,
+                                                         size_t size,
+                                                         lupine_route route);
+extern "C" void lupine_note_deviceptr_access_range(CUdeviceptr ptr, size_t size,
+                                                   lupine_route route);
 // Servers can hand out the same address (the CUDA 13 forward compatibility
 // driver starts every heap at one fixed VA) and pointers route by address.
 // Records *ptr unless another route holds an overlapping allocation; then the

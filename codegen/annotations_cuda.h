@@ -237,10 +237,11 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
     cuCtxSetCurrent(nullptr);
   }
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS)
+  if (return_value == CUDA_SUCCESS) {
     lupine_forget_destroyed_context(ctx);
-  if (return_value == CUDA_SUCCESS)
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 /**
@@ -396,8 +397,10 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
  */
 CUresult cuCtxDetach(CUcontext ctx) {
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS)
+  if (return_value == CUDA_SUCCESS) {
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 /**
@@ -1348,6 +1351,7 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
                                        CUmemRangeHandleType handleType,
                                        unsigned long long flags);
 /**
+ * @routingkey CURRENT_CONTEXT
  * @param ptr SEND_RECV
  * @param size SEND_ONLY
  * @param alignment SEND_ONLY
@@ -1357,6 +1361,7 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
 CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
                              CUdeviceptr addr, unsigned long long flags);
 /**
+ * @routingkey CURRENT_CONTEXT
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
  */
@@ -1374,15 +1379,23 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
  */
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
 /**
+ * @routingkey CURRENT_CONTEXT
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
  * @param offset SEND_ONLY
  * @param handle SEND_ONLY
  * @param flags SEND_ONLY
+ * @blocking - client tracks VMM mappings only after confirmed success
  */
 CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                   CUmemGenericAllocationHandle handle,
-                  unsigned long long flags);
+                  unsigned long long flags) {
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_note_vmm_allocation_route(ptr, size, route);
+  return return_value;
+}
 /**
  * @param count SEND_ONLY
  * @param mapInfoList SEND_ONLY LENGTH:count
@@ -1391,18 +1404,36 @@ CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
 CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count,
                             CUstream hStream);
 /**
+ * @routingkey CURRENT_CONTEXT
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
+ * @blocking - client forgets VMM mappings only after confirmed unmap
  */
-CUresult cuMemUnmap(CUdeviceptr ptr, size_t size);
+CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_deviceptr_allocation_range(ptr, size, route);
+  return return_value;
+}
 /**
+ * @routingkey CURRENT_CONTEXT
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
  * @param count SEND_ONLY
  * @param desc SEND_ONLY LENGTH:count
+ * @blocking - client updates VMM access tracking only after confirmed change
  */
 CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size,
-                        const CUmemAccessDesc *desc, size_t count);
+                        const CUmemAccessDesc *desc, size_t count) {
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS) {
+    lupine_note_deviceptr_access_range(ptr, size, route);
+    lupine_pointer_attribute_cache_clear();
+  }
+  return return_value;
+}
 /**
  * @param flags RECV_ONLY
  * @param location SEND_ONLY DEREF
@@ -1511,6 +1542,7 @@ CUresult cuMemPoolGetAttribute(CUmemoryPool pool, CUmemPool_attribute attr,
  * @param pool SEND_ONLY
  * @param map SEND_ONLY LENGTH:count
  * @param count SEND_ONLY
+ * @blocking - client clears pointer attribute cache only after confirmed change
  */
 CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map,
                             size_t count) {
@@ -1526,6 +1558,8 @@ CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map,
   }
   map = route_map.data();
   CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_pointer_attribute_cache_clear();
   return return_value;
 }
 /**
@@ -1621,9 +1655,11 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
   size_t value_size = 0;
   if (data == nullptr || !lupine_pointer_attribute_size(attribute, &value_size))
     return CUDA_ERROR_INVALID_VALUE;
+  uint64_t cache_epoch = lupine_pointer_attribute_cache_epoch();
   lupine_pointer_query_context query = lupine_resolve_pointer_query(ptr);
   ptr = query.query_ptr;
-  route = lupine_route_for_deviceptr(ptr);
+  lupine_deviceptr_lookup_info dev_info = lupine_lookup_deviceptr_info(ptr);
+  route = dev_info.route;
   if (!lupine_route_is_local(route) && query.managed_alias &&
       attribute == CU_POINTER_ATTRIBUTE_HOST_POINTER) {
     void *host = reinterpret_cast<void *>(query.orig_ptr);
@@ -1631,12 +1667,18 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     return CUDA_SUCCESS;
   }
   void *caller_data = data;
+  if (lupine_pointer_attribute_cache_lookup(query, dev_info, &attribute,
+                                            &caller_data, 1, false))
+    return CUDA_SUCCESS;
   unsigned char staged[16] = {};
   memcpy(staged, caller_data, value_size);
   data = staged;
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route)) {
+    lupine_pointer_attribute_cache_store(query, dev_info, &attribute, staged,
+                                         value_size, 1, false, cache_epoch);
     lupine_fixup_pointer_attribute_value(query, attribute, staged);
+  }
   memcpy(caller_data, staged, value_size);
   return return_value;
 }
@@ -3798,6 +3840,8 @@ CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
       lupine_route_identity(lupine_route_for_context(peerContext)))
     return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
   CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_pointer_attribute_cache_clear();
   return return_value;
 }
 /**

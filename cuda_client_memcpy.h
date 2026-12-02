@@ -9,6 +9,7 @@
 #undef LUPINE_CUDA_COMPAT_TYPES_ONLY
 
 typedef struct conn_t conn_t;
+struct lupine_deviceptr_lookup_info;
 struct lupine_route;
 
 // Large managed allocations receive an aligned base that both processes can
@@ -28,12 +29,26 @@ struct lupine_pointer_query_context {
   bool managed_alias = false;
   bool remote_host_alias = false;
   bool tracked_host = false;
+  bool retiring = false;
   bool has_client_range = false;
 };
 lupine_pointer_query_context lupine_resolve_pointer_query(CUdeviceptr ptr);
 void lupine_fixup_pointer_attribute_value(
     const lupine_pointer_query_context &ctx, CUpointer_attribute attribute,
     void *data);
+uint64_t lupine_pointer_attribute_cache_epoch();
+void lupine_pointer_attribute_cache_clear();
+bool lupine_pointer_attribute_cache_lookup(
+    const lupine_pointer_query_context &query,
+    const lupine_deviceptr_lookup_info &dev_info,
+    const CUpointer_attribute *attributes, void *const *data,
+    unsigned int count, bool plural);
+void lupine_pointer_attribute_cache_store(
+    const lupine_pointer_query_context &query,
+    const lupine_deviceptr_lookup_info &dev_info,
+    const CUpointer_attribute *attributes, const void *values,
+    size_t total_size, unsigned int count, bool plural,
+    uint64_t expected_epoch);
 extern "C" CUdeviceptr lupine_resolve_pointer_attribute_target(CUdeviceptr ptr);
 extern "C" CUresult lupine_managed_mem_advise(CUdeviceptr ptr, size_t count,
                                               CUmem_advise advice,

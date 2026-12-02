@@ -78,7 +78,29 @@ int main() {
   EXPECT(both_size == size);
   printf("address range: passed\n");
 
+  // Warm DEVICE_POINTER across interior offsets, verify partial unmap fails
+  // without invalidating the live mapping, then unmap and remap the same VA.
+  CUdeviceptr attr_ptr = 0;
+  CHECK_DRIVER(cuPointerGetAttribute(
+      &attr_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, pointer + 64));
+  EXPECT(attr_ptr == pointer + 64);
+  CHECK_DRIVER(cuPointerGetAttribute(
+      &attr_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, pointer + size / 2));
+  EXPECT(attr_ptr == pointer + size / 2);
+  EXPECT(cuMemUnmap(pointer, size / 2) != CUDA_SUCCESS);
+  CHECK_DRIVER(cuPointerGetAttribute(
+      &attr_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, pointer + 128));
+  EXPECT(attr_ptr == pointer + 128);
+
   CHECK_DRIVER(cuMemRelease(retained));
+  CHECK_DRIVER(cuMemUnmap(pointer, size));
+  EXPECT(cuPointerGetAttribute(&attr_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER,
+                               pointer + 64) != CUDA_SUCCESS);
+  CHECK_DRIVER(cuMemMap(pointer, size, 0, handle, 0));
+  CHECK_DRIVER(cuMemSetAccess(pointer, size, &access, 1));
+  CHECK_DRIVER(cuPointerGetAttribute(
+      &attr_ptr, CU_POINTER_ATTRIBUTE_DEVICE_POINTER, pointer + 64));
+  EXPECT(attr_ptr == pointer + 64);
   CHECK_DRIVER(cuMemUnmap(pointer, size));
   CHECK_DRIVER(cuMemRelease(handle));
   CHECK_DRIVER(cuMemAddressFree(pointer, size));

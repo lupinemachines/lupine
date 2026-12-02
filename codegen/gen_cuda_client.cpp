@@ -576,10 +576,11 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxDestroy_v2"), ctx);
-    if (return_value == CUDA_SUCCESS)
+    if (return_value == CUDA_SUCCESS) {
       lupine_forget_destroyed_context(ctx);
-    if (return_value == CUDA_SUCCESS)
       lupine_invalidate_current_context_cache();
+      lupine_pointer_attribute_cache_clear();
+    }
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -590,10 +591,11 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS)
+  if (return_value == CUDA_SUCCESS) {
     lupine_forget_destroyed_context(ctx);
-  if (return_value == CUDA_SUCCESS)
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 
@@ -986,8 +988,10 @@ CUresult cuCtxDetach(CUcontext ctx) {
   if (lupine_route_is_local(route)) {
     return_value =
         lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxDetach"), ctx);
-    if (return_value == CUDA_SUCCESS)
+    if (return_value == CUDA_SUCCESS) {
       lupine_invalidate_current_context_cache();
+      lupine_pointer_attribute_cache_clear();
+    }
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -998,8 +1002,10 @@ CUresult cuCtxDetach(CUcontext ctx) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS)
+  if (return_value == CUDA_SUCCESS) {
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 
@@ -2865,7 +2871,7 @@ CUresult cuMemGetHandleForAddressRange(void *handle, CUdeviceptr dptr,
 
 CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
                              CUdeviceptr addr, unsigned long long flags) {
-  lupine_route route = lupine_route_for_deviceptr(addr);
+  lupine_route route = lupine_route_for_current_context();
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
@@ -2891,7 +2897,7 @@ CUresult cuMemAddressReserve(CUdeviceptr *ptr, size_t size, size_t alignment,
 }
 
 CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size) {
-  lupine_route route = lupine_route_for_deviceptr(ptr);
+  lupine_route route = lupine_route_for_current_context();
   CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemAddressFree"),
@@ -2956,11 +2962,16 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
 CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                   CUmemGenericAllocationHandle handle,
                   unsigned long long flags) {
-  lupine_route route = lupine_route_for_deviceptr(ptr);
+  lupine_route route = lupine_route_for_current_context();
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemMap"), ptr,
-                                    size, offset, handle, flags);
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemMap"),
+                                            ptr, size, offset, handle, flags);
+    if (return_value == CUDA_SUCCESS)
+      lupine_note_vmm_allocation_route(ptr, size, route);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request_on(conn, RPC_cuMemMap, RPC_SCOPE_NONE) < 0 ||
@@ -2969,9 +2980,12 @@ CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
       rpc_write(conn, &offset, sizeof(size_t)) < 0 ||
       rpc_write(conn, &handle, sizeof(CUmemGenericAllocationHandle)) < 0 ||
       rpc_write(conn, &flags, sizeof(unsigned long long)) < 0 ||
-      rpc_write_end(conn) < 0)
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS)
+    lupine_note_vmm_allocation_route(ptr, size, route);
   return return_value;
 }
 
@@ -3000,28 +3014,44 @@ CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count,
 }
 
 CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
-  lupine_route route = lupine_route_for_deviceptr(ptr);
+  lupine_route route = lupine_route_for_current_context();
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemUnmap"), ptr,
-                                    size);
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemUnmap"), ptr, size);
+    if (return_value == CUDA_SUCCESS)
+      lupine_forget_deviceptr_allocation_range(ptr, size, route);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request_on(conn, RPC_cuMemUnmap, RPC_SCOPE_NONE) < 0 ||
       rpc_write(conn, &ptr, sizeof(CUdeviceptr)) < 0 ||
-      rpc_write(conn, &size, sizeof(size_t)) < 0 || rpc_write_end(conn) < 0)
+      rpc_write(conn, &size, sizeof(size_t)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_deviceptr_allocation_range(ptr, size, route);
   return return_value;
 }
 
 CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size,
                         const CUmemAccessDesc *desc, size_t count) {
-  lupine_route route = lupine_route_for_deviceptr(ptr);
+  lupine_route route = lupine_route_for_current_context();
+  std::lock_guard<std::mutex> vmm_lock(lupine_vmm_lifecycle_mutex());
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuMemSetAccess"),
-                                    ptr, size, desc, count);
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuMemSetAccess"), ptr, size, desc, count);
+    if (return_value == CUDA_SUCCESS) {
+      lupine_note_deviceptr_access_range(ptr, size, route);
+      lupine_pointer_attribute_cache_clear();
+    }
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t desc_null = desc == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
@@ -3033,9 +3063,14 @@ CUresult cuMemSetAccess(CUdeviceptr ptr, size_t size,
       rpc_write(conn, &desc_null, sizeof(uint8_t)) < 0 ||
       (!desc_null && count * sizeof(const CUmemAccessDesc) != 0 &&
        rpc_write(conn, desc, count * sizeof(const CUmemAccessDesc)) < 0) ||
-      rpc_write_end(conn) < 0)
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS) {
+    lupine_note_deviceptr_access_range(ptr, size, route);
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 
@@ -3306,9 +3341,13 @@ CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map,
   }
   map = route_map.data();
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemPoolSetAccess"), pool, map, count);
+    if (return_value == CUDA_SUCCESS)
+      lupine_pointer_attribute_cache_clear();
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t map_null = map == nullptr ? 1 : 0;
   if (lupine_prepare_rpc(conn) < 0 ||
@@ -3319,9 +3358,12 @@ CUresult cuMemPoolSetAccess(CUmemoryPool pool, const CUmemAccessDesc *map,
       rpc_write(conn, &map_null, sizeof(uint8_t)) < 0 ||
       (!map_null && count * sizeof(const CUmemAccessDesc) != 0 &&
        rpc_write(conn, map, count * sizeof(const CUmemAccessDesc)) < 0) ||
-      rpc_write_end(conn) < 0)
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
+      rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return_value = CUDA_SUCCESS;
+  if (return_value == CUDA_SUCCESS)
+    lupine_pointer_attribute_cache_clear();
   return return_value;
 }
 
@@ -3522,9 +3564,11 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
   size_t value_size = 0;
   if (data == nullptr || !lupine_pointer_attribute_size(attribute, &value_size))
     return CUDA_ERROR_INVALID_VALUE;
+  uint64_t cache_epoch = lupine_pointer_attribute_cache_epoch();
   lupine_pointer_query_context query = lupine_resolve_pointer_query(ptr);
   ptr = query.query_ptr;
-  route = lupine_route_for_deviceptr(ptr);
+  lupine_deviceptr_lookup_info dev_info = lupine_lookup_deviceptr_info(ptr);
+  route = dev_info.route;
   if (!lupine_route_is_local(route) && query.managed_alias &&
       attribute == CU_POINTER_ATTRIBUTE_HOST_POINTER) {
     void *host = reinterpret_cast<void *>(query.orig_ptr);
@@ -3532,6 +3576,9 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     return CUDA_SUCCESS;
   }
   void *caller_data = data;
+  if (lupine_pointer_attribute_cache_lookup(query, dev_info, &attribute,
+                                            &caller_data, 1, false))
+    return CUDA_SUCCESS;
   unsigned char staged[16] = {};
   memcpy(staged, caller_data, value_size);
   data = staged;
@@ -3539,8 +3586,11 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuPointerGetAttribute"), data, attribute, ptr);
-    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+    if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route)) {
+      lupine_pointer_attribute_cache_store(query, dev_info, &attribute, staged,
+                                           value_size, 1, false, cache_epoch);
       lupine_fixup_pointer_attribute_value(query, attribute, staged);
+    }
     memcpy(caller_data, staged, value_size);
     return return_value;
   }
@@ -3558,8 +3608,11 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route))
+  if (return_value == CUDA_SUCCESS && !lupine_route_is_local(route)) {
+    lupine_pointer_attribute_cache_store(query, dev_info, &attribute, staged,
+                                         value_size, 1, false, cache_epoch);
     lupine_fixup_pointer_attribute_value(query, attribute, staged);
+  }
   memcpy(caller_data, staged, value_size);
   return return_value;
 }
@@ -9005,9 +9058,13 @@ CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
       lupine_route_identity(lupine_route_for_context(peerContext)))
     return CUDA_ERROR_PEER_ACCESS_NOT_ENABLED;
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuCtxDisablePeerAccess"), peerContext);
+    if (return_value == CUDA_SUCCESS)
+      lupine_pointer_attribute_cache_clear();
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuCtxDisablePeerAccess) < 0 ||
@@ -9016,6 +9073,8 @@ CUresult cuCtxDisablePeerAccess(CUcontext peerContext) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS)
+    lupine_pointer_attribute_cache_clear();
   return return_value;
 }
 

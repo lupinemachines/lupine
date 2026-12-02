@@ -45,7 +45,6 @@ extern std::atomic<int> lupine_active_stream_captures;
 #include "lupine_log.h"
 #include <unordered_map>
 
-static void lupine_pointer_attribute_cache_clear();
 #include "rpc.h"
 #include "transport.h"
 
@@ -3571,6 +3570,7 @@ lupine_extract_retired_allocation_locked(void *host,
   *out = std::move(it->second);
   allocations.erase(it);
   lupine_recompute_host_allocation_summary_locked();
+  lupine_pointer_attribute_cache_clear();
   return true;
 }
 
@@ -4074,6 +4074,7 @@ lupine_pointer_query_context lupine_resolve_pointer_query(CUdeviceptr ptr) {
   }
   const auto &allocation = it->second;
   ctx.tracked_host = true;
+  ctx.retiring = __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) != 0;
   if (allocation.managed || allocation.managed_global) {
     ctx.managed_alias = true;
     ctx.managed_alias_base = allocation.device_ptr;
@@ -4138,38 +4139,220 @@ lupine_resolve_pointer_attribute_target(CUdeviceptr ptr) {
   return it->second.server_host_ptr + (client_addr - client_base);
 }
 
-// Attribute values of a live mapped-host allocation are immutable, and
-// PyTorch's pin-memory path queries the same pinned buffers on every batch,
-// so the server's answers are cached per (pointer, attribute list). The cache
-// is cleared whenever any mapped allocation retires, since a later allocation
-// may reuse the address.
-static uint64_t
-lupine_pointer_attribute_cache_key(CUdeviceptr ptr,
-                                   const CUpointer_attribute *attributes,
-                                   unsigned int count) {
-  uint64_t key = static_cast<uint64_t>(ptr);
-  for (unsigned int i = 0; i < count; ++i) {
-    key = (key ^ static_cast<uint64_t>(attributes[i])) * 1099511628211ULL;
+static constexpr size_t kMaxCachedPointerAttributes = 10;
+static constexpr size_t kMaxCachedPointerAttributeEntries = 65536;
+
+static bool lupine_pointer_attribute_is_immutable(CUpointer_attribute attr) {
+  switch (attr) {
+  case CU_POINTER_ATTRIBUTE_CONTEXT:
+  case CU_POINTER_ATTRIBUTE_MEMORY_TYPE:
+  case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
+  case CU_POINTER_ATTRIBUTE_HOST_POINTER:
+  case CU_POINTER_ATTRIBUTE_IS_MANAGED:
+  case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL:
+  case CU_POINTER_ATTRIBUTE_MAPPED:
+  case CU_POINTER_ATTRIBUTE_BUFFER_ID:
+  case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR:
+  case CU_POINTER_ATTRIBUTE_RANGE_SIZE:
+    return true;
+  default:
+    return false;
   }
-  return key ^ count;
 }
 
+struct lupine_pointer_attr_key {
+  uint64_t lifetime_id = 0;
+  int route_id = -2;
+  CUcontext current_context = nullptr;
+  uint8_t count = 0;
+  uint8_t kind = 0; // 0 = device allocation, 1 = host allocation, 2 = VMM
+  bool plural = false;
+  std::array<CUpointer_attribute, kMaxCachedPointerAttributes> attributes{};
+
+  bool operator==(const lupine_pointer_attr_key &other) const {
+    return lifetime_id == other.lifetime_id && route_id == other.route_id &&
+           current_context == other.current_context && count == other.count &&
+           kind == other.kind && plural == other.plural &&
+           std::equal(attributes.begin(), attributes.begin() + count,
+                      other.attributes.begin());
+  }
+};
+
+struct lupine_pointer_attr_key_hash {
+  size_t operator()(const lupine_pointer_attr_key &key) const {
+    uint64_t h = key.lifetime_id ^ (static_cast<uint64_t>(key.route_id) << 32) ^
+                 reinterpret_cast<uintptr_t>(key.current_context) ^
+                 (static_cast<uint64_t>(key.plural) << 2) ^
+                 static_cast<uint64_t>(key.kind);
+    for (uint8_t i = 0; i < key.count; ++i) {
+      h = (h ^ static_cast<uint64_t>(key.attributes[i])) * 1099511628211ULL;
+    }
+    return static_cast<size_t>(h ^ (h >> 32));
+  }
+};
+
+// Caches immutable pointer-attribute replies per owning allocation lifetime:
+// mapped/managed host allocations (cleared on retirement) and live device/VMM
+// mappings (keyed by allocation generation so address reuse never aliases).
 static auto &lupine_pointer_attribute_cache() {
   struct cache_t {
     std::atomic<bool> nonempty{false};
+    std::atomic<uint64_t> epoch{1};
     std::mutex mu;
-    std::unordered_map<uint64_t, std::vector<unsigned char>> map;
+    std::unordered_map<lupine_pointer_attr_key, std::vector<unsigned char>,
+                       lupine_pointer_attr_key_hash>
+        map;
   };
   static auto *cache = new cache_t();
   return *cache;
 }
 
-static void lupine_pointer_attribute_cache_clear() {
-  if (auto &c = lupine_pointer_attribute_cache();
-      c.nonempty.load(std::memory_order_acquire)) {
-    std::lock_guard<std::mutex> lock(c.mu);
-    c.map.clear(), c.nonempty.store(false, std::memory_order_release);
+uint64_t lupine_pointer_attribute_cache_epoch() {
+  return lupine_pointer_attribute_cache().epoch.load(std::memory_order_acquire);
+}
+
+void lupine_pointer_attribute_cache_clear() {
+  auto &c = lupine_pointer_attribute_cache();
+  std::lock_guard<std::mutex> lock(c.mu);
+  c.epoch.fetch_add(1, std::memory_order_acq_rel);
+  c.map.clear();
+  c.nonempty.store(false, std::memory_order_release);
+}
+
+static bool
+lupine_make_pointer_attr_key(const lupine_pointer_query_context &query,
+                             const lupine_deviceptr_lookup_info &dev_info,
+                             const CUpointer_attribute *attributes,
+                             unsigned int count, bool plural,
+                             lupine_pointer_attr_key *key) {
+  if (count == 0 || count > kMaxCachedPointerAttributes ||
+      attributes == nullptr || lupine_route_is_local(dev_info.route)) {
+    return false;
   }
+  int route_id = lupine_route_identity(dev_info.route);
+  if (route_id < 0) {
+    return false;
+  }
+  CUcontext current_context = lupine_current_context_hint();
+  bool lane_context_ready =
+      current_context != nullptr &&
+      lupine_lane_context_cache_matches(route_id, current_context);
+  if (query.managed_alias || query.remote_host_alias) {
+    if (query.retiring || (!plural && !lane_context_ready)) {
+      return false;
+    }
+    for (unsigned int i = 0; i < count; ++i) {
+      if (!lupine_pointer_attribute_is_immutable(attributes[i])) {
+        return false;
+      }
+    }
+    key->lifetime_id =
+        static_cast<uint64_t>(query.managed_alias ? query.managed_alias_base
+                                                  : query.remote_host_base);
+    key->kind = 1;
+  } else if (!query.tracked_host && !plural && count == 1 &&
+             attributes[0] == CU_POINTER_ATTRIBUTE_DEVICE_POINTER &&
+             dev_info.generation != 0 && !dev_info.non_uniform_access &&
+             lane_context_ready) {
+    key->lifetime_id = dev_info.generation;
+    key->kind = dev_info.vmm ? 2 : 0;
+  } else {
+    return false;
+  }
+  key->route_id = route_id;
+  key->current_context = current_context;
+  key->count = static_cast<uint8_t>(count);
+  key->plural = plural;
+  for (unsigned int i = 0; i < count; ++i) {
+    key->attributes[i] = attributes[i];
+  }
+  return true;
+}
+
+static bool lupine_pointer_attribute_cache_lookup_key(
+    const lupine_pointer_attr_key &key,
+    const lupine_pointer_query_context &query, void *const *data) {
+  auto &c = lupine_pointer_attribute_cache();
+  if (!c.nonempty.load(std::memory_order_acquire)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(c.mu);
+  auto it = c.map.find(key);
+  if (it == c.map.end()) {
+    return false;
+  }
+  if (key.kind != 1) {
+    memcpy(data[0], &query.query_ptr, sizeof(query.query_ptr));
+    return true;
+  }
+  size_t offset = 0;
+  for (uint8_t i = 0; i < key.count; ++i) {
+    size_t value_size = 0;
+    lupine_pointer_attribute_size(key.attributes[i], &value_size);
+    if (offset + value_size > it->second.size()) {
+      return false;
+    }
+    memcpy(data[i], it->second.data() + offset, value_size);
+    lupine_fixup_pointer_attribute_value(query, key.attributes[i], data[i]);
+    offset += value_size;
+  }
+  return true;
+}
+
+static void
+lupine_pointer_attribute_cache_store_key(const lupine_pointer_attr_key &key,
+                                         std::vector<unsigned char> payload,
+                                         uint64_t expected_epoch) {
+  auto &c = lupine_pointer_attribute_cache();
+  std::lock_guard<std::mutex> lock(c.mu);
+  if (c.epoch.load(std::memory_order_acquire) != expected_epoch) {
+    return;
+  }
+  if (c.map.size() >= kMaxCachedPointerAttributeEntries) {
+    c.map.clear();
+  }
+  c.map[key] = std::move(payload);
+  c.nonempty.store(true, std::memory_order_release);
+}
+
+bool lupine_pointer_attribute_cache_lookup(
+    const lupine_pointer_query_context &query,
+    const lupine_deviceptr_lookup_info &dev_info,
+    const CUpointer_attribute *attributes, void *const *data,
+    unsigned int count, bool plural) {
+  lupine_pointer_attr_key key;
+  return lupine_make_pointer_attr_key(query, dev_info, attributes, count,
+                                      plural, &key) &&
+         lupine_pointer_attribute_cache_lookup_key(key, query, data);
+}
+
+void lupine_pointer_attribute_cache_store(
+    const lupine_pointer_query_context &query,
+    const lupine_deviceptr_lookup_info &dev_info,
+    const CUpointer_attribute *attributes, const void *values,
+    size_t total_size, unsigned int count, bool plural,
+    uint64_t expected_epoch) {
+  lupine_pointer_attr_key key;
+  if (!lupine_make_pointer_attr_key(query, dev_info, attributes, count, plural,
+                                    &key)) {
+    return;
+  }
+  std::vector<unsigned char> payload;
+  if (key.kind != 1) {
+    CUdeviceptr reply_ptr = 0;
+    if (total_size != sizeof(reply_ptr)) {
+      return;
+    }
+    memcpy(&reply_ptr, values, sizeof(reply_ptr));
+    if (reply_ptr != query.query_ptr) {
+      return;
+    }
+  } else {
+    const auto *bytes = static_cast<const unsigned char *>(values);
+    payload.assign(bytes, bytes + total_size);
+  }
+  lupine_pointer_attribute_cache_store_key(key, std::move(payload),
+                                           expected_epoch);
 }
 
 extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
@@ -4189,8 +4372,11 @@ extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
     total_size += value_size;
   }
 
+  uint64_t cache_epoch = lupine_pointer_attribute_cache_epoch();
   lupine_pointer_query_context query = lupine_resolve_pointer_query(ptr);
-  lupine_route route = lupine_route_for_deviceptr(query.query_ptr);
+  lupine_deviceptr_lookup_info dev_info =
+      lupine_lookup_deviceptr_info(query.query_ptr);
+  lupine_route route = dev_info.route;
   if (lupine_route_is_local(route)) {
     return lupine_call_real_cuda_fn("cuPointerGetAttributes", numAttributes,
                                     attributes, data, query.query_ptr);
@@ -4204,26 +4390,10 @@ extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
   // PyTorch's pin_memory path asks this about every unpinned source tensor,
   // so answering locally removes a per-batch round trip. Attributes outside
   // the probed set fall through to the server.
-  if (!query.managed_alias && !query.tracked_host &&
-      !lupine_deviceptr_is_tracked(ptr)) {
+  if (!query.managed_alias && !query.tracked_host && !dev_info.tracked) {
     bool replicable = true;
     for (unsigned int i = 0; replicable && i < numAttributes; ++i) {
-      switch (attributes[i]) {
-      case CU_POINTER_ATTRIBUTE_CONTEXT:
-      case CU_POINTER_ATTRIBUTE_MEMORY_TYPE:
-      case CU_POINTER_ATTRIBUTE_DEVICE_POINTER:
-      case CU_POINTER_ATTRIBUTE_HOST_POINTER:
-      case CU_POINTER_ATTRIBUTE_IS_MANAGED:
-      case CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL:
-      case CU_POINTER_ATTRIBUTE_MAPPED:
-      case CU_POINTER_ATTRIBUTE_BUFFER_ID:
-      case CU_POINTER_ATTRIBUTE_RANGE_START_ADDR:
-      case CU_POINTER_ATTRIBUTE_RANGE_SIZE:
-        break;
-      default:
-        replicable = false;
-        break;
-      }
+      replicable = lupine_pointer_attribute_is_immutable(attributes[i]);
     }
     if (replicable) {
       for (unsigned int i = 0; i < numAttributes; ++i) {
@@ -4252,31 +4422,12 @@ extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
     }
   }
 
-  // Keyed by the owning allocation, not the query pointer: PyTorch's pinned
-  // pool hands out tensors at varying offsets inside a few allocations, and
-  // every attribute except the pointer aliases is offset-independent. The
-  // aliases are recomputed for the queried pointer on a hit.
-  CUdeviceptr cache_ptr =
-      query.managed_alias ? query.managed_alias_base : query.remote_host_base;
-  bool cacheable = query.managed_alias || query.remote_host_alias;
-  uint64_t cache_key = cacheable ? lupine_pointer_attribute_cache_key(
-                                       cache_ptr, attributes, numAttributes)
-                                 : 0;
-  auto &ptr_cache = lupine_pointer_attribute_cache();
-  if (cacheable && ptr_cache.nonempty.load(std::memory_order_acquire)) {
-    std::lock_guard<std::mutex> lock(ptr_cache.mu);
-    if (auto it = ptr_cache.map.find(cache_key);
-        it != ptr_cache.map.end() && it->second.size() == total_size) {
-      size_t offset = 0;
-      for (unsigned int i = 0; i < numAttributes; ++i) {
-        size_t value_size = 0;
-        lupine_pointer_attribute_size(attributes[i], &value_size);
-        memcpy(data[i], it->second.data() + offset, value_size);
-        lupine_fixup_pointer_attribute_value(query, attributes[i], data[i]);
-        offset += value_size;
-      }
-      return CUDA_SUCCESS;
-    }
+  lupine_pointer_attr_key key;
+  bool cacheable = lupine_make_pointer_attr_key(query, dev_info, attributes,
+                                                numAttributes, true, &key);
+  if (cacheable &&
+      lupine_pointer_attribute_cache_lookup_key(key, query, data)) {
+    return CUDA_SUCCESS;
   }
 
   CUpointer_attribute inline_attrs[16];
@@ -4313,8 +4464,8 @@ extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
 
+  std::vector<unsigned char> cached;
   if (return_value == CUDA_SUCCESS) {
-    std::vector<unsigned char> cached;
     if (cacheable) {
       cached.resize(total_size);
     }
@@ -4331,14 +4482,13 @@ extern "C" CUresult cuPointerGetAttributes(unsigned int numAttributes,
       lupine_fixup_pointer_attribute_value(query, attributes[i], data[i]);
       offset += value_size;
     }
-    if (cacheable) {
-      std::lock_guard<std::mutex> lock(ptr_cache.mu);
-      ptr_cache.map[cache_key] = std::move(cached);
-      ptr_cache.nonempty.store(true, std::memory_order_release);
-    }
   }
   if (rpc_read_end(conn) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  }
+  if (return_value == CUDA_SUCCESS && cacheable) {
+    lupine_pointer_attribute_cache_store_key(key, std::move(cached),
+                                             cache_epoch);
   }
   return return_value;
 }

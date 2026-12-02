@@ -131,10 +131,39 @@ static void test_against_linear_lookup() {
   }
 }
 
+static void test_generation_monotonicity() {
+  lupine_deviceptr_allocation_cache_insert(1000, 100, 0, context(2));
+  lupine_deviceptr_allocation_cache_insert(1100, 100, 0, context(2));
+  const auto *first = lupine_deviceptr_allocation_cache_lookup(1050);
+  const auto *neighbor = lupine_deviceptr_allocation_cache_lookup(1150);
+  expect(first != nullptr && neighbor != nullptr && first->generation != 0 &&
+             neighbor->generation > first->generation,
+         "distinct allocations receive distinct generations");
+  uint64_t first_gen = first->generation;
+  uint64_t neighbor_gen = neighbor->generation;
+
+  lupine_deviceptr_allocation_cache_erase(1000);
+  expect(lupine_deviceptr_allocation_cache_lookup(1050) == nullptr,
+         "erase removes allocation");
+  lupine_deviceptr_allocation_cache_insert(1000, 100, 0, context(2));
+  const auto *reused = lupine_deviceptr_allocation_cache_lookup(1050);
+  const auto *neighbor_after = lupine_deviceptr_allocation_cache_lookup(1150);
+  expect(reused != nullptr && reused->generation > neighbor_gen &&
+             reused->generation > first_gen,
+         "reused base gets a fresh monotonic generation");
+  expect(neighbor_after != nullptr &&
+             neighbor_after->generation == neighbor_gen,
+         "neighbor keeps its generation");
+
+  lupine_deviceptr_allocation_cache_erase(1000);
+  lupine_deviceptr_allocation_cache_erase(1100);
+}
+
 int main() {
   test_boundaries_and_replacement();
   test_overlapping_ranges();
   test_overflow();
   test_against_linear_lookup();
+  test_generation_monotonicity();
   printf("deviceptr_allocations_test passed\n");
 }

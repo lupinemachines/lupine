@@ -1807,8 +1807,10 @@ static CUresult lupine_remote_primary_ctx_release(conn_t *conn,
       rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS)
+  if (return_value == CUDA_SUCCESS) {
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
+  }
   return return_value;
 }
 
@@ -1877,6 +1879,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
         lupine_call_real_cuda_fn("cuDevicePrimaryCtxRelease_v2", remote_dev);
     if (return_value == CUDA_SUCCESS) {
       lupine_invalidate_current_context_cache();
+      lupine_pointer_attribute_cache_clear();
     }
     return return_value;
   }
@@ -1921,6 +1924,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
         lupine_call_real_cuda_fn("cuDevicePrimaryCtxReset_v2", remote_dev);
     if (return_value == CUDA_SUCCESS) {
       lupine_invalidate_current_context_cache();
+      lupine_pointer_attribute_cache_clear();
     }
     return return_value;
   }
@@ -1937,6 +1941,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
   if (return_value == CUDA_SUCCESS) {
     lupine_invalidate_current_context_cache();
+    lupine_pointer_attribute_cache_clear();
     auto &retains = lupine_primary_ctx_retains();
     auto retained = retains.find(static_cast<int>(dev));
     if (retained != retains.end() && retained->second.forwarded) {
@@ -5358,6 +5363,7 @@ static void lupine_erase_unloaded_callable_caches(
     const std::unordered_set<CUfunction> &unloaded_functions,
     const std::unordered_set<CUkernel> *unloaded_kernels,
     bool erase_function_set) {
+  lupine_pointer_attribute_cache_clear();
   if (unloaded_functions.empty() &&
       (!unloaded_kernels || unloaded_kernels->empty()))
     return;

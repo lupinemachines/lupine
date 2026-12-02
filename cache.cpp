@@ -15,6 +15,7 @@ using deviceptr_allocations =
 struct deviceptr_allocation_cache {
   deviceptr_allocations allocations;
   size_t overlapping_neighbors = 0;
+  uint64_t next_generation = 0;
 };
 
 deviceptr_allocation_cache &allocation_cache() {
@@ -90,7 +91,9 @@ void lupine_deviceptr_allocation_cache_insert(CUdeviceptr base, size_t size,
   }
   auto previous = predecessor(allocations, next);
   auto inserted = allocations.emplace_hint(
-      next, base, lupine_deviceptr_allocation_record{size, route_id, context});
+      next, base,
+      lupine_deviceptr_allocation_record{size, route_id, context,
+                                         ++cache.next_generation});
   cache.overlapping_neighbors -= overlaps(allocations, previous, next);
   cache.overlapping_neighbors += overlaps(allocations, previous, inserted);
   cache.overlapping_neighbors += overlaps(allocations, inserted, next);

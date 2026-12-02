@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -445,6 +446,135 @@ extern "C" void lupine_note_deviceptr_allocation(CUdeviceptr ptr, size_t size,
                                          lupine_remote_route_for_conn(conn));
 }
 
+struct lupine_vmm_mapping {
+  size_t size = 0;
+  uint64_t generation = 0;
+  bool non_uniform_access = false;
+};
+
+struct lupine_vmm_table {
+  std::atomic<size_t> count{0};
+  uint64_t next_generation = 0;
+  std::unordered_map<int, std::map<CUdeviceptr, lupine_vmm_mapping>> by_route;
+};
+
+static lupine_vmm_table &lupine_vmm_table_state() {
+  static auto *table = new lupine_vmm_table();
+  return *table;
+}
+
+static const lupine_vmm_mapping *
+lupine_vmm_lookup_locked(const std::map<CUdeviceptr, lupine_vmm_mapping> &map,
+                         CUdeviceptr ptr) {
+  auto it = map.upper_bound(ptr);
+  if (it != map.begin()) {
+    --it;
+    if (ptr - it->first < it->second.size) {
+      return &it->second;
+    }
+  }
+  return nullptr;
+}
+
+static std::map<CUdeviceptr, lupine_vmm_mapping>::iterator
+lupine_vmm_first_overlap_locked(std::map<CUdeviceptr, lupine_vmm_mapping> &map,
+                                CUdeviceptr base) {
+  auto it = map.lower_bound(base);
+  if (it != map.begin()) {
+    auto prev = std::prev(it);
+    if (base - prev->first < prev->second.size) {
+      return prev;
+    }
+  }
+  return it;
+}
+
+static bool lupine_vmm_overlaps_other_route_locked(CUdeviceptr base,
+                                                   size_t size, int route_id) {
+  auto &table = lupine_vmm_table_state();
+  if (size == 0 || table.count.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
+  for (auto &entry : table.by_route) {
+    if (entry.first == route_id) {
+      continue;
+    }
+    auto it = lupine_vmm_first_overlap_locked(entry.second, base);
+    if (it != entry.second.end() &&
+        (it->first < base || it->first - base < size)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool
+lupine_vmm_lookup_for_route_locked(int route_id, CUdeviceptr ptr,
+                                   lupine_vmm_mapping *mapping_out) {
+  const auto &table = lupine_vmm_table_state();
+  auto route_it = table.by_route.find(route_id);
+  if (route_it == table.by_route.end()) {
+    return false;
+  }
+  const auto *vmm = lupine_vmm_lookup_locked(route_it->second, ptr);
+  if (vmm == nullptr) {
+    return false;
+  }
+  if (mapping_out != nullptr) {
+    *mapping_out = *vmm;
+  }
+  return true;
+}
+
+static bool
+lupine_vmm_lookup_context_hint_locked(CUcontext ctx, CUdeviceptr ptr,
+                                      int *route_id_out,
+                                      lupine_vmm_mapping *mapping_out) {
+  if (ctx == nullptr) {
+    return false;
+  }
+  const auto &owners = lupine_owners<CUcontext>();
+  auto ctx_it = owners.find(ctx);
+  if (ctx_it == owners.end() ||
+      !lupine_vmm_lookup_for_route_locked(ctx_it->second.route_id, ptr,
+                                          mapping_out)) {
+    return false;
+  }
+  if (route_id_out != nullptr) {
+    *route_id_out = ctx_it->second.route_id;
+  }
+  return true;
+}
+
+static bool
+lupine_vmm_lookup_any_route_locked(CUdeviceptr ptr, int *route_id_out,
+                                   lupine_vmm_mapping *mapping_out) {
+  const auto &table = lupine_vmm_table_state();
+  if (ptr == 0 || table.count.load(std::memory_order_relaxed) == 0) {
+    return false;
+  }
+  for (CUcontext hint : {lupine_default_context_hint_value(),
+                         lupine_global_default_context_hint_value()}) {
+    if (lupine_vmm_lookup_context_hint_locked(hint, ptr, route_id_out,
+                                              mapping_out)) {
+      return true;
+    }
+  }
+  for (const auto &entry : table.by_route) {
+    const auto *vmm = lupine_vmm_lookup_locked(entry.second, ptr);
+    if (vmm != nullptr) {
+      if (route_id_out != nullptr) {
+        *route_id_out = entry.first;
+      }
+      if (mapping_out != nullptr) {
+        *mapping_out = *vmm;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
 static bool lupine_note_disjoint_deviceptr_allocation(CUdeviceptr ptr,
                                                       size_t size,
                                                       lupine_route route) {
@@ -454,7 +584,8 @@ static bool lupine_note_disjoint_deviceptr_allocation(CUdeviceptr ptr,
   }
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   if (lupine_deviceptr_allocation_cache_overlaps_other_route(ptr, size,
-                                                             route_id)) {
+                                                             route_id) ||
+      lupine_vmm_overlaps_other_route_locked(ptr, size, route_id)) {
     return false;
   }
   lupine_note_deviceptr_allocation_owner_locked(ptr, size, route_id,
@@ -485,6 +616,79 @@ extern "C" void lupine_forget_deviceptr_owner(CUdeviceptr ptr) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   lupine_owners<CUdeviceptr>().erase(ptr);
   lupine_deviceptr_allocation_cache_erase(ptr);
+}
+
+std::mutex &lupine_vmm_lifecycle_mutex() {
+  static auto *mutex = new std::mutex();
+  return *mutex;
+}
+
+extern "C" void lupine_note_vmm_allocation_route(CUdeviceptr ptr, size_t size,
+                                                 lupine_route route) {
+  int route_id = lupine_route_identity(route);
+  if (ptr == 0 || size == 0 || route_id < -1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &table = lupine_vmm_table_state();
+  auto &map = table.by_route[route_id];
+  size_t erased = 0;
+  for (auto it = lupine_vmm_first_overlap_locked(map, ptr);
+       it != map.end() && (it->first < ptr || it->first - ptr < size);) {
+    it = map.erase(it);
+    ++erased;
+  }
+  map.emplace(ptr, lupine_vmm_mapping{size, ++table.next_generation, false});
+  table.count.store(table.count.load(std::memory_order_relaxed) + 1 - erased,
+                    std::memory_order_release);
+}
+
+extern "C" void lupine_forget_deviceptr_allocation_range(CUdeviceptr ptr,
+                                                         size_t size,
+                                                         lupine_route route) {
+  int route_id = lupine_route_identity(route);
+  if (ptr == 0 || size == 0 || route_id < -1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &table = lupine_vmm_table_state();
+  auto route_it = table.by_route.find(route_id);
+  if (route_it == table.by_route.end()) {
+    return;
+  }
+  auto &map = route_it->second;
+  size_t erased = 0;
+  for (auto it = lupine_vmm_first_overlap_locked(map, ptr);
+       it != map.end() && (it->first < ptr || it->first - ptr < size);) {
+    it = map.erase(it);
+    ++erased;
+  }
+  if (erased != 0) {
+    table.count.fetch_sub(erased, std::memory_order_release);
+  }
+}
+
+extern "C" void lupine_note_deviceptr_access_range(CUdeviceptr ptr, size_t size,
+                                                   lupine_route route) {
+  int route_id = lupine_route_identity(route);
+  if (ptr == 0 || size == 0 || route_id < -1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &table = lupine_vmm_table_state();
+  auto route_it = table.by_route.find(route_id);
+  if (route_it == table.by_route.end()) {
+    return;
+  }
+  auto &map = route_it->second;
+  for (auto it = lupine_vmm_first_overlap_locked(map, ptr);
+       it != map.end() && (it->first < ptr || it->first - ptr < size); ++it) {
+    bool covered =
+        it->first >= ptr && it->second.size <= size - (it->first - ptr);
+    if (!covered) {
+      it->second.non_uniform_access = true;
+    }
+  }
 }
 
 extern "C" void lupine_forget_context_owner(CUcontext ctx) {
@@ -779,20 +983,63 @@ static bool lupine_lookup_deviceptr_route_locked(
   return false;
 }
 
+static bool
+lupine_vmm_lookup_current_route_locked(CUdeviceptr ptr, int *route_id_out,
+                                       lupine_vmm_mapping *mapping_out) {
+  const auto &table = lupine_vmm_table_state();
+  if (ptr == 0 || table.count.load(std::memory_order_acquire) == 0) {
+    return false;
+  }
+  return lupine_vmm_lookup_context_hint_locked(lupine_current_context_hint(),
+                                               ptr, route_id_out, mapping_out);
+}
+
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-  return lupine_lookup_deviceptr_route_locked(ptr, nullptr);
+  return lupine_lookup_deviceptr_route_locked(ptr, nullptr) ||
+         lupine_vmm_lookup_any_route_locked(ptr, nullptr, nullptr);
 }
 
 extern "C" lupine_route lupine_route_for_deviceptr(CUdeviceptr ptr) {
   int route_id = -2;
   {
     std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-    if (lupine_lookup_deviceptr_route_locked(ptr, &route_id)) {
+    if (lupine_vmm_lookup_current_route_locked(ptr, &route_id, nullptr) ||
+        lupine_lookup_deviceptr_route_locked(ptr, &route_id) ||
+        lupine_vmm_lookup_any_route_locked(ptr, &route_id, nullptr)) {
       return lupine_route_from_identity(route_id);
     }
   }
   return lupine_route_for_default();
+}
+
+lupine_deviceptr_lookup_info lupine_lookup_deviceptr_info(CUdeviceptr ptr) {
+  lupine_deviceptr_lookup_info info;
+  int route_id = -2;
+  lupine_vmm_mapping vmm{};
+  const lupine_deviceptr_allocation_record *alloc = nullptr;
+  {
+    std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+    if (lupine_vmm_lookup_current_route_locked(ptr, &route_id, &vmm)) {
+      info.tracked = true;
+      info.vmm = true;
+      info.generation = vmm.generation;
+      info.non_uniform_access = vmm.non_uniform_access;
+    } else if (lupine_lookup_deviceptr_route_locked(ptr, &route_id, &alloc)) {
+      info.tracked = true;
+      if (alloc != nullptr && alloc->route_id == route_id) {
+        info.generation = alloc->generation;
+      }
+    } else if (lupine_vmm_lookup_any_route_locked(ptr, &route_id, &vmm)) {
+      info.tracked = true;
+      info.vmm = true;
+      info.generation = vmm.generation;
+      info.non_uniform_access = vmm.non_uniform_access;
+    }
+  }
+  info.route = route_id >= -1 ? lupine_route_from_identity(route_id)
+                              : lupine_route_for_default();
+  return info;
 }
 
 lupine_htod_routing_info
@@ -803,18 +1050,27 @@ lupine_query_htod_routing(CUdeviceptr dst, const void *src, size_t bytes) {
   bool dst_known = false;
   {
     std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-    dst_known =
-        lupine_lookup_deviceptr_route_locked(dst, &dst_route_id, &dst_alloc);
-    if (bytes != 0 && dst_known && dst_alloc != nullptr &&
-        dst_alloc->route_id == dst_route_id &&
-        dst <= UINT64_MAX - (bytes - 1) &&
-        dst_alloc ==
-            lupine_deviceptr_allocation_cache_lookup(dst + bytes - 1)) {
-      info.dst_allocation_covers = true;
+    if (lupine_vmm_lookup_current_route_locked(dst, &dst_route_id, nullptr)) {
+      dst_known = true;
+    } else if (lupine_lookup_deviceptr_route_locked(dst, &dst_route_id,
+                                                    &dst_alloc)) {
+      dst_known = true;
+      if (bytes != 0 && dst_alloc != nullptr &&
+          dst_alloc->route_id == dst_route_id &&
+          dst <= UINT64_MAX - (bytes - 1) &&
+          dst_alloc ==
+              lupine_deviceptr_allocation_cache_lookup(dst + bytes - 1)) {
+        info.dst_allocation_covers = true;
+      }
+    } else if (lupine_vmm_lookup_any_route_locked(dst, &dst_route_id,
+                                                  nullptr)) {
+      dst_known = true;
     }
     if (bytes != 0 && src != nullptr) {
-      info.src_deviceptr_tracked = lupine_lookup_deviceptr_route_locked(
-          reinterpret_cast<CUdeviceptr>(src), nullptr);
+      CUdeviceptr src_ptr = reinterpret_cast<CUdeviceptr>(src);
+      info.src_deviceptr_tracked =
+          lupine_lookup_deviceptr_route_locked(src_ptr, nullptr) ||
+          lupine_vmm_lookup_any_route_locked(src_ptr, nullptr, nullptr);
     }
   }
   info.dst_route = dst_known ? lupine_route_from_identity(dst_route_id)
