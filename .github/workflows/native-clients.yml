@@ -63,7 +63,9 @@ jobs:
     if: inputs.include_runtime
     name: Prepare ARM64 CUDA runtime
     needs: macos-driver
-    runs-on: lupine
+    # GitHub-hosted: from CoreWeave, TLS to half of ports.ubuntu.com's
+    # addresses (91.189.92.0/24) stalls or times out, failing this job.
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
