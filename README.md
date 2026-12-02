@@ -211,6 +211,18 @@ GPU 0: NVIDIA GeForce RTX 4090 (UUID: GPU-...)
 GPU 1: NVIDIA GeForce RTX 4090 (UUID: GPU-...)
 ```
 
+An entry may name its own workload as `<server>#<workload id>`. Its
+connections then identify themselves with that ID instead of
+`LUPINE_WORKLOAD_ID`, so one process can reach several workloads behind the
+same gateway, one device each:
+
+```bash
+LUPINE_SERVER=https://gateway.example#lease-a,https://gateway.example#lease-b
+```
+
+An entry whose workload ID is invalid is skipped rather than given the shared
+one.
+
 CUDA driver applications use the same `LUPINE_SERVER` value:
 
 ```bash
