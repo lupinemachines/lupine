@@ -71,6 +71,14 @@ int parse_endpoints(const char *servers, bool strict,
     lupine_client_endpoint endpoint;
     endpoint.entry = token;
     endpoint.port = kDefaultPort;
+    // "<server>#<workload ID>": this server's connections name their own
+    // workload instead of LUPINE_WORKLOAD_ID's, so one process can hold
+    // several workloads (one GPU lease each) on the same gateway.
+    size_t hash = token.find('#');
+    if (hash != std::string::npos) {
+      endpoint.workload_id = token.substr(hash + 1);
+      token.erase(hash);
+    }
     if (token.compare(0, 8, "https://") == 0) {
       endpoint.tls = true;
       endpoint.port = "443";
@@ -803,9 +811,25 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
     workload_id =
         checked_workload_id(boot_session_id().c_str(), "the boot session ID");
   }
+  // An entry whose own workload ID is invalid is dropped rather than given the
+  // shared one, which would put it on another entry's GPU.
+  std::vector<lupine_client_endpoint> named;
   for (auto &endpoint : endpoints) {
     endpoint.connect_headers = connect_headers;
-    endpoint.workload_id = workload_id;
+    if (endpoint.workload_id.empty()) {
+      endpoint.workload_id = workload_id;
+    } else if ((endpoint.workload_id = checked_workload_id(
+                    endpoint.workload_id.c_str(),
+                    "LUPINE_SERVER entry's workload ID"))
+                   .empty()) {
+      continue;
+    }
+    named.push_back(std::move(endpoint));
+  }
+  endpoints = std::move(named);
+  if (endpoints.empty()) {
+    pthread_mutex_unlock(&state.mutex);
+    return -1;
   }
   state.config = config;
   unsigned int opened = 0;
