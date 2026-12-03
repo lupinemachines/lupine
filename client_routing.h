@@ -77,6 +77,9 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+extern "C" bool
+lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
+                                              lupine_route route);
 
 struct lupine_htod_routing_info {
   lupine_route dst_route{};
@@ -183,15 +186,16 @@ extern "C" void lupine_note_deviceptr_allocation_route(CUdeviceptr ptr,
 // the same route for another.
 using lupine_disjoint_allocation_callback = CUresult (*)(void *context);
 extern "C" CUresult lupine_record_disjoint_allocation_impl(
-    CUdeviceptr *ptr, size_t size, lupine_route route, void *context,
-    lupine_disjoint_allocation_callback again);
+    CUdeviceptr *ptr, size_t size, lupine_route route, uint64_t context_epoch,
+    void *context, lupine_disjoint_allocation_callback again);
 
 template <typename Again>
 static CUresult lupine_record_disjoint_allocation(CUdeviceptr *ptr, size_t size,
                                                   lupine_route route,
+                                                  uint64_t context_epoch,
                                                   Again again) {
   return lupine_record_disjoint_allocation_impl(
-      ptr, size, route, &again,
+      ptr, size, route, context_epoch, &again,
       [](void *context) { return (*static_cast<Again *>(context))(); });
 }
 

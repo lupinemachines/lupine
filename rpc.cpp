@@ -449,7 +449,7 @@ int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks) {
 }
 
 static void rpc_mark_connection_closed(conn_t *conn) {
-  conn->closed = 1;
+  __atomic_store_n(&conn->closed, 1, __ATOMIC_RELEASE);
   rpc_cancel_async_waits(conn);
   auto hook = connection_closed_hook.load(std::memory_order_acquire);
   if (hook != nullptr) {

@@ -28,13 +28,17 @@ static void expect_owner(CUdeviceptr ptr, int route, const char *description) {
 static void test_boundaries_and_replacement() {
   expect(lupine_deviceptr_allocation_cache_lookup(100) == nullptr,
          "empty index");
-  lupine_deviceptr_allocation_cache_insert(100, 20, 0, context(2));
+  lupine_deviceptr_allocation_cache_insert(100, 20, 0, context(2), 7);
   lupine_deviceptr_allocation_cache_insert(120, 10, 1, context(3));
   expect(lupine_deviceptr_allocation_cache_lookup(99) == nullptr,
          "before first allocation");
   expect_owner(100, 0, "allocation base");
+  expect(lupine_deviceptr_allocation_cache_lookup(119)->context_epoch == 7,
+         "direct allocation preserves context epoch");
   expect_owner(119, 0, "allocation last byte");
   expect_owner(120, 1, "touching allocations do not overlap");
+  expect(lupine_deviceptr_allocation_cache_lookup(120)->context_epoch == 0,
+         "default allocation epoch is zero");
   expect(lupine_deviceptr_allocation_cache_lookup(130) == nullptr,
          "exclusive endpoint");
   lupine_deviceptr_allocation_cache_insert(100, 5, 2, context(4));
