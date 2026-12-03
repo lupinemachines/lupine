@@ -5046,9 +5046,22 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
   bool portable = false;
   uintptr_t candidates[128];
   size_t candidate_count = 0;
+  bool candidate_from_struct = false;
+  auto flush_candidates = [&] {
+    if (candidate_count != 0) {
+      lupine_prepare_mapped_host_pointers(candidates, candidate_count,
+                                          &portable, managed,
+                                          candidate_from_struct);
+      candidate_count = 0;
+    }
+  };
   for (size_t i = 0; i < sizes.size(); ++i) {
     // Pointers also travel inside by-value structs (spans, iterators, tensor
     // descriptors), at pointer-aligned offsets within the parameter's bytes.
+    // Struct-interior scans can see uninitialized stack fields (e.g. PyTorch
+    // ReduceOp::dst[1]), so only expose allocations that opted into device
+    // mapping or managed memory when matching inside a struct.
+    bool from_struct = sizes[i] > sizeof(CUdeviceptr);
     const auto *bytes = static_cast<const unsigned char *>(kernel_params[i]);
     for (size_t offset = 0; offset + sizeof(CUdeviceptr) <= sizes[i];
          offset += alignof(CUdeviceptr)) {
@@ -5056,19 +5069,18 @@ lupine_prepare_kernel_params(lupine_route route, void *const *kernel_params,
       memcpy(&value, bytes + offset, sizeof(value));
       uintptr_t addr = static_cast<uintptr_t>(value);
       if (addr != 0 && addr >= min_addr && addr < max_addr) {
+        if (candidate_count != 0 && candidate_from_struct != from_struct) {
+          flush_candidates();
+        }
+        candidate_from_struct = from_struct;
         candidates[candidate_count++] = addr;
         if (candidate_count == std::size(candidates)) {
-          lupine_prepare_mapped_host_pointers(candidates, candidate_count,
-                                              &portable, managed);
-          candidate_count = 0;
+          flush_candidates();
         }
       }
     }
   }
-  if (candidate_count != 0) {
-    lupine_prepare_mapped_host_pointers(candidates, candidate_count, &portable,
-                                        managed);
-  }
+  flush_candidates();
   return lupine_prepare_portable_host_allocations(route, portable);
 }
 

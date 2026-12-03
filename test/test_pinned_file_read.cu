@@ -32,10 +32,22 @@ static void expect(bool condition, const char *message) {
   }
 }
 
+struct UnusedSlotArg {
+  unsigned char *used;
+  unsigned char *unused;
+};
+
 __global__ void increment(unsigned char *bytes) {
   size_t index = blockIdx.x * blockDim.x + threadIdx.x;
   if (index < kBytes) {
     ++bytes[index];
+  }
+}
+
+__global__ void increment_used(UnusedSlotArg arg) {
+  size_t index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index < kBytes) {
+    ++arg.used[index];
   }
 }
 
@@ -81,6 +93,15 @@ static void exercise(int kind, bool implicit_mapping) {
   check(cudaGetLastError());
   check(cudaStreamSynchronize(stream));
   read_pattern(file, host, expected);
+
+  if (kind == 0 || kind == 2) {
+    // An unmapped pinned address appearing inside an unrelated struct argument
+    // (such as an uninitialized tail field) must not protect the host buffer.
+    increment_used<<<kBytes / 256, 256, 0, stream>>>(UnusedSlotArg{device, host});
+    check(cudaGetLastError());
+    check(cudaStreamSynchronize(stream));
+    read_pattern(file, host, expected);
+  }
 
   std::vector<unsigned char> actual(kBytes);
   check(cudaMemcpy(device, host, kBytes, cudaMemcpyHostToDevice));

@@ -1114,12 +1114,18 @@ lupine_find_mapped_host_pointer_locked(CUdeviceptr pointer, size_t *offset) {
   return allocations.end();
 }
 
-static bool lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument,
-                                                     bool *portable,
-                                                     bool accumulate = false) {
+static bool
+lupine_expose_mapped_host_pointer_locked(CUdeviceptr argument, bool *portable,
+                                         bool accumulate = false,
+                                         bool require_mapped = false) {
   size_t offset = 0;
   auto it = lupine_find_mapped_host_pointer_locked(argument, &offset);
   if (it == lupine_mutable_host_allocations_locked().end()) {
+    return false;
+  }
+  if (require_mapped && !it->second.managed &&
+      !it->second.device_pointer_exposed &&
+      (it->second.flags & CU_MEMHOSTALLOC_DEVICEMAP) == 0) {
     return false;
   }
   lupine_expose_host_device_pointer(it->first, it->second);
@@ -1142,7 +1148,8 @@ bool lupine_prepare_mapped_host_pointer(CUdeviceptr argument, bool *portable) {
 
 void lupine_prepare_mapped_host_pointers(const uintptr_t *candidates,
                                          size_t count, bool *portable,
-                                         std::vector<CUdeviceptr> *managed) {
+                                         std::vector<CUdeviceptr> *managed,
+                                         bool require_mapped) {
   if (candidates == nullptr || count == 0 ||
       lupine_tracked_host_count.load(std::memory_order_acquire) == 0) {
     return;
@@ -1154,7 +1161,8 @@ void lupine_prepare_mapped_host_pointers(const uintptr_t *candidates,
   for (size_t i = 0; i < count; ++i) {
     CUdeviceptr argument = static_cast<CUdeviceptr>(candidates[i]);
     if (argument != 0 &&
-        lupine_expose_mapped_host_pointer_locked(argument, portable, true) &&
+        lupine_expose_mapped_host_pointer_locked(argument, portable, true,
+                                                 require_mapped) &&
         managed != nullptr) {
       managed->push_back(argument);
     }
