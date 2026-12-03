@@ -394,10 +394,10 @@ extern "C" CUdevice lupine_local_device_for_remote(conn_t *conn,
                    lupine_remote_route_for_conn(conn), remote_device);
 }
 
-static void lupine_note_deviceptr_allocation_owner_locked(CUdeviceptr ptr,
-                                                          size_t size,
-                                                          int route_id,
-                                                          CUcontext context) {
+static void
+lupine_note_deviceptr_allocation_owner_locked(CUdeviceptr ptr, size_t size,
+                                              int route_id, CUcontext context,
+                                              uint64_t context_epoch = 0) {
   if (size == 0) {
     auto &owner = lupine_owners<CUdeviceptr>()[ptr];
     owner.route_id = route_id;
@@ -405,7 +405,8 @@ static void lupine_note_deviceptr_allocation_owner_locked(CUdeviceptr ptr,
   } else {
     lupine_owners<CUdeviceptr>().erase(ptr);
   }
-  lupine_deviceptr_allocation_cache_insert(ptr, size, route_id, context);
+  lupine_deviceptr_allocation_cache_insert(ptr, size, route_id, context,
+                                           context_epoch);
 }
 
 template <typename Handle>
@@ -447,33 +448,42 @@ extern "C" void lupine_note_deviceptr_allocation(CUdeviceptr ptr, size_t size,
 
 static bool lupine_note_disjoint_deviceptr_allocation(CUdeviceptr ptr,
                                                       size_t size,
-                                                      lupine_route route) {
+                                                      lupine_route route,
+                                                      uint64_t context_epoch) {
   int route_id = lupine_route_identity(route);
   if (ptr == 0 || route_id < -1) {
     return true;
+  }
+  CUcontext ctx = lupine_current_context_hint();
+  uint64_t matched_epoch = 0;
+  if (ctx == nullptr ||
+      !lupine_lane_context_cache_matches(route_id, ctx, &matched_epoch) ||
+      matched_epoch != context_epoch) {
+    context_epoch = 0;
   }
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   if (lupine_deviceptr_allocation_cache_overlaps_other_route(ptr, size,
                                                              route_id)) {
     return false;
   }
-  lupine_note_deviceptr_allocation_owner_locked(ptr, size, route_id,
-                                                lupine_current_context_hint());
+  lupine_note_deviceptr_allocation_owner_locked(ptr, size, route_id, ctx,
+                                                context_epoch);
   return true;
 }
 
 static thread_local bool lupine_allocating_again = false;
 
 extern "C" CUresult lupine_record_disjoint_allocation_impl(
-    CUdeviceptr *ptr, size_t size, lupine_route route, void *context,
-    lupine_disjoint_allocation_callback again) {
+    CUdeviceptr *ptr, size_t size, lupine_route route, uint64_t context_epoch,
+    void *context, lupine_disjoint_allocation_callback again) {
   // The repeated allocation re-enters here; this loop records its result.
   if (lupine_allocating_again) {
     return CUDA_SUCCESS;
   }
   CUresult result = CUDA_SUCCESS;
-  while (result == CUDA_SUCCESS &&
-         !lupine_note_disjoint_deviceptr_allocation(*ptr, size, route)) {
+  while (result == CUDA_SUCCESS && !lupine_note_disjoint_deviceptr_allocation(
+                                       *ptr, size, route, context_epoch)) {
+    context_epoch = lupine_lane_context_cache_epoch();
     lupine_allocating_again = true;
     result = again(context);
     lupine_allocating_again = false;
@@ -782,6 +792,25 @@ static bool lupine_lookup_deviceptr_route_locked(
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   return lupine_lookup_deviceptr_route_locked(ptr, nullptr);
+}
+
+extern "C" bool
+lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
+                                              lupine_route route) {
+  int route_id = lupine_route_identity(route);
+  conn_t *conn = lupine_route_remote_conn(route);
+  CUcontext ctx = lupine_current_context_hint();
+  uint64_t epoch = 0;
+  if (ptr == 0 || route_id < 0 || conn == nullptr ||
+      __atomic_load_n(&conn->closed, __ATOMIC_ACQUIRE) != 0 || ctx == nullptr ||
+      !lupine_lane_context_cache_matches(route_id, ctx, &epoch)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  const auto *alloc = lupine_deviceptr_allocation_cache_lookup(ptr);
+  return alloc != nullptr && alloc->route_id == route_id &&
+         alloc->context == ctx && alloc->context_epoch != 0 &&
+         alloc->context_epoch == epoch;
 }
 
 extern "C" lupine_route lupine_route_for_deviceptr(CUdeviceptr ptr) {

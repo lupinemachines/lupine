@@ -236,11 +236,11 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
       lupine_current_before_destroy == ctx) {
     cuCtxSetCurrent(nullptr);
   }
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(ctx);
-  if (return_value == CUDA_SUCCESS)
-    lupine_invalidate_current_context_cache();
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**
@@ -395,9 +395,9 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
  * @blocking - context teardown reports its status to the caller
  */
 CUresult cuCtxDetach(CUcontext ctx) {
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS)
-    lupine_invalidate_current_context_cache();
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**
@@ -787,10 +787,12 @@ CUresult cuMemGetInfo_v2(size_t *free, size_t *total);
  * @param bytesize SEND_ONLY
  */
 CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
+  uint64_t alloc_epoch = lupine_lane_context_cache_epoch();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr)
     return_value = lupine_record_disjoint_allocation(
-        dptr, bytesize, route, [&] { return cuMemAlloc_v2(dptr, bytesize); });
+        dptr, bytesize, route, alloc_epoch,
+        [&] { return cuMemAlloc_v2(dptr, bytesize); });
   return return_value;
 }
 /**
@@ -804,6 +806,7 @@ CUresult cuMemAlloc_v2(CUdeviceptr *dptr, size_t bytesize) {
 CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
                             size_t WidthInBytes, size_t Height,
                             unsigned int ElementSizeBytes) {
+  uint64_t alloc_epoch = lupine_lane_context_cache_epoch();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && dptr != nullptr) {
     size_t allocation_size = 0;
@@ -811,8 +814,8 @@ CUresult cuMemAllocPitch_v2(CUdeviceptr *dptr, size_t *pPitch,
       allocation_size = (*pPitch) * Height;
     else
       allocation_size = WidthInBytes * Height;
-    return_value =
-        lupine_record_disjoint_allocation(dptr, allocation_size, route, [&] {
+    return_value = lupine_record_disjoint_allocation(
+        dptr, allocation_size, route, alloc_epoch, [&] {
           return cuMemAllocPitch_v2(dptr, pPitch, WidthInBytes, Height,
                                     ElementSizeBytes);
         });
@@ -1630,6 +1633,12 @@ CUresult cuPointerGetAttribute(void *data, CUpointer_attribute attribute,
     memcpy(data, &host, sizeof(host));
     return CUDA_SUCCESS;
   }
+  if (!lupine_route_is_local(route) && !query.tracked_host &&
+      attribute == CU_POINTER_ATTRIBUTE_DEVICE_POINTER &&
+      lupine_deviceptr_is_direct_in_current_context(ptr, route)) {
+    memcpy(data, &ptr, sizeof(ptr));
+    return CUDA_SUCCESS;
+  }
   void *caller_data = data;
   unsigned char staged[16] = {};
   memcpy(staged, caller_data, value_size);
@@ -1974,9 +1983,11 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
  * @blocking - context teardown reports its status to the caller
  */
 CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
+  lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(reinterpret_cast<CUcontext>(hCtx));
+  lupine_invalidate_current_context_cache();
   return return_value;
 }
 /**

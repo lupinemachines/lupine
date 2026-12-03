@@ -77,7 +77,8 @@ lane_context_cache_entry *lane_context_cache_entry_for(int route_id) {
 } // namespace
 
 void lupine_deviceptr_allocation_cache_insert(CUdeviceptr base, size_t size,
-                                             int route_id, CUcontext context) {
+                                              int route_id, CUcontext context,
+                                              uint64_t context_epoch) {
   if (base == 0 || size == 0) {
     lupine_deviceptr_allocation_cache_erase(base);
     return;
@@ -89,8 +90,10 @@ void lupine_deviceptr_allocation_cache_insert(CUdeviceptr base, size_t size,
     next = erase_entry(cache, next);
   }
   auto previous = predecessor(allocations, next);
-  auto inserted = allocations.emplace_hint(
-      next, base, lupine_deviceptr_allocation_record{size, route_id, context});
+  auto inserted =
+      allocations.emplace_hint(next, base,
+                               lupine_deviceptr_allocation_record{
+                                   size, route_id, context, context_epoch});
   cache.overlapping_neighbors -= overlaps(allocations, previous, next);
   cache.overlapping_neighbors += overlaps(allocations, previous, inserted);
   cache.overlapping_neighbors += overlaps(allocations, inserted, next);
@@ -172,11 +175,18 @@ uint64_t lupine_lane_context_cache_epoch() {
   return lane_context_epoch.load(std::memory_order_acquire);
 }
 
-bool lupine_lane_context_cache_matches(int route_id, CUcontext context) {
+bool lupine_lane_context_cache_matches(int route_id, CUcontext context,
+                                       uint64_t *matched_epoch) {
   auto *entry = lane_context_cache_entry_for(route_id);
-  return entry != nullptr && entry->route_id == route_id &&
-         entry->context == context &&
-         entry->epoch == lane_context_epoch.load(std::memory_order_acquire);
+  uint64_t epoch = lane_context_epoch.load(std::memory_order_acquire);
+  if (entry == nullptr || entry->route_id != route_id ||
+      entry->context != context || entry->epoch != epoch) {
+    return false;
+  }
+  if (matched_epoch != nullptr) {
+    *matched_epoch = epoch;
+  }
+  return true;
 }
 
 void lupine_lane_context_cache_update(int route_id, CUcontext context,
