@@ -58,11 +58,6 @@ CUresult lupine_prepare_portable_host_allocations(lupine_route route,
 extern "C" CUresult lupine_sync_mapped_device_to_host();
 // cuMemCreate/cuMemMap on a host location: the client mirrors the mapping at
 // its address (see cuda_client_memcpy.cpp).
-void lupine_vmm_note_handle(const lupine_route &route,
-                            CUmemGenericAllocationHandle handle,
-                            const CUmemAllocationProp *prop);
-void lupine_vmm_forget_handle(const lupine_route &route,
-                              CUmemGenericAllocationHandle handle);
 CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
                                   size_t size,
                                   CUmemGenericAllocationHandle handle,

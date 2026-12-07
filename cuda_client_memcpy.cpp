@@ -13,10 +13,8 @@
 #include <memory>
 #include <mutex>
 #include <new>
-#include <set>
 #include <system_error>
 #include <thread>
-#include <utility>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sched.h>
@@ -3953,29 +3951,6 @@ extern "C" CUresult cuMemHostUnregister(void *p) {
 #if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
 #define MAP_FIXED_NOREPLACE 0x100000
 #endif
-static std::mutex lupine_vmm_host_handles_mutex;
-static std::set<std::pair<int, CUmemGenericAllocationHandle>>
-    lupine_vmm_host_handles;
-
-void lupine_vmm_note_handle(const lupine_route &route,
-                            CUmemGenericAllocationHandle handle,
-                            const CUmemAllocationProp *prop) {
-  // CU_MEM_LOCATION_TYPE_HOST, _HOST_NUMA and _HOST_NUMA_CURRENT; CUDA 11.8
-  // headers do not name them.
-  int location = prop == nullptr ? 0 : static_cast<int>(prop->location.type);
-  if (lupine_route_is_local(route) || location < 2 || location > 4) {
-    return;
-  }
-  std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
-  lupine_vmm_host_handles.emplace(lupine_route_identity(route), handle);
-}
-
-void lupine_vmm_forget_handle(const lupine_route &route,
-                              CUmemGenericAllocationHandle handle) {
-  std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
-  lupine_vmm_host_handles.erase({lupine_route_identity(route), handle});
-}
-
 CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
                                   size_t size,
                                   CUmemGenericAllocationHandle handle,
@@ -3984,12 +3959,8 @@ CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
   if (lupine_route_is_local(route)) {
     return CUDA_SUCCESS;
   }
-  {
-    std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
-    if (lupine_vmm_host_handles.count({lupine_route_identity(route), handle}) ==
-        0) {
-      return CUDA_SUCCESS;
-    }
+  if (!lupine_is_host_memory_handle(handle, route)) {
+    return CUDA_SUCCESS;
   }
 #if defined(__linux__)
   size_t page_size = lupine_page_size();

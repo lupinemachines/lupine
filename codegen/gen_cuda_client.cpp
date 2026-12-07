@@ -2918,7 +2918,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemCreate"), handle, size, prop, flags);
     if (return_value == CUDA_SUCCESS)
-      lupine_vmm_note_handle(route, *handle, prop);
+      lupine_note_host_memory_handle(*handle, prop, route);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -2941,7 +2941,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (return_value == CUDA_SUCCESS)
-    lupine_vmm_note_handle(route, *handle, prop);
+    lupine_note_host_memory_handle(*handle, prop, route);
   return return_value;
 }
 
@@ -2952,7 +2952,7 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
     return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuMemRelease"), handle);
     if (return_value == CUDA_SUCCESS)
-      lupine_vmm_forget_handle(route, handle);
+      lupine_forget_host_memory_handle(handle);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -2963,7 +2963,7 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   return_value = CUDA_SUCCESS;
   if (return_value == CUDA_SUCCESS)
-    lupine_vmm_forget_handle(route, handle);
+    lupine_forget_host_memory_handle(handle);
   return return_value;
 }
 

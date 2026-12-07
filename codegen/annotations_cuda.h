@@ -1375,7 +1375,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
                      unsigned long long flags) {
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
-    lupine_vmm_note_handle(route, *handle, prop);
+    lupine_note_host_memory_handle(*handle, prop, route);
   return return_value;
 }
 /**
@@ -1384,7 +1384,7 @@ CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
 CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
-    lupine_vmm_forget_handle(route, handle);
+    lupine_forget_host_memory_handle(handle);
   return return_value;
 }
 /**
