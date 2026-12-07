@@ -44,6 +44,12 @@ extern "C" bool lupine_managed_mem_range_attribute(
 
 extern "C" const void *lupine_mapped_host_read_source(const void *host,
                                                       size_t size);
+// Where a system call should write [host, host + size): the writable alias
+// of the tracked allocation holding it, or host itself. After the call,
+// lupine_host_write_done() publishes the bytes it wrote.
+extern "C" void *lupine_host_write_target(void *host, size_t size);
+extern "C" void lupine_host_write_done(void *host, const void *target,
+                                       size_t written);
 extern "C" int lupine_write_cross_route_device_source(conn_t *destination_conn,
                                                       int request_id,
                                                       CUdeviceptr source,

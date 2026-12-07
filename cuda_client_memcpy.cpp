@@ -2791,6 +2791,53 @@ extern "C" const void *lupine_mapped_host_read_source(const void *host,
   return resolve_alias_locked();
 }
 
+// A system call writes its buffer from the kernel, where a write-protected
+// page fails the call with EFAULT instead of faulting into the dirty-page
+// handler. The allocation's W alias maps the same pages writable, so the call
+// writes there, and lupine_host_write_done() publishes what it wrote. Only a
+// range inside one tracked allocation is redirected; everything else, the
+// client's own transport writes included, is left alone.
+static thread_local bool lupine_resolving_host_write = false;
+
+extern "C" void *lupine_host_write_target(void *host, size_t size) {
+  uintptr_t start = reinterpret_cast<uintptr_t>(host);
+  if (host == nullptr || size == 0 ||
+      !lupine_range_in_tracked_host_bounds(start, size) ||
+      !lupine_host_range_is_protected(start, size) || lupine_in_host_callback ||
+      lupine_resolving_host_write) {
+    return host;
+  }
+  lupine_resolving_host_write = true;
+  // Stale bytes the call won't overwrite come over first, as for a read.
+  void *target = const_cast<void *>(lupine_mapped_host_read_source(host, size));
+  lupine_resolving_host_write = false;
+  return target;
+}
+
+// Writable first, then published: the bytes are in place before a flush can
+// take the range, and a flush that took it earlier sent bytes the call
+// replaced.
+extern "C" void lupine_host_write_done(void *host, const void *target,
+                                       size_t written) {
+  if (target == host || written == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  auto it = lupine_find_host_allocation_locked(host);
+  if (it == lupine_mutable_host_allocations_locked().end() ||
+      !it->second.tracking_enabled ||
+      __atomic_load_n(&it->second.retiring, __ATOMIC_ACQUIRE) != 0) {
+    return;
+  }
+  uintptr_t start = reinterpret_cast<uintptr_t>(host);
+  size_t offset = start - reinterpret_cast<uintptr_t>(it->first);
+  if (offset >= it->second.size) {
+    return;
+  }
+  size_t bytes = std::min(written, it->second.size - offset);
+  lupine_queue_dirty_host_range(&it->second, start, start + bytes);
+}
+
 // Servicing a fault means a copy, and a copy inside a capture window
 // invalidates the capture.
 extern "C" void lupine_materialize_host_allocations() {

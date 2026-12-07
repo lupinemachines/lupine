@@ -5,6 +5,10 @@
     open; open64; openat; openat64;
     __open_2; __open64_2; __openat_2; __openat64_2;
     ioctl; close; dup; dup2; dup3; fcntl; fcntl64; mmap; mmap64;
+    read; pread; pread64; readv; preadv; preadv64; preadv2; preadv64v2;
+    recv; recvfrom; recvmsg; fread; fread_unlocked;
+    __read_chk; __pread_chk; __pread64_chk; __recv_chk; __recvfrom_chk;
+    __fread_chk; __fread_unlocked_chk;
     lupine_checkpoint_*;
     lupine_rpc_*;
     lupine_prepare_rpc;

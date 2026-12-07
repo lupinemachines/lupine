@@ -374,7 +374,8 @@ if(LUPINE_BUILD_CUDA)
         ${CMAKE_DL_LIBS})
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_sources(lupine_cuda_client PRIVATE
-            device_ioctl_client.cpp device_ioctl_proxy.cpp device_ioctl_preload.cpp)
+            device_ioctl_client.cpp device_ioctl_proxy.cpp device_ioctl_preload.cpp
+            host_io_preload.cpp)
         # shm_open/shm_unlink live in librt before glibc 2.34.
         target_link_libraries(lupine_cuda_client PRIVATE rt)
     endif()
