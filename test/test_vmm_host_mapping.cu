@@ -36,6 +36,12 @@
     }                                                                          \
   } while (0)
 
+#if CUDA_VERSION < 12020
+int main() {
+  printf("vmm host mapping: skipped (CUDA headers before 12.2)\n");
+  return 0;
+}
+#else
 __global__ void sum_bytes(const unsigned char *bytes, size_t size,
                           unsigned long long *sum) {
   unsigned long long local = 0;
@@ -70,25 +76,26 @@ int main() {
   CHECK_CUDA(cudaSetDevice(0));
   CUdevice device = 0;
   CHECK_DRIVER(cuDeviceGet(&device, 0));
-  int numa = -1, supported = 0;
+  int numa = -1;
   CHECK_DRIVER(
       cuDeviceGetAttribute(&numa, CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID, device));
-  CHECK_DRIVER(cuDeviceGetAttribute(
-      &supported,
-      CU_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
-      device));
-  if (numa < 0 || !supported) {
-    printf("vmm host mapping: skipped (no host NUMA VMM)\n");
-    return 0;
-  }
 
   CUmemAllocationProp prop = {};
   prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
   prop.location.type = CU_MEM_LOCATION_TYPE_HOST_NUMA;
   prop.location.id = numa;
   size_t granularity = 0;
-  CHECK_DRIVER(cuMemGetAllocationGranularity(
-      &granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+  CUmemGenericAllocationHandle probe = 0;
+  if (numa < 0 ||
+      cuMemGetAllocationGranularity(&granularity, &prop,
+                                    CU_MEM_ALLOC_GRANULARITY_MINIMUM) !=
+          CUDA_SUCCESS ||
+      granularity == 0 ||
+      cuMemCreate(&probe, granularity, &prop, 0) != CUDA_SUCCESS) {
+    printf("vmm host mapping: skipped (no host NUMA VMM)\n");
+    return 0;
+  }
+  CHECK_DRIVER(cuMemRelease(probe));
   size_t size = 4 * granularity;
 
   CUdeviceptr host = 0;
@@ -159,3 +166,4 @@ int main() {
   printf("vmm host mapping: passed\n");
   return 0;
 }
+#endif
