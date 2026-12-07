@@ -281,6 +281,7 @@ int main() {
   aligned_head[0] = 10;
   sub_tail[0] = 20;
   increment_byte<<<1, 1>>>(aligned_head);
+  usleep(200000); // let the first kernel finish before the next launch flushes
   increment_byte<<<1, 1>>>(reinterpret_cast<unsigned char *>(tail_mapped));
   direct[96] = 0x33;
   if (cudaGetLastError() != cudaSuccess ||

@@ -143,6 +143,8 @@ struct lupine_host_allocation {
   uint32_t pending_dirty_ranges = 0;
   uintptr_t host_base = 0;
   CUdeviceptr device_alloc_base = 0;
+  // An untracked registration's bytes as last flushed to the server.
+  std::vector<unsigned char> flushed;
   int route_id = -2;
   std::vector<int> portable_routes;
   std::vector<int> dtoh_routes;
@@ -1739,11 +1741,29 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
       if (primary && (allocation.tracking_enabled || allocation.local_cuda)) {
         continue;
       }
-      __atomic_add_fetch(&allocation.pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
-      ranges.push_back(
-          {&allocation, allocation.host_base,
-           allocation.host_base +
-               (primary ? allocation.size : allocation.storage_size)});
+      const auto *bytes =
+          reinterpret_cast<const unsigned char *>(allocation.host_base);
+      auto &flushed = allocation.flushed;
+      bool whole = !primary || flushed.size() != allocation.size;
+      size_t size = primary ? allocation.size : allocation.storage_size;
+      for (size_t i = 0; i < size;) {
+        size_t start = i;
+        // Only bytes the CPU changed: the rest may hold unread device writes.
+        while (i < size && (whole || bytes[i] != flushed[i])) {
+          ++i;
+        }
+        if (i == start) {
+          ++i;
+          continue;
+        }
+        __atomic_add_fetch(&allocation.pending_dirty_ranges, 1,
+                           __ATOMIC_ACQ_REL);
+        ranges.push_back({&allocation, allocation.host_base + start,
+                          allocation.host_base + i});
+      }
+      if (primary) {
+        flushed.assign(bytes, bytes + allocation.size);
+      }
     }
   }
 
