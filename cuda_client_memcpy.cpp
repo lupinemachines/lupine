@@ -13,8 +13,10 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <set>
 #include <system_error>
 #include <thread>
+#include <utility>
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sched.h>
@@ -101,6 +103,8 @@ struct lupine_host_allocation {
   unsigned int flags = 0;
   bool owned = false;
   bool owned_mmap = false;
+  // A client view of a host-located cuMemMap mapping at its own address.
+  bool vmm_mapping = false;
   void *io_alias = nullptr;
   bool managed = false;
   bool managed_global = false;
@@ -3584,7 +3588,8 @@ lupine_extract_retired_allocation_locked(void *host,
 
 static CUresult
 lupine_retire_and_release_host_allocation(void *p, bool owned_allocation,
-                                          lupine_host_free_fn release) {
+                                          lupine_host_free_fn release,
+                                          bool vmm_mapping = false) {
   // cuMemFreeHost has free(NULL) semantics, which the headers do not document.
   if (p == nullptr) {
     return owned_allocation ? CUDA_SUCCESS : CUDA_ERROR_INVALID_VALUE;
@@ -3605,7 +3610,7 @@ lupine_retire_and_release_host_allocation(void *p, bool owned_allocation,
                                : lupine_find_host_allocation_locked(p);
     if (owned_allocation) {
       if (it == allocations.end() || !it->second.owned || it->second.managed ||
-          it->second.managed_global) {
+          it->second.managed_global || it->second.vmm_mapping != vmm_mapping) {
         return CUDA_ERROR_INVALID_VALUE;
       }
     } else {
@@ -3939,6 +3944,159 @@ extern "C" CUresult cuMemHostUnregister(void *p) {
         return lupine_remote_cuMemFreeHost(host,
                                            lupine_remote_route_for_conn(conn));
       });
+}
+
+// cuMemCreate memory on a host location is CPU-accessible at the address it is
+// mapped to, so callers use the CUdeviceptr as a host pointer. The client keeps
+// its own view at that address, backed by the server's mapping like a pinned
+// allocation's.
+#if defined(__linux__) && !defined(MAP_FIXED_NOREPLACE)
+#define MAP_FIXED_NOREPLACE 0x100000
+#endif
+static std::mutex lupine_vmm_host_handles_mutex;
+static std::set<std::pair<int, CUmemGenericAllocationHandle>>
+    lupine_vmm_host_handles;
+
+void lupine_vmm_note_handle(const lupine_route &route,
+                            CUmemGenericAllocationHandle handle,
+                            const CUmemAllocationProp *prop) {
+  // CU_MEM_LOCATION_TYPE_HOST, _HOST_NUMA and _HOST_NUMA_CURRENT; CUDA 11.8
+  // headers do not name them.
+  int location = prop == nullptr ? 0 : static_cast<int>(prop->location.type);
+  if (lupine_route_is_local(route) || location < 2 || location > 4) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
+  lupine_vmm_host_handles.emplace(lupine_route_identity(route), handle);
+}
+
+void lupine_vmm_forget_handle(const lupine_route &route,
+                              CUmemGenericAllocationHandle handle) {
+  std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
+  lupine_vmm_host_handles.erase({lupine_route_identity(route), handle});
+}
+
+CUresult lupine_vmm_map_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                  size_t size,
+                                  CUmemGenericAllocationHandle handle,
+                                  void **view) {
+  *view = nullptr;
+  if (lupine_route_is_local(route)) {
+    return CUDA_SUCCESS;
+  }
+  {
+    std::lock_guard<std::mutex> lock(lupine_vmm_host_handles_mutex);
+    if (lupine_vmm_host_handles.count({lupine_route_identity(route), handle}) ==
+        0) {
+      return CUDA_SUCCESS;
+    }
+  }
+#if defined(__linux__)
+  size_t page_size = lupine_page_size();
+  if (ptr == 0 || size == 0 || ptr % page_size != 0 || size % page_size != 0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  void *target = reinterpret_cast<void *>(ptr);
+  void *mapped = mmap(target, size, PROT_READ | PROT_WRITE,
+                      MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+  if (mapped == MAP_FAILED) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  // Kernels before 4.17 treat the address as a hint.
+  if (mapped != target) {
+    munmap(mapped, size);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  *view = mapped;
+  return CUDA_SUCCESS;
+#else
+  // No view: the device can use the mapping, the host cannot.
+  (void)ptr;
+  (void)size;
+  return CUDA_SUCCESS;
+#endif
+}
+
+CUresult lupine_vmm_finish_host_view(const lupine_route &route, CUdeviceptr ptr,
+                                     size_t size, void *view, CUresult result) {
+  if (view == nullptr) {
+    return result;
+  }
+#if defined(__linux__)
+  if (result != CUDA_SUCCESS) {
+    munmap(view, size);
+    return result;
+  }
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    if (!lupine_host_range_registered_locked(ptr, size)) {
+      lupine_host_allocation allocation = lupine_make_host_allocation(
+          view, size, size, CU_MEMHOSTALLOC_DEVICEMAP, ptr, ptr, route);
+      allocation.owned = true;
+      allocation.owned_mmap = true;
+      allocation.vmm_mapping = true;
+      auto it =
+          lupine_mutable_host_allocations_locked().emplace(view, allocation);
+      if (it.second) {
+        lupine_index_host_allocation_locked(it.first, true);
+        lupine_note_host_allocation_inserted_locked(it.first);
+        __atomic_add_fetch(&lupine_host_allocation_generation, 1,
+                           __ATOMIC_RELEASE);
+        inserted = true;
+      }
+    }
+  }
+  if (!inserted) {
+    (void)cuMemUnmap(ptr, size);
+    munmap(view, size);
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  lupine_note_deviceptr_allocation_route(ptr, size, route);
+  return CUDA_SUCCESS;
+#else
+  (void)route;
+  (void)ptr;
+  (void)size;
+  return result;
+#endif
+}
+
+CUresult lupine_vmm_drop_host_views(const lupine_route &route, CUdeviceptr ptr,
+                                    size_t size) {
+  if (lupine_route_is_local(route) || size > UINTPTR_MAX - ptr) {
+    return CUDA_SUCCESS;
+  }
+  std::vector<void *> views;
+  {
+    std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+    auto &allocations = lupine_mutable_host_allocations_locked();
+    for (auto it = allocations.lower_bound(reinterpret_cast<void *>(ptr));
+         it != allocations.end() &&
+         reinterpret_cast<uintptr_t>(it->first) < ptr + size;
+         ++it) {
+      if (it->second.vmm_mapping) {
+        views.push_back(it->first);
+      }
+    }
+  }
+  for (void *view : views) {
+    // The server's mapping stays until the generated cuMemUnmap that follows;
+    // wait for deliveries into the view before the view goes.
+    CUresult result = lupine_retire_and_release_host_allocation(
+        view, true,
+        [](conn_t *conn, void *) {
+          return conn == nullptr
+                     ? CUDA_SUCCESS
+                     : lupine_remote_cuMemFreeHost(
+                           nullptr, lupine_remote_route_for_conn(conn), true);
+        },
+        true);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+  }
+  return CUDA_SUCCESS;
 }
 
 extern "C" CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
