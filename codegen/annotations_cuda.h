@@ -1371,11 +1371,22 @@ CUresult cuMemAddressFree(CUdeviceptr ptr, size_t size);
  * @param flags SEND_ONLY
  */
 CUresult cuMemCreate(CUmemGenericAllocationHandle *handle, size_t size,
-                     const CUmemAllocationProp *prop, unsigned long long flags);
+                     const CUmemAllocationProp *prop,
+                     unsigned long long flags) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_note_host_memory_handle(*handle, prop, route);
+  return return_value;
+}
 /**
  * @param handle SEND_ONLY
  */
-CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
+CUresult cuMemRelease(CUmemGenericAllocationHandle handle) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS)
+    lupine_forget_host_memory_handle(handle);
+  return return_value;
+}
 /**
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
@@ -1385,7 +1396,17 @@ CUresult cuMemRelease(CUmemGenericAllocationHandle handle);
  */
 CUresult cuMemMap(CUdeviceptr ptr, size_t size, size_t offset,
                   CUmemGenericAllocationHandle handle,
-                  unsigned long long flags);
+                  unsigned long long flags) {
+  void *host_view = nullptr;
+  CUresult view_result =
+      lupine_vmm_map_host_view(route, ptr, size, handle, &host_view);
+  if (view_result != CUDA_SUCCESS)
+    return view_result;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return_value =
+      lupine_vmm_finish_host_view(route, ptr, size, host_view, return_value);
+  return return_value;
+}
 /**
  * @param count SEND_ONLY
  * @param mapInfoList SEND_ONLY LENGTH:count
@@ -1397,7 +1418,13 @@ CUresult cuMemMapArrayAsync(CUarrayMapInfo *mapInfoList, unsigned int count,
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY
  */
-CUresult cuMemUnmap(CUdeviceptr ptr, size_t size);
+CUresult cuMemUnmap(CUdeviceptr ptr, size_t size) {
+  CUresult view_result = lupine_vmm_drop_host_views(route, ptr, size);
+  if (view_result != CUDA_SUCCESS)
+    return view_result;
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @param ptr SEND_ONLY
  * @param size SEND_ONLY

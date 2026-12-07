@@ -174,6 +174,16 @@ extern "C" void lupine_note_graph_node_owner_route(CUgraphNode node,
                                                    lupine_route route);
 extern "C" void lupine_note_graph_exec_owner_route(CUgraphExec exec,
                                                    lupine_route route);
+// cuMemCreate handles on a host location, whose mappings the client mirrors.
+extern "C" void
+lupine_note_host_memory_handle(CUmemGenericAllocationHandle handle,
+                               const CUmemAllocationProp *prop,
+                               lupine_route route);
+extern "C" bool
+lupine_is_host_memory_handle(CUmemGenericAllocationHandle handle,
+                             lupine_route route);
+extern "C" void
+lupine_forget_host_memory_handle(CUmemGenericAllocationHandle handle);
 extern "C" void lupine_note_deviceptr_owner_route(CUdeviceptr ptr,
                                                   lupine_route route);
 extern "C" void lupine_note_deviceptr_allocation_route(CUdeviceptr ptr,

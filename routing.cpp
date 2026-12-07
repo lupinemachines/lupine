@@ -731,6 +731,38 @@ static void lupine_forget_scoped_owner(Handle handle) {
   lupine_owners<Handle>().erase(handle);
 }
 
+// A cuMemCreate handle on a host location, keyed apart from CUdeviceptr owners
+// (both are unsigned long long).
+enum class lupine_host_memory_handle : unsigned long long {};
+
+extern "C" void
+lupine_note_host_memory_handle(CUmemGenericAllocationHandle handle,
+                               const CUmemAllocationProp *prop,
+                               lupine_route route) {
+  // CU_MEM_LOCATION_TYPE_HOST, _HOST_NUMA and _HOST_NUMA_CURRENT; CUDA 11.8
+  // headers do not name them.
+  int location = prop == nullptr ? 0 : static_cast<int>(prop->location.type);
+  if (!lupine_route_is_local(route) && location >= 2 && location <= 4) {
+    lupine_note_owner_route(lupine_host_memory_handle{handle}, route);
+  }
+}
+
+extern "C" bool
+lupine_is_host_memory_handle(CUmemGenericAllocationHandle handle,
+                             lupine_route route) {
+  lupine_route owner =
+      lupine_route_for_known_owner(lupine_host_memory_handle{handle});
+  return owner.kind != LUPINE_ROUTE_INVALID &&
+         lupine_route_identity(owner) == lupine_route_identity(route);
+}
+
+extern "C" void
+lupine_forget_host_memory_handle(CUmemGenericAllocationHandle handle) {
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  lupine_owners<lupine_host_memory_handle>().erase(
+      lupine_host_memory_handle{handle});
+}
+
 extern "C" void lupine_forget_event_owner(CUevent event) {
   lupine_forget_scoped_owner(event);
   lupine_event_forget(&lupine_events, event);
