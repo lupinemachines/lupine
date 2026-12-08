@@ -904,13 +904,9 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 
     if(TARGET lupine_cuda_client)
-        add_library(self_local_libcuda_preload SHARED
-            ${CMAKE_CURRENT_SOURCE_DIR}/test/self_local_libcuda_preload.c)
-        target_link_libraries(self_local_libcuda_preload PRIVATE lupine_cuda_client)
         add_test(NAME self_local_libcuda_test COMMAND python3
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_self_local_libcuda.py
-            $<TARGET_FILE:lupine_cuda_client>
-            $<TARGET_FILE:self_local_libcuda_preload>)
+            $<TARGET_FILE:lupine_cuda_client>)
         set_tests_properties(self_local_libcuda_test PROPERTIES
             TIMEOUT 10)
     endif()
