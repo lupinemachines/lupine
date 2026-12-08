@@ -203,13 +203,26 @@ static const char *lupine_dlsym_glibc_version() {
 #endif
 }
 
+static lupine_dlsym_fn lupine_find_real_dlsym() {
+  const char *version = lupine_dlsym_glibc_version();
+  if (version == nullptr) {
+    return nullptr;
+  }
+  if (void *next = dlvsym(RTLD_NEXT, "dlsym", version)) {
+    return reinterpret_cast<lupine_dlsym_fn>(next);
+  }
+  // RTLD_NEXT misses libc when a preload's dependency loads the client.
+  for (const char *library : {"libc.so.6", "libdl.so.2"}) {
+    void *handle = dlopen(library, RTLD_LAZY | RTLD_NOLOAD);
+    if (void *found = handle ? dlvsym(handle, "dlsym", version) : nullptr) {
+      return reinterpret_cast<lupine_dlsym_fn>(found);
+    }
+  }
+  return nullptr;
+}
+
 static void *lupine_real_dlsym(void *handle, const char *name) {
-  static const lupine_dlsym_fn real_dlsym = [] {
-    const char *version = lupine_dlsym_glibc_version();
-    return version == nullptr ? nullptr
-                              : reinterpret_cast<lupine_dlsym_fn>(
-                                    dlvsym(RTLD_NEXT, "dlsym", version));
-  }();
+  static const lupine_dlsym_fn real_dlsym = lupine_find_real_dlsym();
   return real_dlsym != nullptr ? real_dlsym(handle, name) : nullptr;
 }
 #else
@@ -840,7 +853,8 @@ static void *lupine_try_open_local_libcuda(const char *path) {
   if (candidate == nullptr) {
     return nullptr;
   }
-  if (lupine_handle_is_lupine(candidate)) {
+  if (lupine_real_dlsym(candidate, "cuInit") == nullptr ||
+      lupine_handle_is_lupine(candidate)) {
     dlclose(candidate);
     return nullptr;
   }

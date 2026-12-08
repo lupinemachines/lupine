@@ -21,11 +21,13 @@ if len(sys.argv) == 3 and sys.argv[1] == "--child":
 lib_path = os.path.realpath(sys.argv[1])
 
 
-def check(real_libcuda_path: str) -> None:
+def check(real_libcuda_path: str, preload: str | None = None) -> None:
     env = os.environ.copy()
     env.pop("LUPINE_SERVER", None)
     env.pop("LUPINE_CONNECTION_LIBRARY", None)
     env["LUPINE_REAL_LIBCUDA"] = real_libcuda_path
+    if preload is not None:
+        env["LD_PRELOAD"] = preload
     proc = subprocess.run(
         [sys.executable, __file__, "--child", lib_path],
         env=env,
@@ -43,3 +45,6 @@ with tempfile.TemporaryDirectory() as tmpdir:
     copy_path = os.path.join(tmpdir, "libcuda-copy.so.1")
     shutil.copy2(lib_path, copy_path)
     check(copy_path)
+
+# Loaded after libc, as when a preloaded NCCL shim pulls the client in.
+check(lib_path, f"libc.so.6:{lib_path}")
