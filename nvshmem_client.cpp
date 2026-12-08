@@ -101,17 +101,22 @@ void lupine_nvshmem_init() {
   exit(-1);
 }
 
+// 3.9 declares these only in a CUDA header, so give them C linkage here.
+extern "C" {
 LUPINE_NVSHMEM_STATUS(int nvshmemid_hostlib_init_attr(
     int, int *, unsigned int, nvshmemx_init_attr_t *, nvshmemi_version_t,
-    nvshmemx_device_lib_init_cb))
+    int (*)(void **, void **)))
 LUPINE_NVSHMEM_STATUS(int nvshmemx_hostlib_init_attr(unsigned int,
                                                      nvshmemx_init_attr_t *))
 LUPINE_NVSHMEM_VOID(void nvshmemid_hostlib_finalize(void *, void *))
+}
 LUPINE_NVSHMEM_VOID(void nvshmemx_hostlib_finalize())
 
 // Nothing was ever initialized, which is the honest answer and the one that
 // lets a caller that probes first take its own path.
-int nvshmemid_init_status() { return NVSHMEM_STATUS_NOT_INITIALIZED; }
+extern "C" int nvshmemid_init_status() {
+  return NVSHMEM_STATUS_NOT_INITIALIZED;
+}
 int nvshmemx_init_status() { return NVSHMEM_STATUS_NOT_INITIALIZED; }
 
 void nvshmem_query_thread(int *provided) {

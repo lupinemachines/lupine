@@ -481,7 +481,12 @@ if(LUPINE_BUILD_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     # find_path leaves a cached value alone, so a directory named on the
     # command line still has to carry the header.
     if(EXISTS "${LUPINE_NVSHMEM_INCLUDE_DIR}/nvshmem_host.h")
-        file(STRINGS ${LUPINE_NVSHMEM_INCLUDE_DIR}/non_abi/nvshmem_version.h
+        # 3.9 moved the version header from non_abi/ to c_api/.
+        find_file(LUPINE_NVSHMEM_VERSION_H nvshmem_version.h
+            PATHS ${LUPINE_NVSHMEM_INCLUDE_DIR}/c_api
+                  ${LUPINE_NVSHMEM_INCLUDE_DIR}/non_abi
+            NO_DEFAULT_PATH)
+        file(STRINGS ${LUPINE_NVSHMEM_VERSION_H}
              LUPINE_NVSHMEM_MAJOR_LINE
              REGEX "^#define NVSHMEM_VENDOR_MAJOR_VERSION ")
         string(REGEX REPLACE "^#define NVSHMEM_VENDOR_MAJOR_VERSION ([0-9]+).*"
