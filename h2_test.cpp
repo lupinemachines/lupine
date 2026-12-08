@@ -1440,10 +1440,30 @@ void test_abort_failed_transport_with_queued_data() {
   connection.closed = 1;
   rpc_close_transport_socket(&connection);
 
+  // XNU can silently drop the reset, so the peer probes as keepalive would.
+  using namespace std::chrono_literals;
+  const auto deadline = std::chrono::steady_clock::now() + 20s;
+  bool probed = false;
   ssize_t received = 0;
-  do {
+  for (;;) {
+    if (!lupine_test_wait_readable(peer, 100)) {
+      require(std::chrono::steady_clock::now() < deadline,
+              "queued transport close never reset the peer");
+      if (!probed) {
+        const char probe = 0;
+        received = send(peer, &probe, 1, LUPINE_TEST_MSG_NOSIGNAL);
+        if (received < 0) {
+          break;
+        }
+        probed = true;
+      }
+      continue;
+    }
     received = recv(peer, payload.data(), payload.size(), 0);
-  } while (received > 0);
+    if (received <= 0) {
+      break;
+    }
+  }
   require(received < 0 && lupine_test_socket_error_is_reset(),
           "queued transport close was not abortive");
 
