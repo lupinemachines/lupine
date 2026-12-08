@@ -473,6 +473,11 @@ extern int rpc_http2_client_retry_handshake(conn_t *conn);
 // skips it. Returns 0, LUPINE_RPC_HTTP2_VA_CONFLICT, or
 // LUPINE_RPC_HTTP2_CLIENT_MISMATCH.
 extern int rpc_http2_client_await_ready(conn_t *conn);
+// The HTTP status the peer answered the latest handshake with, or 0 when no
+// usable response arrived (the connection failed, closed, or carried headers
+// the client rejected). Lets a caller say why rpc_http2_client_await_ready
+// failed instead of only that it did.
+extern int rpc_http2_client_response_status(conn_t *conn);
 extern void rpc_http2_client_start_heartbeat(conn_t *conn);
 // Stop receiving and wake RPC waiters without closing the socket. Queued
 // output is drained when the transport is destroyed.
