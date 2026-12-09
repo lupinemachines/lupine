@@ -663,16 +663,21 @@ void attach_shm_lanes(client_transport_state &state, unsigned int index,
 #endif
 }
 
-void drop_shared_host(client_transport_state &state, unsigned int index) {
-#ifdef __linux__
-  lupine_bulk_lanes &lanes = state.bulk[index];
+static void close_shared_host_channel(lupine_bulk_lanes &lanes) {
+#ifndef _WIN32
   pthread_mutex_lock(&lanes.shared_mutex);
   if (lanes.shared_fd != LUPINE_INVALID_SOCKET) {
     close(lanes.shared_fd);
     lanes.shared_fd = LUPINE_INVALID_SOCKET;
   }
   pthread_mutex_unlock(&lanes.shared_mutex);
+#else
+  (void)lanes;
 #endif
+}
+
+void drop_shared_host(client_transport_state &state, unsigned int index) {
+  close_shared_host_channel(state.bulk[index]);
   state.shared_dialed[index] = false;
 }
 
@@ -1097,19 +1102,8 @@ bool lupine_client_transport_shared_host(conn_t *conn) {
     pthread_mutex_unlock(&state.mutex);
     return false;
   }
+  // Dialed when the connection opened, by attach_shm_lanes.
   lupine_bulk_lanes &lanes = state.bulk[index];
-  if (!state.shared_dialed[index] && !state.shutting_down) {
-    state.shared_dialed[index] = true;
-    int channel = lupine_shared_host_connect(rpc_http2_peer_shared_host(conn),
-                                             rpc_http2_peer_bulk_token(conn));
-    if (channel >= 0) {
-      pthread_mutex_lock(&lanes.shared_mutex);
-      lanes.shared_fd = channel;
-      pthread_mutex_unlock(&lanes.shared_mutex);
-      LUPINE_TRACE_LOG("LUPINE page-locked memory is shared with "
-                       << state.endpoints[index].label);
-    }
-  }
   pthread_mutex_lock(&lanes.shared_mutex);
   bool up = lanes.shared_fd != LUPINE_INVALID_SOCKET;
   pthread_mutex_unlock(&lanes.shared_mutex);
@@ -1152,19 +1146,6 @@ int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
   (void)address;
   (void)bytes;
   return -1;
-#endif
-}
-
-static void close_shared_host_channel(lupine_bulk_lanes &lanes) {
-#ifndef _WIN32
-  pthread_mutex_lock(&lanes.shared_mutex);
-  if (lanes.shared_fd != LUPINE_INVALID_SOCKET) {
-    close(lanes.shared_fd);
-    lanes.shared_fd = LUPINE_INVALID_SOCKET;
-  }
-  pthread_mutex_unlock(&lanes.shared_mutex);
-#else
-  (void)lanes;
 #endif
 }
 

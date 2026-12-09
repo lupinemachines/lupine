@@ -4117,6 +4117,8 @@ CUresult cuStreamSynchronize(CUstream hStream) {
 CUresult cuStreamDestroy_v2(CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
+  if (!lupine_route_is_local(route))
+    lupine_shared_staging_before_stream_destroy(hStream);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(

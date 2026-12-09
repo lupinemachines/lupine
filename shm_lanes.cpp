@@ -23,10 +23,6 @@
 #include <unistd.h>
 #endif
 
-#if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
-#endif
-
 namespace {
 
 constexpr uint32_t kMagic = 0x314c534c;
@@ -131,14 +127,6 @@ bool disabled() {
   return value != nullptr && strcmp(value, "0") == 0;
 }
 
-void cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64)
-  _mm_pause();
-#elif defined(__aarch64__)
-  asm volatile("yield");
-#endif
-}
-
 void futex_wait(std::atomic<uint32_t> *word, uint32_t expected) {
 #if defined(__linux__)
   // Bounded, so a wake that never comes is not waited on forever.
@@ -178,7 +166,7 @@ bool wait_for(lanes &l, std::atomic<uint32_t> &seq,
     if (ready()) {
       return true;
     }
-    cpu_relax();
+    lupine_cpu_relax();
     if ((spin & 63) == 0 &&
         (closed(l) || std::chrono::steady_clock::now() >= deadline)) {
       break;
@@ -296,6 +284,15 @@ int ring_read(lanes &l, ring_ctl &r, const unsigned char *ring,
   return 0;
 }
 
+// Takes a drained cursor's next bytes; false when that fails.
+bool refill(rpc_write_cursor &cursor) {
+  int refilled = cursor.refill(cursor.refill_context, &cursor);
+  if (refilled == 0) {
+    cursor.refill = nullptr;
+  }
+  return refilled >= 0;
+}
+
 // Moves what fits of `data` into the ring at `head`; false on a bad tail.
 bool fill(lanes &l, ring_ctl &r, unsigned char *ring, uint64_t &head,
           const unsigned char *data, size_t size, size_t *moved) {
@@ -387,12 +384,8 @@ int client_write(lanes &l, uint32_t index, rpc_write_cursor *cursors,
     rpc_write_cursor &cursor = cursors[i];
     while (cursor.pending()) {
       if (cursor.size == 0) {
-        int refilled = cursor.refill(cursor.refill_context, &cursor);
-        if (refilled < 0) {
+        if (!refill(cursor)) {
           return -1;
-        }
-        if (refilled == 0) {
-          cursor.refill = nullptr;
         }
         continue;
       }
@@ -443,12 +436,8 @@ int ring_write_wait(lanes &l, ring_ctl &r, unsigned char *ring,
     rpc_write_cursor &cursor = cursors[i];
     while (cursor.pending()) {
       if (cursor.size == 0) {
-        int refilled = cursor.refill(cursor.refill_context, &cursor);
-        if (refilled < 0) {
+        if (!refill(cursor)) {
           return -1;
-        }
-        if (refilled == 0) {
-          cursor.refill = nullptr;
         }
         continue;
       }
@@ -650,13 +639,18 @@ void lupine_shm_lanes_destroy(conn_t *conn) {
 int32_t lupine_shm_lane_for(conn_t *conn, uint64_t lane_id) {
   lanes *l = lanes_of(conn);
   // The host-writes lane is every thread's and carries bulk data.
-  if (l == nullptr || l->server || lane_id == ~uint64_t{0} || closed(*l)) {
+  if (l == nullptr || l->server || lane_id == ~uint64_t{0}) {
     return -1;
   }
   std::lock_guard<std::mutex> lock(l->mutex);
+  // A lane keeps its stream even once closed, so its calls fail: moved to a
+  // new stream, they would run on a server thread without its context.
   auto existing = l->by_lane.find(lane_id);
   if (existing != l->by_lane.end()) {
     return existing->second;
+  }
+  if (closed(*l)) {
+    return -1;
   }
   for (uint32_t i = 0; i < kSlots; ++i) {
     slot_ctl *slot = l->slot(i);
