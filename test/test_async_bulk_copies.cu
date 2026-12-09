@@ -2,9 +2,10 @@
 
 // Async copies large enough for the bulk connections: page-locked sources the
 // server pulls in pipelined fragments, page-locked destinations delivered in
-// pieces, pageable sources on a created stream, and a page-locked buffer that
-// a device-to-host copy fills right before a host-to-device copy reads it on
-// the same stream. This file is auto-discovered by test/run_custom_tests.sh.
+// pieces, pageable sources on a created stream, a page-locked buffer that a
+// device-to-host copy fills right before a host-to-device copy reads it on the
+// same stream, and copies into page-locked memory whose device pointer has been
+// handed out. This file is auto-discovered by test/run_custom_tests.sh.
 
 #include <cstdio>
 #include <cstring>
@@ -122,6 +123,34 @@ bool pinned_relay(CUstream stream, size_t bytes, unsigned int seed) {
   return ok;
 }
 
+// Handing out the device pointer makes the client read the memory back from
+// the server, so the copy delivers no bytes.
+bool mapped_destination(CUstream stream, size_t bytes, unsigned int seed) {
+  CUdeviceptr device = 0;
+  CUdeviceptr mapped_device = 0;
+  void *mapped = nullptr;
+  std::vector<unsigned char> source(bytes);
+  fill(source.data(), bytes, seed);
+  bool ok =
+      check(cuMemAlloc(&device, bytes), "cuMemAlloc") &&
+      check(cuMemHostAlloc(&mapped, bytes, CU_MEMHOSTALLOC_DEVICEMAP),
+            "cuMemHostAlloc") &&
+      check(cuMemHostGetDevicePointer(&mapped_device, mapped, 0),
+            "cuMemHostGetDevicePointer") &&
+      check(cuMemcpyHtoD(device, source.data(), bytes), "cuMemcpyHtoD");
+  if (ok) {
+    std::memset(mapped, 0, bytes);
+    ok = check(cuMemcpyDtoHAsync(mapped, device, bytes, stream),
+               "cuMemcpyDtoHAsync") &&
+         check(cuStreamSynchronize(stream), "cuStreamSynchronize") &&
+         same(source.data(), static_cast<unsigned char *>(mapped), bytes,
+              "mapped destination");
+  }
+  (void)cuMemFreeHost(mapped);
+  (void)cuMemFree(device);
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -151,7 +180,8 @@ int main() {
     for (size_t bytes : sizes) {
       if (!pinned_round_trip(on, bytes, seed++) ||
           !pageable_round_trip(on, bytes, seed++) ||
-          !pinned_relay(on, bytes, seed++)) {
+          !pinned_relay(on, bytes, seed++) ||
+          !mapped_destination(on, bytes, seed++)) {
         std::fprintf(stderr, "failed at %zu bytes\n", bytes);
         return 1;
       }

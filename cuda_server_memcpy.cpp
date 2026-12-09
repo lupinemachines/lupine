@@ -825,7 +825,9 @@ int handle_lupineDtohPush(conn_t *conn) {
     push->sending = true;
     lock.unlock();
     size_t bytes = delivery.client.bytes();
-    bool bulk = bulk_reader != 0 && !lupine_bulk_lost() &&
+    // Invalidations and event completions carry no bytes to read.
+    bool bulk = bulk_reader != 0 && !delivery.invalidate && !delivery.event &&
+                !lupine_bulk_lost() &&
                 bytes >= (lupine_raw_bulk_connections.load() != 0
                               ? lupine_dtoh_raw_bulk_threshold(conn)
                               : kLupineDtohBulkBytes) &&
