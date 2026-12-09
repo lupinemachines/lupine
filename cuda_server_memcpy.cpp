@@ -2253,31 +2253,39 @@ public:
 
   explicit lupine_htod_pipeline(CUcontext context) : context_(context) {}
 
-  // Called with the context current.
-  CUresult prepare() {
-    if (storage_ != nullptr) {
-      return CUDA_SUCCESS;
+  // Called with the context current; false leaves copies to the ring.
+  bool prepare() {
+    if (storage_ != nullptr || unavailable_) {
+      return storage_ != nullptr;
     }
+    unavailable_ = true;
     void *storage = ::operator new(kStorageBytes, std::align_val_t(4096));
     std::memset(storage, 0, kCounterBytes);
-    CUresult result = cuMemHostRegister(storage, kStorageBytes, 0);
-    if (result != CUDA_SUCCESS) {
+    if (cuMemHostRegister(storage, kStorageBytes, 0) != CUDA_SUCCESS) {
       ::operator delete(storage, std::align_val_t(4096));
-      return result;
+      return false;
     }
     CUdeviceptr device = 0;
-    result = cuMemHostGetDevicePointer_v2(&device, storage, 0);
-    if (result == CUDA_SUCCESS) {
-      result = cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
-    }
-    if (result != CUDA_SUCCESS) {
+    CUstream stream = nullptr;
+    // Stream memory operations need a driver option before CUDA 12; the probe
+    // writes a counter no copy uses.
+    if (cuMemHostGetDevicePointer_v2(&device, storage, 0) != CUDA_SUCCESS ||
+        cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING) != CUDA_SUCCESS ||
+        cuStreamWriteValue32(stream,
+                             device + kProbeCounter * 16 * sizeof(uint32_t), 0,
+                             0) != CUDA_SUCCESS) {
+      if (stream != nullptr) {
+        (void)cuStreamDestroy_v2(stream);
+      }
       (void)cuMemHostUnregister(storage);
       ::operator delete(storage, std::align_val_t(4096));
-      return result;
+      return false;
     }
     storage_ = static_cast<unsigned char *>(storage);
     device_ = device;
-    return CUDA_SUCCESS;
+    stream_ = stream;
+    unavailable_ = false;
+    return true;
   }
 
   // Queues the copy behind `stream`'s earlier work; false leaves it to the
@@ -2289,11 +2297,12 @@ public:
     if (busy_.exchange(true)) {
       return CUDA_SUCCESS;
     }
-    CUresult result = prepare();
-    CUevent reached = nullptr, done = nullptr;
-    if (result == CUDA_SUCCESS) {
-      result = cuEventCreate(&reached, CU_EVENT_DISABLE_TIMING);
+    if (!prepare()) {
+      busy_ = false;
+      return CUDA_SUCCESS;
     }
+    CUevent reached = nullptr, done = nullptr;
+    CUresult result = cuEventCreate(&reached, CU_EVENT_DISABLE_TIMING);
     if (result == CUDA_SUCCESS) {
       result = cuEventCreate(&done, CU_EVENT_DISABLE_TIMING);
     }
@@ -2379,6 +2388,8 @@ public:
 
 private:
   static constexpr size_t kCounterBytes = 4096;
+  static constexpr size_t kProbeCounter = 2 * slot_count;
+  static_assert((kProbeCounter + 1) * 16 * sizeof(uint32_t) <= kCounterBytes);
   static constexpr size_t kStorageBytes = kCounterBytes + slot_count * slot_bytes;
 
   // Fill counts are 1-based so a zeroed counter never satisfies a wait.
@@ -2451,6 +2462,7 @@ private:
 
   CUcontext context_ = nullptr;
   std::atomic<bool> busy_{false};
+  bool unavailable_ = false;
   unsigned char *storage_ = nullptr;
   CUdeviceptr device_ = 0;
   CUstream stream_ = nullptr;
