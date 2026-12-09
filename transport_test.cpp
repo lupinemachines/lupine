@@ -160,7 +160,7 @@ struct mock_server {
                        std::atomic<bool> *gate = nullptr, int family = AF_INET,
                        const char *tunnel = nullptr) {
     meta.bulk_token = tok;
-    if (!open_listener(&sock, 16, family))
+    if (!open_listener(&sock, LUPINE_BULK_CONNECTIONS_MAX + 1, family))
       return;
     worker = std::thread([this, gate, tunnel]() {
       lupine_socket_t fd = accept(sock.fd, nullptr, nullptr);

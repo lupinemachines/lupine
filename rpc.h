@@ -525,7 +525,7 @@ constexpr uint8_t LUPINE_BULK_EXTENDED = 2;
 constexpr uint8_t LUPINE_BULK_UNANSWERED = 4;
 // Striped chunks: enough that a copy spreads over every lane, few enough that
 // per-chunk costs stay small next to the bytes.
-constexpr size_t LUPINE_BULK_CHUNK_MIN_BYTES = 128 * 1024;
+constexpr size_t LUPINE_BULK_CHUNK_MIN_BYTES = 256 * 1024;
 constexpr size_t LUPINE_BULK_CHUNK_MAX_BYTES = 2 * 1024 * 1024;
 // Sends HEAD / and returns the backend-version response header, or nullptr
 // when the request fails or the server does not advertise a version.

@@ -42,7 +42,6 @@
 #endif
 
 #define DEFAULT_PORT 14833
-#define MAX_CLIENTS 10
 #define MAX_LANES 256
 
 // Empty where bulk connections are unsupported, so no token is handed out.
@@ -534,7 +533,8 @@ int lupine_server_main() {
     exit(EXIT_FAILURE);
   }
 
-  if (listen(sockfd, MAX_CLIENTS) != 0) {
+  // A client dials all of its bulk connections at once.
+  if (listen(sockfd, SOMAXCONN) != 0) {
     LUPINE_LOG_ERROR("Listen failed.");
     exit(EXIT_FAILURE);
   }

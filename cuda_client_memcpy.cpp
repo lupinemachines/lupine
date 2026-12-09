@@ -75,6 +75,7 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
 static constexpr size_t LUPINE_BULK_COPY_MIN_BYTES = 8 * 1024 * 1024;
 // Raw lanes cost little per copy, so they take smaller copies too.
 static constexpr size_t LUPINE_BULK_RAW_COPY_MIN_BYTES = 256 * 1024;
+static constexpr size_t kLupineBulkInFlightBytes = 32 * 1024 * 1024;
 
 static lupine_bulk_lanes *lupine_bulk_lanes_for(conn_t *conn, size_t bytes) {
   if (bytes < LUPINE_BULK_RAW_COPY_MIN_BYTES) {
@@ -88,18 +89,30 @@ static lupine_bulk_lanes *lupine_bulk_lanes_for(conn_t *conn, size_t bytes) {
 }
 
 template <typename Work>
-static void lupine_run_lanes(lupine_bulk_lanes *lanes, Work &work) {
+static void lupine_run_lanes(lupine_bulk_lanes *lanes, unsigned used,
+                             Work &work) {
   lupine_bulk_lanes_run(
-      lanes,
+      lanes, used,
       [](void *context, unsigned lane) { (*static_cast<Work *>(context))(lane); },
       &work);
 }
 
-// Two chunks per lane, so the server copies one while the next arrives.
+// A transfer wakes only the lanes it has chunks for.
+static unsigned lupine_lanes_for_chunks(const lupine_bulk_lanes *lanes,
+                                        size_t chunks) {
+  return static_cast<unsigned>(std::min<size_t>(lanes->count, chunks));
+}
+
+// Two chunks per lane, so the server copies one while the next arrives. Every
+// lane's chunk in flight holds server staging, so many lanes take smaller
+// chunks and the total stays near 32 MiB.
 static size_t lupine_bulk_chunk_for(size_t bytes, unsigned lanes) {
-  size_t per = (bytes / (2 * std::max(1u, lanes)) + 65535) & ~size_t{65535};
+  lanes = std::max(1u, lanes);
+  size_t per = (bytes / (2 * lanes) + 65535) & ~size_t{65535};
+  size_t most = std::max(LUPINE_BULK_CHUNK_MIN_BYTES,
+                         (kLupineBulkInFlightBytes / lanes) & ~size_t{65535});
   return std::clamp(per, LUPINE_BULK_CHUNK_MIN_BYTES,
-                    LUPINE_BULK_CHUNK_MAX_BYTES);
+                    std::min(LUPINE_BULK_CHUNK_MAX_BYTES, most));
 }
 
 #ifndef _WIN32
@@ -200,7 +213,7 @@ static bool lupine_raw_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
       }
     }
   };
-  lupine_run_lanes(lanes, feed);
+  lupine_run_lanes(lanes, lupine_lanes_for_chunks(lanes, chunks), feed);
   return sent;
 }
 #endif
@@ -1579,7 +1592,12 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
           }
         };
         if (!lanes->failed) {
-          lupine_run_lanes(lanes, pull);
+          lupine_run_lanes(
+              lanes,
+              lupine_lanes_for_chunks(
+                  lanes, (bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                             LUPINE_BULK_CHUNK_MIN_BYTES),
+              pull);
         }
         own.join();
         pthread_mutex_unlock(&lanes->mutex);
@@ -4827,7 +4845,9 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   uint64_t copy_id = next_copy_id.fetch_add(1);
-  uint32_t readers = lanes->count;
+  uint32_t readers = lupine_lanes_for_chunks(
+      lanes, (bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                 LUPINE_BULK_CHUNK_MIN_BYTES);
   int request_id = -1;
   if (lupine_rpc_start_on_stream(conn, LUPINE_RPC_lupineMemcpyDtoHBulk,
                                  stream) < 0 ||
@@ -4858,7 +4878,7 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
       received = false;
     }
   };
-  lupine_run_lanes(lanes, pull);
+  lupine_run_lanes(lanes, readers, pull);
   if (!received) {
     lanes->failed = true;
   } else if (alias != nullptr &&
@@ -5089,7 +5109,7 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
   } else
 #endif
   {
-    lupine_run_lanes(lanes, feed);
+    lupine_run_lanes(lanes, lanes->count, feed);
   }
   if (!queued) {
     lanes->failed = true;

@@ -34,7 +34,7 @@ struct lupine_client_endpoint {
 // Extra connections to one server for striping large transfers. Each carries
 // one stream that the caller writes raw RPC frames to while holding mutex, or,
 // with a server that accepts raw bulk connections, is a raw socket (fd).
-constexpr unsigned int LUPINE_BULK_CONNECTIONS_MAX = 16;
+constexpr unsigned int LUPINE_BULK_CONNECTIONS_MAX = 64;
 struct lupine_bulk_crew;
 struct lupine_bulk_lanes {
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -49,12 +49,12 @@ struct lupine_bulk_lanes {
   lupine_bulk_crew *crew = nullptr;
 };
 
-// Runs work(lane) once for every lane at the same time, lane 0 on the caller
-// and the rest on threads kept for the lanes, and returns when all are done.
-// The caller holds lanes->mutex.
+// Runs work(lane) once for each of the first `used` lanes at the same time,
+// lane 0 on the caller and the rest on threads kept for the lanes, and returns
+// when all are done. The caller holds lanes->mutex.
 LUPINE_TRANSPORT_INTERNAL void
-lupine_bulk_lanes_run(lupine_bulk_lanes *lanes, void (*work)(void *, unsigned),
-                      void *context);
+lupine_bulk_lanes_run(lupine_bulk_lanes *lanes, unsigned used,
+                      void (*work)(void *, unsigned), void *context);
 
 struct lupine_client_transport_config {
   lupine_client_dial_policy dial_policy =

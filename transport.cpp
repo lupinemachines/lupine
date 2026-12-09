@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <array>
 #include <atomic>
@@ -29,11 +30,13 @@
 
 struct lupine_bulk_crew {
   std::mutex mutex;
-  std::condition_variable start;
+  // One per thread, so a run wakes only the lanes it uses.
+  std::vector<std::unique_ptr<std::condition_variable>> start;
   std::condition_variable done;
   void (*work)(void *, unsigned) = nullptr;
   void *context = nullptr;
   uint64_t generation = 0;
+  unsigned int active = 0;
   unsigned int pending = 0;
   bool stop = false;
   std::vector<std::thread> threads;
@@ -43,8 +46,9 @@ static void lupine_bulk_crew_main(lupine_bulk_crew *crew, unsigned lane) {
   uint64_t seen = 0;
   std::unique_lock<std::mutex> lock(crew->mutex);
   for (;;) {
-    crew->start.wait(lock,
-                     [&] { return crew->stop || crew->generation != seen; });
+    crew->start[lane - 1]->wait(lock, [&] {
+      return crew->stop || (crew->generation != seen && lane < crew->active);
+    });
     if (crew->stop) {
       return;
     }
@@ -60,10 +64,14 @@ static void lupine_bulk_crew_main(lupine_bulk_crew *crew, unsigned lane) {
   }
 }
 
-void lupine_bulk_lanes_run(lupine_bulk_lanes *lanes,
+void lupine_bulk_lanes_run(lupine_bulk_lanes *lanes, unsigned used,
                            void (*work)(void *, unsigned), void *context) {
+  used = std::clamp(used, 1u, std::max(1u, lanes->count));
   if (lanes->count > 1 && lanes->crew == nullptr) {
     auto *crew = new lupine_bulk_crew();
+    for (unsigned lane = 1; lane < lanes->count; ++lane) {
+      crew->start.push_back(std::make_unique<std::condition_variable>());
+    }
     for (unsigned lane = 1; lane < lanes->count; ++lane) {
       crew->threads.emplace_back(lupine_bulk_crew_main, crew, lane);
     }
@@ -73,9 +81,12 @@ void lupine_bulk_lanes_run(lupine_bulk_lanes *lanes,
     std::lock_guard<std::mutex> lock(lanes->crew->mutex);
     lanes->crew->work = work;
     lanes->crew->context = context;
-    lanes->crew->pending = static_cast<unsigned>(lanes->crew->threads.size());
+    lanes->crew->active = used;
+    lanes->crew->pending = used - 1;
     ++lanes->crew->generation;
-    lanes->crew->start.notify_all();
+    for (unsigned lane = 1; lane < used; ++lane) {
+      lanes->crew->start[lane - 1]->notify_one();
+    }
   }
   work(context, 0);
   if (lanes->crew != nullptr) {
@@ -94,7 +105,9 @@ void stop_bulk_crew(lupine_bulk_lanes &lanes) {
   {
     std::lock_guard<std::mutex> lock(crew->mutex);
     crew->stop = true;
-    crew->start.notify_all();
+    for (auto &start : crew->start) {
+      start->notify_all();
+    }
   }
   for (auto &thread : crew->threads) {
     thread.join();
@@ -776,12 +789,30 @@ bool dial_bulk_connection(const lupine_client_endpoint &endpoint,
   return true;
 }
 
+// One connection's window caps it at about window / RTT, and an unprivileged
+// process cannot raise the system's limit on it, so a longer round trip takes
+// more connections: the default 16 up to a 4 ms RTT, then one per 250 us.
+long default_bulk_connections(const conn_t *conn) {
+  long count = 16;
+#ifdef __linux__
+  struct tcp_info info = {};
+  socklen_t size = sizeof(info);
+  if (getsockopt(conn->connfd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) {
+    count = std::max<long>(count, (info.tcpi_rtt + 249) / 250);
+  }
+#else
+  (void)conn;
+#endif
+  return count;
+}
+
 void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
                      unsigned int index) {
   const char *token = rpc_http2_peer_bulk_token(conn);
   const char *configured = getenv("LUPINE_BULK_CONNECTIONS");
   char *end = nullptr;
-  long parsed = configured ? strtol(configured, &end, 10) : 8;
+  long parsed =
+      configured ? strtol(configured, &end, 10) : default_bulk_connections(conn);
   unsigned int count =
       configured && (end == configured || *end != '\0') ? 0
       : parsed <= 0

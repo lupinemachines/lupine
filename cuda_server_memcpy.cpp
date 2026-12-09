@@ -2227,7 +2227,8 @@ static CUresult lupine_wait_for_pull(CUevent completion) {
 // slots out, each copy held by a stream wait on its slot's fill count.
 class lupine_htod_pipeline {
 public:
-  static constexpr size_t slot_count = 4;
+  // Covers the chunks every lane has in flight, which clients keep near 32 MiB.
+  static constexpr size_t slot_count = 8;
   static constexpr size_t slot_bytes = 8 * 1024 * 1024;
 
   explicit lupine_htod_pipeline(CUcontext context) : context_(context) {}
@@ -3052,7 +3053,12 @@ struct lupine_bulk_staging {
   size_t received = 0;
 };
 
-static constexpr size_t kLupineBulkChunkBuffers = 16;
+// Each lane holds a buffer for as long as its chunk takes to arrive, so every
+// lane needs one, plus as many again for chunks waiting on their device copy.
+static size_t lupine_bulk_chunk_buffers() {
+  return std::max<size_t>(16, 2 * static_cast<size_t>(std::max(
+                                      0, lupine_raw_bulk_connections.load())));
+}
 static std::mutex lupine_bulk_staging_mutex;
 static std::condition_variable lupine_bulk_staging_progress;
 static std::unordered_map<uint64_t, lupine_bulk_staging> lupine_bulk_stagings;
@@ -3236,7 +3242,7 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
     }
     size_t chunks = (bytes + chunk_bytes - 1) / chunk_bytes;
     while (result == CUDA_SUCCESS &&
-           buffers.size() < std::min(kLupineBulkChunkBuffers, chunks)) {
+           buffers.size() < std::min(lupine_bulk_chunk_buffers(), chunks)) {
       buffers.push_back(lupine_take_dtoh_staging(conn, stream, chunk_bytes));
     }
   }
@@ -3415,8 +3421,11 @@ static int lupine_write_bulk_read_frame(conn_t *conn, int request_id,
 
 // Small enough that every lane takes several chunks of a copy, large enough
 // that a chunk's fixed cost stays small next to its bytes.
+// Two chunks for every connection that may read them.
 static size_t lupine_bulk_read_chunk_bytes(size_t total) {
-  return std::clamp<size_t>((total / 16 + 65535) & ~size_t{65535},
+  size_t readers = std::max<size_t>(
+      8, static_cast<size_t>(std::max(0, lupine_raw_bulk_connections.load())));
+  return std::clamp<size_t>((total / (2 * readers) + 65535) & ~size_t{65535},
                             LUPINE_BULK_CHUNK_MIN_BYTES,
                             LUPINE_BULK_CHUNK_MAX_BYTES);
 }
