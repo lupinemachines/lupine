@@ -116,10 +116,9 @@ void stop_bulk_crew(lupine_bulk_lanes &lanes) {
   lanes.crew = nullptr;
 }
 
-#ifndef _WIN32
-// One raw bulk connection: the preamble names the session, then raw messages.
-lupine_socket_t dial_raw_bulk_connection(const lupine_client_endpoint &endpoint,
-                                         const std::string &preamble) {
+// A bulk connection: the preamble names the session and the framing.
+lupine_socket_t dial_bulk_socket(const lupine_client_endpoint &endpoint,
+                                 const std::string &preamble) {
   lupine_socket_t connfd =
       lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(), 0);
   if (connfd == LUPINE_INVALID_SOCKET) {
@@ -139,11 +138,8 @@ lupine_socket_t dial_raw_bulk_connection(const lupine_client_endpoint &endpoint,
     }
     sent += static_cast<size_t>(n);
   }
-  int one = 1;
-  (void)setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
   return connfd;
 }
-#endif
 
 constexpr unsigned int kTransportCapacity = 16;
 constexpr unsigned int kBoundedRetryCount = 5;
@@ -756,24 +752,9 @@ int connect_endpoint(client_transport_state &state,
 bool dial_bulk_connection(const lupine_client_endpoint &endpoint,
                           const std::string &preamble, unsigned int index,
                           conn_t **out, int32_t *stream) {
-  lupine_socket_t connfd =
-      lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(), 0);
+  lupine_socket_t connfd = dial_bulk_socket(endpoint, preamble);
   if (connfd == LUPINE_INVALID_SOCKET) {
     return false;
-  }
-  size_t sent = 0;
-  while (sent < preamble.size()) {
-    struct iovec buffer = {const_cast<char *>(preamble.data()) + sent,
-                           preamble.size() - sent};
-    ssize_t n = lupine_socket_sendv(connfd, &buffer, 1);
-    if (n < 0 && lupine_socket_error_is_intr()) {
-      continue;
-    }
-    if (n <= 0) {
-      lupine_socket_close(connfd);
-      return false;
-    }
-    sent += static_cast<size_t>(n);
   }
   auto *conn = new conn_t();
   rpc_conn_init(conn, connfd, 0);
@@ -809,10 +790,17 @@ long default_bulk_connections(const conn_t *conn) {
 void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
                      unsigned int index) {
   const char *token = rpc_http2_peer_bulk_token(conn);
+#ifndef _WIN32
+  bool raw = rpc_http2_peer_bulk_raw(conn);
+#else
+  bool raw = false;
+#endif
   const char *configured = getenv("LUPINE_BULK_CONNECTIONS");
   char *end = nullptr;
-  long parsed =
-      configured ? strtol(configured, &end, 10) : default_bulk_connections(conn);
+  // HTTP/2 lanes keep the count older servers were sized for.
+  long parsed = configured ? strtol(configured, &end, 10)
+                : raw      ? default_bulk_connections(conn)
+                           : 4;
   unsigned int count =
       configured && (end == configured || *end != '\0') ? 0
       : parsed <= 0
@@ -826,7 +814,7 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
   }
   lupine_bulk_lanes &lanes = state.bulk[index];
 #ifndef _WIN32
-  if (rpc_http2_peer_bulk_raw(conn)) {
+  if (raw) {
     std::string raw_preamble(LUPINE_BULK_RAW_PREAMBLE_MAGIC,
                              LUPINE_BULK_PREAMBLE_MAGIC_BYTES);
     raw_preamble += token;
@@ -836,8 +824,7 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
     raw_fds.fill(LUPINE_INVALID_SOCKET);
     for (unsigned int i = 0; i <= count; ++i) {
       raw_dialers[i] = std::thread([&, i]() {
-        raw_fds[i] =
-            dial_raw_bulk_connection(state.endpoints[index], raw_preamble);
+        raw_fds[i] = dial_bulk_socket(state.endpoints[index], raw_preamble);
       });
     }
     for (unsigned int i = 0; i <= count; ++i) {
@@ -855,6 +842,9 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
       lanes.failed = true;
       for (unsigned int b = 0; b < lanes.count; ++b) {
         shutdown(lanes.fd[b], SHUT_RDWR);
+      }
+      if (lanes.push_fd != LUPINE_INVALID_SOCKET) {
+        shutdown(lanes.push_fd, SHUT_RDWR);
       }
     }
     bool empty = lanes.count == 0;

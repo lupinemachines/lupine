@@ -10,10 +10,6 @@
 #include <cstdlib>
 #include <deque>
 #include <errno.h>
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
-    defined(_M_IX86)
-#include <immintrin.h>
-#endif
 #include <nghttp2/nghttp2.h>
 #include <zstd.h>
 #ifdef LUPINE_TLS_OPENSSL
@@ -27,15 +23,6 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
-
-static inline void h2_cpu_relax() {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
-    defined(_M_IX86)
-  _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-  asm volatile("yield" ::: "memory");
-#endif
-}
 
 // Grow/retain/shrink polling as in KVM halt polling. These bounds are a CPU
 // spending policy; the connection learns its current budget from idle times.
@@ -1278,7 +1265,7 @@ void *h2_write_main(void *arg) {
         uint32_t spin = 0;
         while (transport->output_generation.load(std::memory_order_acquire) ==
                seen) {
-          h2_cpu_relax();
+          lupine_cpu_relax();
           if ((++spin & 31) == 0 &&
               std::chrono::steady_clock::now() >= deadline) {
             break;
@@ -1728,7 +1715,7 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
         progressed = true;
         break;
       }
-      h2_cpu_relax();
+      lupine_cpu_relax();
       if ((spin & 63) == 0 && std::chrono::steady_clock::now() >= deadline) {
         break;
       }
