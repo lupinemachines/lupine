@@ -2301,67 +2301,94 @@ public:
       busy_ = false;
       return CUDA_SUCCESS;
     }
-    CUevent reached = nullptr, done = nullptr;
+    size_t fragments = (copy.bytes + slot_bytes - 1) / slot_bytes;
+    uint32_t first = next_fill_;
+    uint32_t ticket = ++copies_;
+    CUevent reached = nullptr;
     CUresult result = cuEventCreate(&reached, CU_EVENT_DISABLE_TIMING);
-    if (result == CUDA_SUCCESS) {
-      result = cuEventCreate(&done, CU_EVENT_DISABLE_TIMING);
-    }
     if (result == CUDA_SUCCESS) {
       result = cuEventRecord(reached, stream);
     }
-    size_t fragments = (copy.bytes + slot_bytes - 1) / slot_bytes;
-    uint32_t first = next_fill_;
-    for (size_t i = 0; i < fragments && result == CUDA_SUCCESS; ++i) {
-      size_t slot = (first + i) % slot_count;
-      size_t offset = i * slot_bytes;
-      result = cuStreamWaitValue32(stream_, counter_device(slot),
-                                   fill_for(first + i), CU_STREAM_WAIT_VALUE_GEQ);
-      if (result == CUDA_SUCCESS) {
-        result = cuMemcpyHtoDAsync_v2(copy.destination_at(offset), this->slot(slot),
-                                      std::min(slot_bytes, copy.bytes - offset),
-                                      stream_);
-      }
-      if (result == CUDA_SUCCESS) {
-        result = cuStreamWriteValue32(stream_, counter_device(slot_count + slot),
-                                      fill_for(first + i), 0);
-      }
-    }
+    // The caller's stream goes on once the transfer stream copied it all.
     if (result == CUDA_SUCCESS) {
-      result = cuEventRecord(done, stream_);
-    }
-    if (result == CUDA_SUCCESS) {
-      result = cuStreamWaitEvent(stream, done, 0);
+      result = cuStreamWaitValue32(stream, counter_device(kDoneCounter), ticket,
+                                   CU_STREAM_WAIT_VALUE_GEQ);
     }
     if (result != CUDA_SUCCESS) {
-      // Whatever was queued must not wait forever.
-      for (size_t i = 0; i < fragments; ++i) {
-        publish(counter((first + i) % slot_count), fill_for(first + i));
-      }
-      next_fill_ = first + static_cast<uint32_t>(fragments);
       if (reached != nullptr) {
         (void)cuEventDestroy_v2(reached);
-      }
-      if (done != nullptr) {
-        (void)cuEventDestroy_v2(done);
       }
       busy_ = false;
       return result;
     }
     next_fill_ = first + static_cast<uint32_t>(fragments);
+    abandoned_ = false;
     *queued = true;
 
     auto finished = std::make_shared<std::promise<CUresult>>();
     std::future<CUresult> source_read = finished->get_future();
-    std::thread([this, conn, copy, reached, done, first, fragments, finished] {
+    std::thread([this, conn, copy, reached, first, fragments, ticket,
+                 wait_for_source, finished] {
+      CUresult fed = CUDA_SUCCESS;
+      std::thread feeder([&] { fed = feed(copy, first, fragments, ticket); });
       CUresult fetched = fill(conn, copy, reached, first, fragments);
-      lupine_with_pushed_context(context_, [&] {
-        (void)cuEventDestroy_v2(reached);
-        (void)cuEventDestroy_v2(done);
-      });
+      if (fetched != CUDA_SUCCESS) {
+        abandoned_ = true;
+      }
+      feeder.join();
+      lupine_with_pushed_context(context_,
+                                 [&] { (void)cuEventDestroy_v2(reached); });
+      CUresult result = fetched != CUDA_SUCCESS ? fetched : fed;
+      if (!wait_for_source) {
+        lupine_keep_async_error(conn, result);
+      }
       busy_ = false;
-      finished->set_value(fetched);
+      finished->set_value(result);
     }).detach();
     return wait_for_source ? source_read.get() : CUDA_SUCCESS;
+  }
+
+  // Queues each fragment's copy behind its fill, a bounded window ahead of the
+  // device: queued all at once, a large copy fills the stream's queue with
+  // waits on fragments the filler has yet to fetch.
+  CUresult feed(const lupine_htod_copy &copy, uint32_t first, size_t fragments,
+                uint32_t ticket) {
+    CUresult result = CUDA_SUCCESS;
+    lupine_with_pushed_context(context_, [&] {
+      for (size_t i = 0; i < fragments && result == CUDA_SUCCESS; ++i) {
+        uint32_t sequence = first + static_cast<uint32_t>(i);
+        if (sequence >= kQueuedFragments &&
+            !wait_copied(sequence - kQueuedFragments)) {
+          result = CUDA_ERROR_DEVICE_UNAVAILABLE;
+          break;
+        }
+        size_t index = sequence % slot_count;
+        size_t offset = i * slot_bytes;
+        result =
+            cuStreamWaitValue32(stream_, counter_device(index),
+                                fill_for(sequence), CU_STREAM_WAIT_VALUE_GEQ);
+        if (result == CUDA_SUCCESS) {
+          result = cuMemcpyHtoDAsync_v2(
+              copy.destination_at(offset), slot(index),
+              std::min(slot_bytes, copy.bytes - offset), stream_);
+        }
+        if (result == CUDA_SUCCESS) {
+          result =
+              cuStreamWriteValue32(stream_, counter_device(slot_count + index),
+                                   fill_for(sequence), 0);
+        }
+      }
+      if (result == CUDA_SUCCESS) {
+        result = cuStreamWriteValue32(stream_, counter_device(kDoneCounter),
+                                      ticket, 0);
+      }
+    });
+    if (result != CUDA_SUCCESS) {
+      // Neither side waits forever; the next synchronize reports the copy.
+      abandoned_ = true;
+      publish(counter(kDoneCounter), ticket);
+    }
+    return result;
   }
 
   // Where byte `offset` of the copy filling from `first` lands, once its slot's
@@ -2389,7 +2416,9 @@ public:
 private:
   static constexpr size_t kCounterBytes = 4096;
   static constexpr size_t kProbeCounter = 2 * slot_count;
-  static_assert((kProbeCounter + 1) * 16 * sizeof(uint32_t) <= kCounterBytes);
+  static constexpr size_t kDoneCounter = 2 * slot_count + 1;
+  static_assert((kDoneCounter + 1) * 16 * sizeof(uint32_t) <= kCounterBytes);
+  static constexpr uint32_t kQueuedFragments = 2 * slot_count;
   static constexpr size_t kStorageBytes = kCounterBytes + slot_count * slot_bytes;
 
   // Fill counts are 1-based so a zeroed counter never satisfies a wait.
@@ -2409,13 +2438,15 @@ private:
   }
 
   bool wait_copied_out(uint32_t sequence) {
-    if (sequence < slot_count) {
-      return true;
-    }
+    return sequence < slot_count || wait_copied(sequence - slot_count);
+  }
+
+  // Waits for the device to copy fragment `sequence` out of its slot.
+  bool wait_copied(uint32_t sequence) {
     uint32_t *copied = counter(slot_count + sequence % slot_count);
     while (static_cast<int32_t>(__atomic_load_n(copied, __ATOMIC_ACQUIRE) -
-                                fill_for(sequence - slot_count)) < 0) {
-      if (lupine_bulk_lost()) {
+                                fill_for(sequence)) < 0) {
+      if (abandoned_ || lupine_bulk_lost()) {
         return false;
       }
       std::this_thread::sleep_for(std::chrono::microseconds(20));
@@ -2463,6 +2494,8 @@ private:
   CUcontext context_ = nullptr;
   std::atomic<bool> busy_{false};
   bool unavailable_ = false;
+  std::atomic<bool> abandoned_{false};
+  uint32_t copies_ = 0;
   unsigned char *storage_ = nullptr;
   CUdeviceptr device_ = 0;
   CUstream stream_ = nullptr;
