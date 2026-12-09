@@ -2,6 +2,7 @@
 #include "lupine_platform.h"
 #include "rpc.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <cstdint>
@@ -15,6 +16,11 @@
 
 static pthread_mutex_t lupine_stdout_capture_mutex = PTHREAD_MUTEX_INITIALIZER;
 static std::atomic<bool> lupine_stdout_capture_required{false};
+#if defined(__linux__)
+// Reserved sparse up front, so an empty check reads a mapped page, not a file.
+static constexpr uint64_t kLupineStdoutReserve = uint64_t{1} << 40;
+static bool lupine_stdout_reserved = false;
+#endif
 
 // The CUDA driver writes device printf output to fd 1 (process stdout) from its
 // own thread once a kernel finishes (see issue #294). The lupine server writes
@@ -35,6 +41,10 @@ static int lupine_stdout_capture_reader() {
       return -1;
     }
     int writer = lupine_fd_fileno(file);
+#if defined(__linux__)
+    lupine_stdout_reserved =
+        ftruncate(writer, static_cast<off_t>(kLupineStdoutReserve)) == 0;
+#endif
     int result = lupine_fd_reopen(writer);
     fflush(stdout);
     std::cout.flush();
@@ -69,6 +79,75 @@ bool lupine_start_stdout_capture(lupine_captured_stdout *capture, bool force) {
   return capture->active;
 }
 
+// Under lupine_stdout_capture_mutex: appends what the reader has not read.
+static void lupine_read_stdout_to_end(int reader, std::string &output) {
+  char buffer[4096];
+  for (;;) {
+    ssize_t bytes = lupine_fd_read(reader, buffer, sizeof(buffer));
+    if (bytes > 0) {
+      output.append(buffer, static_cast<size_t>(bytes));
+      continue;
+    }
+    if (bytes < 0 && errno == EINTR) {
+      continue;
+    }
+    break;
+  }
+}
+
+#if defined(__linux__)
+// Under lupine_stdout_capture_mutex: appends fd 1's output from offset `from`.
+static void lupine_read_reserved_stdout(int reader, uint64_t from,
+                                        std::string &output) {
+  static const uint64_t page = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+  static const volatile unsigned char *window = nullptr;
+  static uint64_t window_start = 0;
+  static uint32_t probes = 0;
+  // Zeros where unread output starts mean none; every 256th check looks anyway.
+  if (window != nullptr && from - window_start < page &&
+      (++probes & 255) != 0) {
+    uint64_t offset = from - window_start;
+    uint64_t probe_end = std::min(page, offset + 16);
+    while (offset < probe_end && window[offset] == 0) {
+      ++offset;
+    }
+    if (offset == probe_end) {
+      return;
+    }
+  }
+  off_t end = lseek(LUPINE_STDOUT_FD, 0, SEEK_CUR);
+  char buffer[4096];
+  while (end > 0 && from + output.size() < static_cast<uint64_t>(end)) {
+    uint64_t at = from + output.size();
+    ssize_t bytes =
+        pread(reader, buffer,
+              static_cast<size_t>(std::min<uint64_t>(sizeof(buffer), end - at)),
+              static_cast<off_t>(at));
+    if (bytes > 0) {
+      output.append(buffer, static_cast<size_t>(bytes));
+    } else if (bytes == 0 || errno != EINTR) {
+      break;
+    }
+  }
+  uint64_t start = (from + output.size()) & ~(page - 1);
+  if (window != nullptr && start == window_start) {
+    return;
+  }
+  if (window != nullptr) {
+    munmap(const_cast<unsigned char *>(window), page);
+    window = nullptr;
+  }
+  if (start + page <= kLupineStdoutReserve) {
+    void *mapped = mmap(nullptr, page, PROT_READ, MAP_SHARED, reader,
+                        static_cast<off_t>(start));
+    if (mapped != MAP_FAILED) {
+      window = static_cast<const volatile unsigned char *>(mapped);
+      window_start = start;
+    }
+  }
+}
+#endif
+
 void lupine_finish_stdout_capture(lupine_captured_stdout *capture) {
   if (!capture->active) {
     return;
@@ -88,18 +167,12 @@ void lupine_finish_stdout_capture(lupine_captured_stdout *capture) {
                                : uint64_t{4096};
     return ~(granularity - 1);
   }();
+  if (lupine_stdout_reserved) {
+    lupine_read_reserved_stdout(reader, consumed, capture->output);
+  } else
 #endif
-  char buffer[4096];
-  for (;;) {
-    ssize_t bytes = lupine_fd_read(reader, buffer, sizeof(buffer));
-    if (bytes > 0) {
-      capture->output.append(buffer, static_cast<size_t>(bytes));
-      continue;
-    }
-    if (bytes < 0 && errno == EINTR) {
-      continue;
-    }
-    break;
+  {
+    lupine_read_stdout_to_end(reader, capture->output);
   }
   capture->wire_size = capture->output.size();
   consumed += capture->wire_size;
