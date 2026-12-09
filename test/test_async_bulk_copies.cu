@@ -47,6 +47,10 @@ bool same(const unsigned char *a, const unsigned char *b, size_t bytes,
   return false;
 }
 
+// A copy from pageable memory may return before it lands, and a non-blocking
+// stream does not wait for it.
+bool settled() { return check(cuCtxSynchronize(), "cuCtxSynchronize"); }
+
 // Page-locked to device and back on `stream`, through freshly filled host
 // buffers each way.
 bool pinned_round_trip(CUstream stream, size_t bytes, unsigned int seed) {
@@ -106,7 +110,8 @@ bool pinned_relay(CUstream stream, size_t bytes, unsigned int seed) {
   bool ok = check(cuMemAlloc(&first, bytes), "cuMemAlloc") &&
             check(cuMemAlloc(&second, bytes), "cuMemAlloc") &&
             check(cuMemAllocHost(&relay, bytes), "cuMemAllocHost") &&
-            check(cuMemcpyHtoD(first, source.data(), bytes), "cuMemcpyHtoD");
+            check(cuMemcpyHtoD(first, source.data(), bytes), "cuMemcpyHtoD") &&
+            settled();
   if (ok) {
     std::memset(relay, 0x5a, bytes);
     ok = check(cuMemcpyDtoHAsync(relay, first, bytes, stream),
@@ -131,13 +136,13 @@ bool mapped_destination(CUstream stream, size_t bytes, unsigned int seed) {
   void *mapped = nullptr;
   std::vector<unsigned char> source(bytes);
   fill(source.data(), bytes, seed);
-  bool ok =
-      check(cuMemAlloc(&device, bytes), "cuMemAlloc") &&
-      check(cuMemHostAlloc(&mapped, bytes, CU_MEMHOSTALLOC_DEVICEMAP),
-            "cuMemHostAlloc") &&
-      check(cuMemHostGetDevicePointer(&mapped_device, mapped, 0),
-            "cuMemHostGetDevicePointer") &&
-      check(cuMemcpyHtoD(device, source.data(), bytes), "cuMemcpyHtoD");
+  bool ok = check(cuMemAlloc(&device, bytes), "cuMemAlloc") &&
+            check(cuMemHostAlloc(&mapped, bytes, CU_MEMHOSTALLOC_DEVICEMAP),
+                  "cuMemHostAlloc") &&
+            check(cuMemHostGetDevicePointer(&mapped_device, mapped, 0),
+                  "cuMemHostGetDevicePointer") &&
+            check(cuMemcpyHtoD(device, source.data(), bytes), "cuMemcpyHtoD") &&
+            settled();
   if (ok) {
     std::memset(mapped, 0, bytes);
     ok = check(cuMemcpyDtoHAsync(mapped, device, bytes, stream),
