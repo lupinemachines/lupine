@@ -335,6 +335,8 @@ extern int rpc_read_end(conn_t *conn);
 
 // Sends the request being built and waits for its answer.
 extern int rpc_wait_for_response(conn_t *conn);
+// The id of the last request started on the connection.
+extern int rpc_last_request_id(conn_t *conn);
 // Marks the request being built as one whose answer the caller reads itself,
 // after rpc_write_end, with rpc_read_start.
 extern void rpc_expect_answer(conn_t *conn);
