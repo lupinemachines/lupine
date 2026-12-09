@@ -38,6 +38,8 @@ bool lupine_lane_context_cache_matches(int route_id, CUcontext context,
                                        uint64_t *matched_epoch = nullptr);
 void lupine_lane_context_cache_update(int route_id, CUcontext context,
                                       uint64_t epoch, bool succeeded);
+// Changes each time this thread's lane context entries change.
+uint64_t lupine_lane_context_cache_generation();
 
 extern "C" void lupine_invalidate_current_context_cache();
 

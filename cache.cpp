@@ -63,6 +63,7 @@ thread_local current_context_device_cache_entry current_context_device;
 std::atomic<uint64_t> lane_context_epoch{1};
 thread_local std::array<lane_context_cache_entry, kLaneContextCacheSlots>
     lane_contexts;
+thread_local uint64_t lane_contexts_generation = 0;
 
 lane_context_cache_entry *lane_context_cache_entry_for(int route_id) {
   if (route_id < -1) {
@@ -195,6 +196,7 @@ void lupine_lane_context_cache_update(int route_id, CUcontext context,
   if (entry == nullptr) {
     return;
   }
+  ++lane_contexts_generation;
   if (!succeeded ||
       lane_context_epoch.load(std::memory_order_acquire) != epoch) {
     if (entry->route_id == route_id) {
@@ -218,4 +220,9 @@ extern "C" void lupine_note_device_binding_changed() {
   for (auto &entry : lane_contexts) {
     entry.epoch = 0;
   }
+  ++lane_contexts_generation;
+}
+
+uint64_t lupine_lane_context_cache_generation() {
+  return lane_contexts_generation;
 }

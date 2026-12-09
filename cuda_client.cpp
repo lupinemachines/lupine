@@ -6641,6 +6641,8 @@ struct lupine_context_storage_value {
 
 struct lupine_ctx_storage_t {
   std::atomic<size_t> count{0};
+  // Bumped under mu on every change, so a thread's remembered lookups expire.
+  std::atomic<uint64_t> generation{1};
   std::mutex mu;
   std::unordered_map<CUcontext,
                      std::unordered_map<void *, lupine_context_storage_value>>
@@ -6663,6 +6665,7 @@ static void lupine_forget_context_local_storage(CUcontext ctx) {
   std::lock_guard<std::mutex> lock(cs.mu);
   if (cs.map.erase(ctx) != 0)
     cs.count.store(cs.map.size(), std::memory_order_release);
+  cs.generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 static CUresult lupine_normalize_context(CUcontext *ctx) {
@@ -6676,8 +6679,30 @@ static CUresult lupine_normalize_context(CUcontext *ctx) {
   return cuCtxGetCurrent(ctx);
 }
 
+struct lupine_context_activation {
+  CUcontext ctx = nullptr;
+  uint64_t epoch = 0;
+  uint64_t lanes = 0;
+};
+static thread_local lupine_context_activation lupine_last_activation;
+
 static CUresult lupine_activate_context_local_storage_context(CUcontext ctx) {
+  // libcudart asks on every call, nearly always for the current context with
+  // its remote lane already there, which setting it again would only confirm.
+  lupine_context_activation &last = lupine_last_activation;
+  if (ctx != nullptr && ctx == lupine_current_context && last.ctx == ctx &&
+      last.epoch == lupine_lane_context_cache_epoch() &&
+      last.lanes == lupine_lane_context_cache_generation()) {
+    lupine_publish_current_context(ctx);
+    return CUDA_SUCCESS;
+  }
+  uint64_t epoch = lupine_lane_context_cache_epoch();
   CUresult result = cuCtxSetCurrent(ctx);
+  last = {};
+  if (result == CUDA_SUCCESS && ctx != nullptr &&
+      !lupine_route_is_local(lupine_route_for_context(ctx))) {
+    last = {ctx, epoch, lupine_lane_context_cache_generation()};
+  }
   LUPINE_TRACE_LOG("LUPINE context storage activate ctx="
                    << ctx << " result=" << static_cast<int>(result));
   return result;
@@ -6697,6 +6722,7 @@ lupine_context_local_storage_put(CUcontext ctx, void *key, void *value,
     std::lock_guard<std::mutex> lock(cs.mu);
     cs.map[ctx][key] = lupine_context_storage_value{value, dtor};
     cs.count.store(cs.map.size(), std::memory_order_release);
+    cs.generation.fetch_add(1, std::memory_order_acq_rel);
   }
   LUPINE_TRACE_LOG("LUPINE context storage put ctx=" << ctx << " key=" << key
                                                      << " value=" << value);
@@ -6714,6 +6740,7 @@ extern "C" CUresult lupine_context_local_storage_delete(CUcontext ctx,
     auto it = cs.map.find(ctx);
     if (it == cs.map.end() || it->second.erase(key) == 0)
       return CUDA_ERROR_INVALID_HANDLE;
+    cs.generation.fetch_add(1, std::memory_order_acq_rel);
     if (it->second.empty()) {
       cs.map.erase(it);
       cs.count.store(cs.map.size(), std::memory_order_release);
@@ -6734,14 +6761,33 @@ extern "C" CUresult lupine_context_local_storage_get(void **value,
   CUresult result = lupine_normalize_context(&ctx);
   if (result != CUDA_SUCCESS)
     return result;
+  struct remembered {
+    CUcontext ctx;
+    void *key;
+    void *value;
+    uint64_t generation;
+  };
+  static thread_local std::array<remembered, 4> recent = {};
+  static thread_local size_t next_recent = 0;
   bool found = false;
-  if (auto &cs = lupine_context_storage();
-      cs.count.load(std::memory_order_acquire) != 0) {
+  auto &cs = lupine_context_storage();
+  uint64_t generation = cs.generation.load(std::memory_order_acquire);
+  for (const remembered &entry : recent) {
+    if (entry.generation == generation && entry.ctx == ctx &&
+        entry.key == key) {
+      *value = entry.value, found = true;
+      break;
+    }
+  }
+  if (!found && cs.count.load(std::memory_order_acquire) != 0) {
     std::lock_guard<std::mutex> lock(cs.mu);
     if (auto ctx_it = cs.map.find(ctx); ctx_it != cs.map.end())
       if (auto key_it = ctx_it->second.find(key);
-          key_it != ctx_it->second.end())
+          key_it != ctx_it->second.end()) {
         *value = key_it->second.value, found = true;
+        recent[next_recent++ % recent.size()] = {
+            ctx, key, *value, cs.generation.load(std::memory_order_relaxed)};
+      }
   }
   if (!found) {
     LUPINE_TRACE_LOG(
