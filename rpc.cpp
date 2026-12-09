@@ -1,6 +1,7 @@
 #include "rpc.h"
 #include "lupine_log.h"
 #include "process_handoff.h"
+#include "shm_lanes.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -400,7 +401,10 @@ void rpc_conn_destroy(conn_t *conn) {
   if (conn == nullptr) {
     return;
   }
+  // The watcher offers lanes to the transport, whose threads wake the lanes.
+  lupine_shm_lanes_stop(conn);
   rpc_close_transport_socket(conn);
+  lupine_shm_lanes_destroy(conn);
   lupine_va_release(conn);
   std::deque<bool>().swap(conn->completed_async_sequences);
   conn->scope_last.clear();

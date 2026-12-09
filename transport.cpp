@@ -4,6 +4,7 @@
 #include "lupine_log.h"
 #include "monitoring.h"
 #include "shared_host.h"
+#include "shm_lanes.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -627,6 +628,54 @@ void reset_connection(conn_t *conn) {
   conn->connfd = LUPINE_INVALID_SOCKET;
 }
 
+// Dialed up front so a same-host server's lanes use shared memory throughout.
+void attach_shm_lanes(client_transport_state &state, unsigned int index,
+                      conn_t *conn) {
+#ifdef __linux__
+  if (state.shared_dialed[index]) {
+    return;
+  }
+  state.shared_dialed[index] = true;
+  int channel = lupine_shared_host_connect(rpc_http2_peer_shared_host(conn),
+                                           rpc_http2_peer_bulk_token(conn));
+  if (channel < 0) {
+    return;
+  }
+  lupine_bulk_lanes &lanes = state.bulk[index];
+  size_t bytes = lupine_shm_lanes_region_bytes();
+  pthread_mutex_lock(&lanes.shared_mutex);
+  lanes.shared_fd = channel;
+  int fd = lupine_shared_host_fetch(channel, LUPINE_SHM_LANES_ADDRESS, bytes);
+  if (fd == -2) {
+    close(channel);
+    lanes.shared_fd = LUPINE_INVALID_SOCKET;
+  }
+  pthread_mutex_unlock(&lanes.shared_mutex);
+  if (fd >= 0) {
+    if (lupine_shm_lanes_client_attach(conn, fd, bytes)) {
+      LUPINE_TRACE_LOG("LUPINE RPC lanes to " << state.endpoints[index].label
+                                              << " run in shared memory");
+    }
+    close(fd);
+  }
+#else
+  (void)state, (void)index, (void)conn;
+#endif
+}
+
+void drop_shared_host(client_transport_state &state, unsigned int index) {
+#ifdef __linux__
+  lupine_bulk_lanes &lanes = state.bulk[index];
+  pthread_mutex_lock(&lanes.shared_mutex);
+  if (lanes.shared_fd != LUPINE_INVALID_SOCKET) {
+    close(lanes.shared_fd);
+    lanes.shared_fd = LUPINE_INVALID_SOCKET;
+  }
+  pthread_mutex_unlock(&lanes.shared_mutex);
+#endif
+  state.shared_dialed[index] = false;
+}
+
 void *dispatch_connection(void *argument) {
   auto *conn = static_cast<conn_t *>(argument);
   auto &state = transport();
@@ -724,11 +773,13 @@ int connect_endpoint(client_transport_state &state,
   }
 
   state.endpoints[index] = endpoint;
+  attach_shm_lanes(state, index, conn);
   if (state.config.connection_kind != nullptr &&
       lupine_report_client_metadata(conn, state.config.connection_kind) < 0) {
     LUPINE_LOG_ERROR("Reporting client metadata to "
                      << endpoint.host << " port " << endpoint.port
                      << " failed");
+    drop_shared_host(state, index);
     reset_connection(conn);
     return -1;
   }
@@ -740,6 +791,7 @@ int connect_endpoint(client_transport_state &state,
     LUPINE_LOG_ERROR("Starting the RPC dispatch thread for "
                      << endpoint.host << " port " << endpoint.port
                      << " failed");
+    drop_shared_host(state, index);
     reset_connection(conn);
     return -1;
   }
