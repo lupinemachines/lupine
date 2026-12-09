@@ -249,6 +249,8 @@ struct conn_t : rpc_write_builder {
   int logical_index;
   int closed;
   void *http2;
+  // Lanes carried in memory shared with a peer on the same host, if any.
+  void *shm_lanes;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;
@@ -466,6 +468,8 @@ extern int32_t rpc_http2_dispatch_stream(conn_t *conn);
 extern int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id);
 extern int rpc_http2_end_stream(conn_t *conn, int32_t stream_id);
 extern int32_t rpc_http2_accept_stream(conn_t *conn);
+// Server: hands rpc_http2_accept_stream a lane that arrived outside HTTP/2.
+extern void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id);
 extern int rpc_http2_client_init(conn_t *conn);
 // Sends another arena preflight on the existing HTTP/2 connection and waits
 // for its result.

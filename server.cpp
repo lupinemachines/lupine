@@ -35,6 +35,7 @@
 #include "rpc_server.h"
 #include "server_api.h"
 #include "shared_host.h"
+#include "shm_lanes.h"
 #ifdef LUPINE_BUILD_CUDA_BACKEND
 #include "checkpoint.h"
 #include "codegen/gen_rpc_ids.h"
@@ -360,6 +361,14 @@ int client_handler(lupine_socket_t connfd) {
 
   conn_t conn = {};
   rpc_conn_init(&conn, connfd, 1);
+  // Published before the handshake, so the client finds it once that is done.
+  if (!shared_host.empty()) {
+    int lanes_fd = lupine_shm_lanes_server_create(&conn);
+    if (lanes_fd >= 0) {
+      lupine_shared_host_publish(LUPINE_SHM_LANES_ADDRESS,
+                                 lupine_shm_lanes_region_bytes(), lanes_fd);
+    }
+  }
   int http2_init_result = rpc_http2_server_init_with_metadata(&conn, &metadata);
   if (http2_init_result < 0) {
     LUPINE_LOG_ERROR("Error initializing HTTP/2 connection.");
@@ -408,6 +417,7 @@ int client_handler(lupine_socket_t connfd) {
   }
 #endif
 
+  lupine_shm_lanes_serve(&conn);
   lupine_serve_lanes(conn);
 
   int checkpoint_result = 0;

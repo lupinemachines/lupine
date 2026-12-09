@@ -1,6 +1,7 @@
 #include "lupine_log.h"
 #include "process_handoff.h"
 #include "rpc.h"
+#include "shm_lanes.h"
 
 #include <algorithm>
 #include <array>
@@ -241,6 +242,7 @@ void h2_fail_transport_locked(h2_transport *transport) {
   transport->transport_failed = true;
   if (transport->conn != nullptr) {
     rpc_cancel_async_waits(transport->conn);
+    lupine_shm_lanes_wake(transport->conn);
   }
   for (auto &entry : transport->streams) {
     pthread_cond_broadcast(&entry.second.read_ready);
@@ -1651,6 +1653,9 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 
 int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
                           size_t size, size_t *ahead) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_read(conn, stream_id, data, size, ahead);
+  }
   auto *transport = static_cast<h2_transport *>(conn->http2);
   auto *out = static_cast<unsigned char *>(data);
   size_t copied = 0;
@@ -1769,6 +1774,9 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
 
 int rpc_http2_write_stream(conn_t *conn, int32_t stream_id,
                            rpc_write_cursor *cursors, size_t count) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_write(conn, stream_id, cursors, count);
+  }
   auto *transport = static_cast<h2_transport *>(conn->http2);
   if (std::all_of(cursors, cursors + count, [](const rpc_write_cursor &cursor) {
         return !cursor.pending();
@@ -1814,6 +1822,10 @@ int32_t rpc_http2_dispatch_stream(conn_t *conn) {
 }
 
 int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id) {
+  int32_t slot = lupine_shm_lane_for(conn, lane_id);
+  if (slot >= 0) {
+    return slot;
+  }
   if (conn == nullptr || conn->http2 == nullptr) {
     return -1;
   }
@@ -1874,6 +1886,9 @@ int h2_end_stream_locked(h2_transport *transport, int32_t stream_id) {
 } // namespace
 
 int rpc_http2_end_stream(conn_t *conn, int32_t stream_id) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_end(conn, stream_id);
+  }
   if (conn == nullptr || conn->http2 == nullptr || stream_id < 0) {
     return -1;
   }
@@ -1888,6 +1903,7 @@ int rpc_write_lane_termination(conn_t *conn, uint64_t lane_id) {
   if (conn == nullptr || conn->closed || conn->http2 == nullptr) {
     return -1;
   }
+  lupine_shm_lane_terminate(conn, lane_id);
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&transport->session_mutex);
   auto lane = transport->local_lanes.find(lane_id);
@@ -1918,6 +1934,17 @@ int32_t rpc_http2_accept_stream(conn_t *conn) {
   }
   pthread_mutex_unlock(&transport->session_mutex);
   return stream_id;
+}
+
+void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  transport->incoming_streams.push_back(stream_id);
+  pthread_cond_broadcast(&transport->control_progress);
+  pthread_mutex_unlock(&transport->session_mutex);
 }
 
 const char *rpc_http2_workload_id(conn_t *conn) {
