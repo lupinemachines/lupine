@@ -296,6 +296,7 @@ struct lupine_mapped_host_snapshot {
   CUdeviceptr server_host_ptr = 0;
   bool managed = false;
   bool device_pointer_exposed = false;
+  bool untracked = false;
 };
 
 using lupine_host_allocation_map =
@@ -1212,7 +1213,8 @@ static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
       snapshots.push_back({entry.first, entry.second.data_offset,
                            entry.second.user_size, entry.second.device_ptr,
                            entry.second.server_host_ptr, entry.second.managed,
-                           entry.second.device_pointer_exposed});
+                           entry.second.device_pointer_exposed,
+                           !entry.second.tracking_enabled});
     }
   }
   return snapshots;
@@ -3516,6 +3518,15 @@ CUresult lupine_refresh_mapped_host() {
   if (lupine_exposed_or_managed_host_count.load(std::memory_order_acquire) !=
       0) {
     snapshots = lupine_mapped_host_snapshots();
+  }
+  // Untracked memory is read back whole, over any unflushed host writes.
+  if (std::any_of(snapshots.begin(), snapshots.end(),
+                  [](const auto &mapping) { return mapping.untracked; })) {
+    lupine_require_dirty_host_flush();
+    CUresult flushed = lupine_flush_dirty_host_pages_to_server();
+    if (flushed != CUDA_SUCCESS) {
+      return flushed;
+    }
   }
   for (const auto &mapping : snapshots) {
     // Resolved outside lupine_host_allocation_mutex(): the fault handler that
