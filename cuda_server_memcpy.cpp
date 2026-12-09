@@ -506,6 +506,24 @@ static constexpr size_t kLupineDtohPushLimitBytes = 256ull << 20;
 static constexpr size_t kLupineDtohBulkBytes = 8ull << 20;
 // Raw bulk connections cost little to start, so smaller deliveries take them.
 static constexpr size_t kLupineDtohRawBulkBytes = 512ull << 10;
+
+// The client asks for a bulk delivery's bytes, a round trip that inline bytes
+// do not pay. That pays off only past what the session connection carries in a
+// round trip: 4 GB/s for that long, and at most a stock 4 MiB send buffer.
+static size_t lupine_dtoh_raw_bulk_threshold(conn_t *conn) {
+  size_t threshold = kLupineDtohRawBulkBytes;
+#ifdef __linux__
+  struct tcp_info info = {};
+  socklen_t size = sizeof(info);
+  if (getsockopt(conn->connfd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) {
+    threshold = std::clamp<size_t>(size_t{info.tcpi_rtt} * 4000, threshold,
+                                   4ull << 20);
+  }
+#else
+  (void)conn;
+#endif
+  return threshold;
+}
 // Raw bulk connections this client has open.
 static std::atomic<int> lupine_raw_bulk_connections{0};
 
@@ -809,7 +827,7 @@ int handle_lupineDtohPush(conn_t *conn) {
     size_t bytes = delivery.client.bytes();
     bool bulk = bulk_reader != 0 && !lupine_bulk_lost() &&
                 bytes >= (lupine_raw_bulk_connections.load() != 0
-                              ? kLupineDtohRawBulkBytes
+                              ? lupine_dtoh_raw_bulk_threshold(conn)
                               : kLupineDtohBulkBytes) &&
                 delivery.client.height == 1 &&
                 delivery.client.depth == 1;
