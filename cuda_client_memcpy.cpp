@@ -2,9 +2,9 @@
 #include "raw_io.h"
 
 #include <algorithm>
-#include <cerrno>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iterator>
 #include <map>
 #include <memory>
@@ -39,6 +40,7 @@
 #include "codegen/gen_rpc_ids.h"
 #include "cuda_client_memcpy.h"
 #include "device_stdout.h"
+#include "dma_evict.h"
 #include "events.h"
 #include "managed_advice.h"
 
@@ -5266,6 +5268,229 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
 // Copies into pageable client memory, ordered behind hStream's prior work.
 // Chunks are staged in a bounded pool on the server, so a copy of any size
 // costs the same fixed staging there.
+// Page-locked memory shared with a server on this host, which pageable copies
+// pass through as the driver stages them natively. Regions are taken in ring
+// order, and the oldest is reclaimed by synchronizing the stream that read it.
+struct lupine_shared_staging {
+  struct region {
+    size_t offset = 0;
+    size_t bytes = 0;
+    CUstream stream = nullptr;
+    CUcontext context = nullptr;
+    // The stream was destroyed, and its handle may name a new stream.
+    bool whole_context = false;
+    bool done = false;
+  };
+  std::mutex mutex;
+  bool attempted = false;
+  unsigned char *view = nullptr;
+  uintptr_t server = 0;
+  size_t size = 0;
+  std::deque<region> used;
+  size_t head = 0;
+};
+
+static constexpr size_t kLupineSharedStagingBytes = size_t{32} << 20;
+// Larger pageable copies stripe over the bulk connections, whose threads copy
+// in parallel and go faster.
+static constexpr size_t kLupineSharedStagingMaxCopy = size_t{1} << 20;
+
+struct lupine_shared_stagings {
+  std::mutex mutex;
+  std::unordered_map<conn_t *, std::unique_ptr<lupine_shared_staging>> by_conn;
+};
+
+static lupine_shared_stagings &lupine_all_shared_stagings() {
+  static auto *stagings = new lupine_shared_stagings();
+  return *stagings;
+}
+
+static lupine_shared_staging *lupine_shared_staging_for(conn_t *conn) {
+  auto &stagings = lupine_all_shared_stagings();
+  std::lock_guard<std::mutex> lock(stagings.mutex);
+  auto &staging = stagings.by_conn[conn];
+  if (staging == nullptr) {
+    staging = std::make_unique<lupine_shared_staging>();
+  }
+  return staging.get();
+}
+
+extern "C" void lupine_shared_staging_forget_stream(CUstream stream) {
+  auto &stagings = lupine_all_shared_stagings();
+  std::lock_guard<std::mutex> lock(stagings.mutex);
+  for (auto &entry : stagings.by_conn) {
+    std::lock_guard<std::mutex> staging_lock(entry.second->mutex);
+    for (auto &region : entry.second->used) {
+      region.whole_context |= region.stream == stream;
+    }
+  }
+}
+
+static bool lupine_shared_staging_ready_locked(conn_t *conn,
+                                               lupine_shared_staging &staging) {
+  if (staging.view != nullptr || staging.attempted) {
+    return staging.view != nullptr;
+  }
+  staging.attempted = true;
+#if defined(__linux__)
+  if (!lupine_client_transport_shared_host(conn)) {
+    return false;
+  }
+  lupine_route route = lupine_remote_route_for_conn(conn);
+  void *server = nullptr;
+  CUdeviceptr device = 0;
+  if (lupine_remote_cuMemHostAlloc(&server, &device, kLupineSharedStagingBytes,
+                                   CU_MEMHOSTALLOC_PORTABLE,
+                                   route) != CUDA_SUCCESS) {
+    return false;
+  }
+  int fd = lupine_client_transport_shared_host_fd(
+      conn, reinterpret_cast<uintptr_t>(server), kLupineSharedStagingBytes);
+  void *view =
+      fd < 0 ? MAP_FAILED
+             : mmap(nullptr, kLupineSharedStagingBytes, PROT_READ | PROT_WRITE,
+                    MAP_SHARED | MAP_POPULATE, fd, 0);
+  if (fd >= 0) {
+    close(fd);
+  }
+  if (view == MAP_FAILED) {
+    (void)lupine_remote_cuMemFreeHost(server, route);
+    return false;
+  }
+  staging.view = static_cast<unsigned char *>(view);
+  staging.server = reinterpret_cast<uintptr_t>(server);
+  staging.size = kLupineSharedStagingBytes;
+  return true;
+#else
+  (void)conn;
+  return false;
+#endif
+}
+
+// Waits until the stream that read a region has passed it.
+static CUresult
+lupine_shared_staging_reclaim(const lupine_shared_staging::region &region) {
+  // A context that is gone can no longer read the region.
+  if (region.context == nullptr ||
+      cuCtxPushCurrent_v2(region.context) != CUDA_SUCCESS) {
+    return CUDA_SUCCESS;
+  }
+  // The per-thread stream names another stream on this thread.
+  CUresult result =
+      region.whole_context || region.stream == CU_STREAM_PER_THREAD
+          ? cuCtxSynchronize()
+          : cuStreamSynchronize(region.stream);
+  if (result == CUDA_ERROR_INVALID_HANDLE) {
+    result = cuCtxSynchronize();
+  }
+  CUcontext popped = nullptr;
+  (void)cuCtxPopCurrent_v2(&popped);
+  return result;
+}
+
+// Finds `bytes` free in the ring, reclaiming the oldest regions as needed.
+static CUresult
+lupine_shared_staging_room_locked(lupine_shared_staging &staging, size_t bytes,
+                                  size_t *offset) {
+  for (;;) {
+    while (!staging.used.empty() && staging.used.front().done) {
+      staging.used.pop_front();
+    }
+    if (staging.used.empty()) {
+      staging.head = 0;
+      *offset = 0;
+      return CUDA_SUCCESS;
+    }
+    size_t tail = staging.used.front().offset;
+    if (staging.head > tail) {
+      if (bytes <= staging.size - staging.head) {
+        *offset = staging.head;
+        return CUDA_SUCCESS;
+      }
+      if (bytes <= tail) {
+        *offset = 0;
+        return CUDA_SUCCESS;
+      }
+    } else if (staging.head < tail && bytes <= tail - staging.head) {
+      *offset = staging.head;
+      return CUDA_SUCCESS;
+    }
+    lupine_shared_staging::region front = staging.used.front();
+    CUresult result = lupine_shared_staging_reclaim(front);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    // The wait also covered every region queued earlier on the same stream.
+    bool whole = front.whole_context || front.stream == CU_STREAM_PER_THREAD;
+    for (auto &region : staging.used) {
+      region.done |=
+          region.context == front.context &&
+          (whole || (!region.whole_context && region.stream == front.stream));
+    }
+  }
+}
+
+static bool lupine_host_range_tracked(const void *host, size_t bytes) {
+  uintptr_t start = reinterpret_cast<uintptr_t>(host);
+  if (!lupine_range_in_tracked_host_bounds(start, bytes)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  return lupine_host_range_registered_locked(start, bytes);
+}
+
+static bool lupine_shared_staging_fits(size_t bytes) {
+  return bytes != 0 && bytes <= kLupineSharedStagingMaxCopy &&
+         lupine_active_stream_captures.load(std::memory_order_relaxed) == 0;
+}
+
+// A pageable destination on this host: the server copies into shared staging
+// in place, and the bytes are copied out once the stream has run the copy.
+static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
+                               CUdeviceptr srcDevice, size_t bytes,
+                               CUstream stream, CUresult *out) {
+  if (!lupine_shared_staging_fits(bytes) ||
+      lupine_host_range_tracked(dstHost, bytes)) {
+    return false;
+  }
+  lupine_shared_staging *staging = lupine_shared_staging_for(conn);
+  std::lock_guard<std::mutex> lock(staging->mutex);
+  if (!lupine_shared_staging_ready_locked(conn, *staging)) {
+    return false;
+  }
+  size_t offset = 0;
+  *out = lupine_shared_staging_room_locked(*staging, bytes, &offset);
+  if (*out != CUDA_SUCCESS) {
+    return true;
+  }
+  void *client_dst = staging->view + offset;
+  void *server_host = reinterpret_cast<void *>(staging->server + offset);
+  uint8_t refresh = 2;
+  CUresult result = CUDA_SUCCESS;
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, stream) < 0 ||
+      rpc_write(conn, &client_dst, sizeof(client_dst)) < 0 ||
+      rpc_write(conn, &server_host, sizeof(server_host)) < 0 ||
+      rpc_write(conn, &refresh, sizeof(refresh)) < 0 ||
+      rpc_write(conn, &srcDevice, sizeof(srcDevice)) < 0 ||
+      rpc_write(conn, &bytes, sizeof(bytes)) < 0 ||
+      rpc_write(conn, &stream, sizeof(stream)) < 0 || rpc_write_end(conn) < 0 ||
+      lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, stream) < 0 ||
+      rpc_write(conn, &stream, sizeof(stream)) < 0 ||
+      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
+      lupine_read_captured_stdout(conn) < 0 ||
+      rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+    *out = CUDA_ERROR_DEVICE_UNAVAILABLE;
+    return true;
+  }
+  if (result == CUDA_SUCCESS) {
+    memcpy(dstHost, staging->view + offset, bytes);
+  }
+  *out = result;
+  return true;
+}
+
 static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
                                           CUdeviceptr srcDevice,
                                           size_t ByteCount, CUstream hStream) {
@@ -5275,6 +5500,12 @@ static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
   uintptr_t stream_bits = reinterpret_cast<uintptr_t>(hStream);
   bool fetch_sentinel = stream_bits == LUPINE_STREAM_FETCH_READY_BITS ||
                         stream_bits == LUPINE_STREAM_FETCH_SYNC_ALL_BITS;
+  CUresult staged = CUDA_SUCCESS;
+  if (!fetch_sentinel && !lupine_in_host_callback &&
+      lupine_staged_dtoh(conn, dstHost, srcDevice, ByteCount, hStream,
+                         &staged)) {
+    return staged;
+  }
   lupine_bulk_lanes *lanes = !fetch_sentinel && !lupine_in_host_callback
                                  ? lupine_bulk_lanes_for(conn, ByteCount)
                                  : nullptr;
@@ -5581,6 +5812,53 @@ static bool lupine_send_htod_rpc(conn_t *conn, int rpc_op, CUdeviceptr &dst,
                                 rpc_read_end(conn) >= 0);
 }
 
+// A pageable source on this host: its bytes go into shared staging, which the
+// server copies from as its own page-locked memory. The call returns once they
+// are staged, as it does natively.
+static bool lupine_staged_htod(conn_t *conn, int rpc_op, CUdeviceptr dstDevice,
+                               const void *srcHost, size_t bytes,
+                               const CUstream *stream,
+                               const lupine_htod_routing_info &routing,
+                               lupine_htod_wire_state state, CUresult *out) {
+  if (state.pushed_bytes != bytes || !lupine_shared_staging_fits(bytes)) {
+    return false;
+  }
+  lupine_shared_staging *staging = lupine_shared_staging_for(conn);
+  std::lock_guard<std::mutex> lock(staging->mutex);
+  if (!lupine_shared_staging_ready_locked(conn, *staging)) {
+    return false;
+  }
+  state.is_server_authoritative = true;
+  state.pushed_bytes = 0;
+  bool fire_and_forget =
+      routing.dst_allocation_covers && !state.host.dst_tracked_host;
+  size_t offset = 0;
+  *out = lupine_shared_staging_room_locked(*staging, bytes, &offset);
+  if (*out != CUDA_SUCCESS) {
+    return true;
+  }
+  lupine_stream_copy_for_dma(staging->view + offset, srcHost, bytes);
+  state.wire_source = reinterpret_cast<const void *>(staging->server + offset);
+  CUdeviceptr dst = dstDevice;
+  size_t count = bytes;
+  *out = CUDA_SUCCESS;
+  if (!lupine_send_htod_rpc(conn, rpc_op, dst, srcHost, count, stream, state,
+                            fire_and_forget, out)) {
+    *out = CUDA_ERROR_DEVICE_UNAVAILABLE;
+    return true;
+  }
+  // An answered synchronous copy has already run, and a failed one never will.
+  if (*out == CUDA_SUCCESS && (fire_and_forget || stream != nullptr)) {
+    CUcontext context = nullptr;
+    (void)cuCtxGetCurrent(&context);
+    staging->used.push_back({offset, bytes,
+                             stream != nullptr ? *stream : CU_STREAM_LEGACY,
+                             context});
+    staging->head = offset + ((bytes + 255) & ~size_t{255});
+  }
+  return true;
+}
+
 // A synchronous host-to-device copy this client can answer without the
 // server's reply.
 //
@@ -5623,6 +5901,11 @@ extern "C" CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
   conn_t *conn = lupine_route_remote_conn(route);
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
+  if (lupine_staged_htod(conn, RPC_cuMemcpyHtoD_v2, dstDevice, srcHost,
+                         ByteCount, nullptr, routing, state, &return_value)) {
+    return return_value == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
+                                        : return_value;
+  }
   lupine_bulk_lanes *lanes = state.pushed_bytes == ByteCount
                                  ? lupine_bulk_lanes_for(conn, ByteCount)
                                  : nullptr;
@@ -5692,6 +5975,12 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
   }
   lupine_htod_wire_state state =
       lupine_prepare_htod_wire_state(routing, dstDevice, srcHost, ByteCount);
+  CUresult staged = CUDA_SUCCESS;
+  if (lupine_staged_htod(lupine_route_remote_conn(route),
+                         RPC_cuMemcpyHtoDAsync_v2, dstDevice, srcHost,
+                         ByteCount, &hStream, routing, state, &staged)) {
+    return staged;
+  }
   // A pageable source too large to travel inline stripes over raw lanes,
   // ordered on hStream; it waits for its stream either way.
   if (state.pushed_bytes == ByteCount && ByteCount > LUPINE_INLINE_HTOD_BYTES &&
