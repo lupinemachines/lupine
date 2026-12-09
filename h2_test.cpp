@@ -2,6 +2,7 @@
 #include "monitoring.h"
 #include "process_handoff.h"
 #include "rpc.h"
+#include "shm_lanes.h"
 #include "test_platform.h"
 #include "third_party/zstd/lib/common/xxhash.h"
 #include <zstd.h>
@@ -2864,6 +2865,196 @@ void test_rpc_read_uses_w_offset() {
 
 } // namespace
 
+#ifdef __linux__
+void init_shm_pair(h2_pair *pair) {
+  init_pair(pair);
+  int fd = lupine_shm_lanes_server_create(&pair->server);
+  require(fd >= 0 && lupine_shm_lanes_client_attach(
+                         &pair->client, fd, lupine_shm_lanes_region_bytes()),
+          "shared-memory lanes did not attach");
+  close(fd);
+  lupine_shm_lanes_serve(&pair->server);
+}
+
+template <typename T>
+void read_value(conn_t *conn, int32_t lane, T expected, const char *message) {
+  T value{};
+  require(rpc_http2_read_stream(conn, lane, &value, sizeof(value)) == 0 &&
+              value == expected,
+          message);
+}
+
+void read_marker(conn_t *conn, int32_t lane, int kind, uint64_t value,
+                 const char *message) {
+  read_value(conn, lane, 0, message);
+  read_value(conn, lane, kind, message);
+  read_value(conn, lane, value, message);
+}
+
+void read_request(conn_t *conn, int32_t lane, int op, uint64_t ticket,
+                  const std::vector<unsigned char> &payload,
+                  const char *message) {
+  int header[2] = {};
+  require(rpc_http2_read_stream(conn, lane, header, sizeof(header)) == 0 &&
+              header[0] >= 2 && header[1] == op,
+          message);
+  read_value(conn, lane, ticket, message);
+  std::vector<unsigned char> body(payload.size());
+  require(body.empty() || (rpc_http2_read_stream(conn, lane, body.data(),
+                                                 body.size()) == 0 &&
+                           body == payload),
+          message);
+}
+
+// An oversized request stays on its lane: that thread holds its context.
+void test_shm_lane_keeps_large_requests_in_order() {
+  h2_pair pair;
+  init_shm_pair(&pair);
+  std::vector<unsigned char> small(64), big(3 << 20);
+  fill_lcg(small, 3);
+  fill_lcg(big, 4);
+  const std::vector<unsigned char> *payloads[] = {&small, &big, &small};
+  for (int i = 0; i < 3; ++i) {
+    require(rpc_write_start_request(&pair.client, 101 + i) == 0 &&
+                rpc_write(&pair.client, payloads[i]->data(),
+                          payloads[i]->size()) == 0 &&
+                rpc_write_end(&pair.client) > 0 &&
+                lupine_shm_lane_stream(pair.client.write_stream_id),
+            "request did not go on the shared-memory lane");
+  }
+  int32_t lane = rpc_http2_accept_stream(&pair.server);
+  require(lupine_shm_lane_stream(lane), "server was not offered the slot");
+  read_request(&pair.server, lane, 101, 0, small, "first request");
+  read_marker(&pair.server, lane, 0, 1, "second request lost its fence");
+  read_request(&pair.server, lane, 102, 1, big, "request past the ring");
+  read_marker(&pair.server, lane, 0, 2, "last request lost its fence");
+  read_request(&pair.server, lane, 103, 2, small, "last request");
+  // Ending the lane waits for what is still queued.
+  require(rpc_write_start_request(&pair.client, 104) == 0 &&
+              rpc_write(&pair.client, big.data(), big.size()) == 0 &&
+              rpc_write_end(&pair.client) > 0,
+          "queued request failed");
+  // A thread's lane id is its thread id's hash.
+  rpc_write_lane_termination(
+      &pair.client, std::hash<std::thread::id>{}(std::this_thread::get_id()));
+  read_marker(&pair.server, lane, 0, 3, "queued request lost its fence");
+  read_request(&pair.server, lane, 104, 3, big, "lane ended before its bytes");
+  unsigned char byte = 0;
+  require(rpc_http2_read_stream(&pair.server, lane, &byte, 1) ==
+              LUPINE_RPC_HTTP2_STREAM_END,
+          "lane did not end after its queued bytes");
+}
+
+// Bytes cross the ring's end intact, and answers wait for room.
+void test_shm_lane_wraps_and_waits_for_room() {
+  h2_pair pair;
+  init_shm_pair(&pair);
+  int32_t lane = lupine_shm_lane_for(&pair.client, 9);
+  require(lane >= 0 && lupine_shm_lane_for(&pair.client, 9) == lane,
+          "lane did not keep its slot");
+  require(lupine_shm_lane_for(&pair.client, ~uint64_t{0}) < 0,
+          "the host-writes lane must stay on HTTP/2");
+  require(rpc_http2_accept_stream(&pair.server) == lane,
+          "server was not offered the slot");
+  std::vector<unsigned char> sent(3 << 20);
+  fill_lcg(sent, 5);
+  std::thread writer([&] {
+    size_t offset = 0;
+    for (size_t step = 1; offset < sent.size(); step = step * 7 % 65521 + 1) {
+      size_t size = std::min(step, sent.size() - offset);
+      rpc_write_cursor cursor(sent.data() + offset, size);
+      require(rpc_http2_write_stream(&pair.client, lane, &cursor, 1) == 0,
+              "client write failed");
+      offset += size;
+    }
+  });
+  std::vector<unsigned char> received(sent.size() + 4096);
+  size_t offset = 0;
+  while (offset < sent.size()) {
+    size_t size = std::min<size_t>(1000, sent.size() - offset);
+    size_t ahead = std::min<size_t>(4096, sent.size() - offset - size);
+    require(rpc_http2_read_stream(&pair.server, lane, received.data() + offset,
+                                  size, &ahead) == 0,
+            "server read failed");
+    offset += size + ahead;
+  }
+  writer.join();
+  received.resize(sent.size());
+  require(received == sent, "bytes changed crossing the ring");
+
+  std::vector<unsigned char> answer(1 << 20);
+  fill_lcg(answer, 6);
+  std::thread server([&] {
+    rpc_write_cursor cursor(answer.data(), answer.size());
+    require(rpc_http2_write_stream(&pair.server, lane, &cursor, 1) == 0,
+            "server answer larger than the ring failed");
+  });
+  std::vector<unsigned char> got(answer.size());
+  require(rpc_http2_read_stream(&pair.client, lane, got.data(), got.size()) ==
+                  0 &&
+              got == answer,
+          "client read of a large answer failed");
+  server.join();
+}
+
+// An ended lane's slot is reused under a stream id the old one cannot reach.
+void test_shm_lane_end_and_reuse() {
+  h2_pair pair;
+  init_shm_pair(&pair);
+  int32_t lanes[64];
+  for (uint64_t i = 0; i < 64; ++i) {
+    lanes[i] = lupine_shm_lane_for(&pair.client, 100 + i);
+    require(lanes[i] >= 0, "slot open failed");
+  }
+  require(lupine_shm_lane_for(&pair.client, 200) < 0,
+          "a lane past the last slot must use HTTP/2");
+  rpc_write_lane_termination(&pair.client, 100);
+  unsigned char byte = 0;
+  require(rpc_http2_read_stream(&pair.server, lanes[0], &byte, 1) ==
+              LUPINE_RPC_HTTP2_STREAM_END,
+          "server did not see the lane end");
+  require(rpc_http2_end_stream(&pair.server, lanes[0]) == 0 &&
+              rpc_http2_read_stream(&pair.client, lanes[0], &byte, 1) ==
+                  LUPINE_RPC_HTTP2_STREAM_END,
+          "client did not see the answer stream end");
+  require(lupine_shm_lane_for(&pair.client, 200) < 0,
+          "a lane on HTTP/2 moved to a freed slot");
+  int32_t reused = lupine_shm_lane_for(&pair.client, 300);
+  require(reused >= 0 && reused != lanes[0], "slot was not reused");
+  require(rpc_http2_read_stream(&pair.server, lanes[0], &byte, 1) < 0,
+          "a stale stream id still reached its old slot");
+  rpc_write_cursor cursor(&byte, 1);
+  byte = 42;
+  require(rpc_http2_write_stream(&pair.client, reused, &cursor, 1) == 0,
+          "write on the reused slot failed");
+  byte = 0;
+  require(rpc_http2_read_stream(&pair.server, reused, &byte, 1) == 0 &&
+              byte == 42,
+          "reused slot kept the old stream's state");
+}
+
+// A failed transport releases readers blocked on shared memory.
+void test_shm_lane_transport_failure_wakes_readers() {
+  h2_pair pair;
+  init_shm_pair(&pair);
+  int32_t lane = lupine_shm_lane_for(&pair.client, 7);
+  require(rpc_http2_accept_stream(&pair.server) == lane, "slot not offered");
+  std::promise<int> result;
+  std::thread reader([&] {
+    unsigned char byte;
+    result.set_value(rpc_http2_read_stream(&pair.server, lane, &byte, 1));
+  });
+  rpc_shutdown_transport_socket(&pair.client);
+  auto done = result.get_future();
+  require(done.wait_for(std::chrono::seconds(5)) == std::future_status::ready &&
+              done.get() < 0,
+          "reader stayed blocked after the transport failed");
+  reader.join();
+  require(lupine_shm_lane_for(&pair.client, 8) < 0,
+          "a closed region handed out a lane");
+}
+#endif
+
 int main() {
   RUN_CASE(test_writer_poll_learns_short_arrivals());
   RUN_CASE(test_writer_poll_decays_and_recovers());
@@ -2885,6 +3076,12 @@ int main() {
   RUN_CASE(test_async_prefix_allows_overlap_and_joins_holes());
   RUN_CASE(test_async_prefix_end_completes_only_claimed_ticket());
   RUN_CASE(test_async_prefix_connection_wide_marker());
+#ifdef __linux__
+  RUN_CASE(test_shm_lane_keeps_large_requests_in_order());
+  RUN_CASE(test_shm_lane_wraps_and_waits_for_room());
+  RUN_CASE(test_shm_lane_end_and_reuse());
+  RUN_CASE(test_shm_lane_transport_failure_wakes_readers());
+#endif
   RUN_CASE(test_async_prefix_builder_wait_orders_overlap());
   RUN_CASE(test_async_prefix_wait_preserves_flow_control());
   RUN_CASE(test_async_prefix_shutdown_wakes_waiters());

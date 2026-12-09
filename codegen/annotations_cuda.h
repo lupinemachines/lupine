@@ -2165,12 +2165,21 @@ CUresult cuStreamQuery(CUstream hStream);
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
-CUresult cuStreamSynchronize(CUstream hStream);
+CUresult cuStreamSynchronize(CUstream hStream) {
+  // A staged copy just synchronized it, and nothing was sent since.
+  if (!lupine_route_is_local(route) &&
+      lupine_stream_settled(lupine_route_remote_conn(route), hStream))
+    return lupine_sync_mapped_device_to_host();
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  return return_value;
+}
 /**
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
 CUresult cuStreamDestroy_v2(CUstream hStream) {
+  if (!lupine_route_is_local(route))
+    lupine_shared_staging_before_stream_destroy(hStream);
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_stream_owner(hStream);

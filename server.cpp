@@ -34,6 +34,8 @@
 #include "rpc.h"
 #include "rpc_server.h"
 #include "server_api.h"
+#include "shared_host.h"
+#include "shm_lanes.h"
 #ifdef LUPINE_BUILD_CUDA_BACKEND
 #include "checkpoint.h"
 #include "codegen/gen_rpc_ids.h"
@@ -327,6 +329,13 @@ static int lupine_client_handler_exit() {
 }
 
 int client_handler(lupine_socket_t connfd) {
+  std::string shared_host;
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  // A checkpoint would not capture pages the client maps too.
+  if (!lupine_server_checkpoint_provider_loaded()) {
+    shared_host = lupine_shared_host_listen(lupine_child_bulk_token);
+  }
+#endif
   const rpc_http2_server_metadata metadata = {
 #ifdef LUPINE_BACKEND_VERSION
       LUPINE_BACKEND_VERSION,
@@ -335,6 +344,7 @@ int client_handler(lupine_socket_t connfd) {
 #endif
       lupine_child_bulk_token.empty() ? nullptr
                                       : lupine_child_bulk_token.c_str(),
+      shared_host.empty() ? nullptr : shared_host.c_str(),
   };
 
   // Identify the protocol before any RPC state exists: HTTP/2 preface means
@@ -351,6 +361,14 @@ int client_handler(lupine_socket_t connfd) {
 
   conn_t conn = {};
   rpc_conn_init(&conn, connfd, 1);
+  // Published before the handshake, so the client finds it once that is done.
+  if (!shared_host.empty()) {
+    int lanes_fd = lupine_shm_lanes_server_create(&conn);
+    if (lanes_fd >= 0) {
+      lupine_shared_host_publish(LUPINE_SHM_LANES_ADDRESS,
+                                 lupine_shm_lanes_region_bytes(), lanes_fd);
+    }
+  }
   int http2_init_result = rpc_http2_server_init_with_metadata(&conn, &metadata);
   if (http2_init_result < 0) {
     LUPINE_LOG_ERROR("Error initializing HTTP/2 connection.");
@@ -399,6 +417,7 @@ int client_handler(lupine_socket_t connfd) {
   }
 #endif
 
+  lupine_shm_lanes_serve(&conn);
   lupine_serve_lanes(conn);
 
   int checkpoint_result = 0;

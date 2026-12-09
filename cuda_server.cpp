@@ -51,6 +51,7 @@
 #include "monitoring.h"
 #include "rpc.h"
 #include "server_checkpoint.h"
+#include "shared_host.h"
 
 #ifdef _WIN32
 #include <io.h>
@@ -2752,14 +2753,22 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
   // Portable replicas use the original device address. A foreign address must
   // never replace an existing mapping, including another connection's arena.
   conn_t *arena = requested == nullptr && conn->va_size != 0 ? conn : nullptr;
-  int map_flags = MAP_PRIVATE | MAP_ANONYMOUS;
+  // A client on this host maps a fresh allocation's pages as its own view.
+  int shared_fd = arena != nullptr && lupine_shared_host_active()
+                      ? lupine_shared_host_create(storage_size)
+                      : -1;
+  int map_flags = shared_fd >= 0 ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS;
   if (requested != nullptr) {
     map_flags |= MAP_FIXED_NOREPLACE;
   }
-  void *mapping = lupine_server_mmap(arena, requested, storage_size, page_size,
-                                     PROT_READ | PROT_WRITE, map_flags, -1, 0);
+  void *mapping =
+      lupine_server_mmap(arena, requested, storage_size, page_size,
+                         PROT_READ | PROT_WRITE, map_flags, shared_fd, 0);
   uintptr_t address = reinterpret_cast<uintptr_t>(mapping);
   if (mapping == MAP_FAILED) {
+    if (shared_fd >= 0) {
+      close(shared_fd);
+    }
     return CUDA_ERROR_OUT_OF_MEMORY;
   }
   // Older kernels may ignore MAP_FIXED_NOREPLACE and choose another address.
@@ -2787,7 +2796,13 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
       (void)cuMemHostUnregister(mapping);
     }
     munmap(mapping, storage_size);
+    if (shared_fd >= 0) {
+      close(shared_fd);
+    }
     return result == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : result;
+  }
+  if (shared_fd >= 0) {
+    lupine_shared_host_publish(address, storage_size, shared_fd);
   }
   *pointer = mapping;
   *device_pointer = mapped_device_pointer;
@@ -2851,6 +2866,9 @@ lupine_free_server_allocation(uintptr_t address,
     if (result == CUDA_SUCCESS &&
         munmap(reinterpret_cast<void *>(address), allocation.size) != 0) {
       result = CUDA_ERROR_UNKNOWN;
+    }
+    if (result == CUDA_SUCCESS) {
+      lupine_shared_host_forget(address);
     }
 #endif
   } else {

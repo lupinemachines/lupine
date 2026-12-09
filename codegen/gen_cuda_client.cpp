@@ -4088,6 +4088,10 @@ CUresult cuStreamQuery(CUstream hStream) {
 CUresult cuStreamSynchronize(CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
+  // A staged copy just synchronized it, and nothing was sent since.
+  if (!lupine_route_is_local(route) &&
+      lupine_stream_settled(lupine_route_remote_conn(route), hStream))
+    return lupine_sync_mapped_device_to_host();
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -4113,6 +4117,8 @@ CUresult cuStreamSynchronize(CUstream hStream) {
 CUresult cuStreamDestroy_v2(CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
+  if (!lupine_route_is_local(route))
+    lupine_shared_staging_before_stream_destroy(hStream);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(

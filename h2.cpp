@@ -1,6 +1,7 @@
 #include "lupine_log.h"
 #include "process_handoff.h"
 #include "rpc.h"
+#include "shm_lanes.h"
 
 #include <algorithm>
 #include <array>
@@ -204,8 +205,10 @@ struct h2_transport {
   std::string peer_cuda_version;
   std::string peer_bulk_token;
   std::string peer_bulk_raw;
+  std::string peer_shared_host;
   std::string server_version;
   std::string server_bulk_token;
+  std::string server_shared_host;
   std::string workload_id;
   std::string peer_va_base;
   std::string peer_va_size;
@@ -226,6 +229,7 @@ void h2_fail_transport_locked(h2_transport *transport) {
   transport->transport_failed = true;
   if (transport->conn != nullptr) {
     rpc_cancel_async_waits(transport->conn);
+    lupine_shm_lanes_wake(transport->conn);
   }
   for (auto &entry : transport->streams) {
     pthread_cond_broadcast(&entry.second.read_ready);
@@ -550,6 +554,7 @@ constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
 constexpr char kLupineBulkRawHeader[] = "x-lupine-bulk-raw";
+constexpr char kLupineSharedHostHeader[] = "x-lupine-shared-host";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
 constexpr char kContentEncodingHeader[] = "content-encoding";
@@ -593,7 +598,7 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   } else if (status == 409) {
     status_text = "409";
   }
-  std::array<nghttp2_nv, 10> headers;
+  std::array<nghttp2_nv, 11> headers;
   size_t count = 0;
   headers[count++] = h2_nv(":status", status_text);
   if (!end_stream && transport->send_encoding == h2_encoding::zstd) {
@@ -607,6 +612,10 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
     headers[count++] =
         h2_nv(kLupineBulkTokenHeader, transport->server_bulk_token.c_str());
     headers[count++] = h2_nv(kLupineBulkRawHeader, "1");
+  }
+  if (!transport->server_shared_host.empty()) {
+    headers[count++] =
+        h2_nv(kLupineSharedHostHeader, transport->server_shared_host.c_str());
   }
   // State the window on every response, probe included: the client has to know
   // it before it reserves anything, and no single constant fits both platforms.
@@ -862,6 +871,7 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
                   {{kLupineCudaVersionHeader, &transport->peer_cuda_version},
                    {kLupineBulkTokenHeader, &transport->peer_bulk_token},
                    {kLupineBulkRawHeader, &transport->peer_bulk_raw},
+                   {kLupineSharedHostHeader, &transport->peer_shared_host},
                    {kLupineVaWindowBaseHeader, &transport->peer_window_base},
                    {kLupineVaWindowSizeHeader, &transport->peer_window_size},
                    {kLupineVaBaseHeader, &transport->peer_va_base},
@@ -1453,6 +1463,7 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   transport->peer_cuda_version.clear();
   transport->peer_bulk_token.clear();
   transport->peer_bulk_raw.clear();
+  transport->peer_shared_host.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
   transport->peer_window_base.clear();
@@ -1523,6 +1534,9 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   }
   if (metadata != nullptr && metadata->bulk_token != nullptr) {
     transport->server_bulk_token = metadata->bulk_token;
+  }
+  if (metadata != nullptr && metadata->shared_host != nullptr) {
+    transport->server_shared_host = metadata->shared_host;
   }
 
   auto fail = [transport] {
@@ -1626,6 +1640,9 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
 
 int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
                           size_t size, size_t *ahead) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_read(conn, stream_id, data, size, ahead);
+  }
   auto *transport = static_cast<h2_transport *>(conn->http2);
   auto *out = static_cast<unsigned char *>(data);
   size_t copied = 0;
@@ -1744,6 +1761,9 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
 
 int rpc_http2_write_stream(conn_t *conn, int32_t stream_id,
                            rpc_write_cursor *cursors, size_t count) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_write(conn, stream_id, cursors, count);
+  }
   auto *transport = static_cast<h2_transport *>(conn->http2);
   if (std::all_of(cursors, cursors + count, [](const rpc_write_cursor &cursor) {
         return !cursor.pending();
@@ -1789,6 +1809,10 @@ int32_t rpc_http2_dispatch_stream(conn_t *conn) {
 }
 
 int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id) {
+  int32_t slot = lupine_shm_lane_for(conn, lane_id);
+  if (slot >= 0) {
+    return slot;
+  }
   if (conn == nullptr || conn->http2 == nullptr) {
     return -1;
   }
@@ -1849,6 +1873,9 @@ int h2_end_stream_locked(h2_transport *transport, int32_t stream_id) {
 } // namespace
 
 int rpc_http2_end_stream(conn_t *conn, int32_t stream_id) {
+  if (lupine_shm_lane_stream(stream_id)) {
+    return lupine_shm_lane_end(conn, stream_id);
+  }
   if (conn == nullptr || conn->http2 == nullptr || stream_id < 0) {
     return -1;
   }
@@ -1863,6 +1890,7 @@ int rpc_write_lane_termination(conn_t *conn, uint64_t lane_id) {
   if (conn == nullptr || conn->closed || conn->http2 == nullptr) {
     return -1;
   }
+  lupine_shm_lane_terminate(conn, lane_id);
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&transport->session_mutex);
   auto lane = transport->local_lanes.find(lane_id);
@@ -1893,6 +1921,17 @@ int32_t rpc_http2_accept_stream(conn_t *conn) {
   }
   pthread_mutex_unlock(&transport->session_mutex);
   return stream_id;
+}
+
+void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  transport->incoming_streams.push_back(stream_id);
+  pthread_cond_broadcast(&transport->control_progress);
+  pthread_mutex_unlock(&transport->session_mutex);
 }
 
 const char *rpc_http2_workload_id(conn_t *conn) {
@@ -2068,6 +2107,19 @@ const char *rpc_http2_peer_bulk_token(conn_t *conn) {
                           : transport->peer_bulk_token.c_str();
   pthread_mutex_unlock(&transport->session_mutex);
   return token;
+}
+
+const char *rpc_http2_peer_shared_host(conn_t *conn) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return nullptr;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  const char *name = transport->peer_shared_host.empty()
+                         ? nullptr
+                         : transport->peer_shared_host.c_str();
+  pthread_mutex_unlock(&transport->session_mutex);
+  return name;
 }
 
 bool rpc_http2_peer_bulk_raw(conn_t *conn) {

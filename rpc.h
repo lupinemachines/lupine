@@ -249,6 +249,8 @@ struct conn_t : rpc_write_builder {
   int logical_index;
   int closed;
   void *http2;
+  // Lanes carried in memory shared with a peer on the same host, if any.
+  void *shm_lanes;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;
@@ -333,6 +335,8 @@ extern int rpc_read_end(conn_t *conn);
 
 // Sends the request being built and waits for its answer.
 extern int rpc_wait_for_response(conn_t *conn);
+// The id of the last request started on the connection.
+extern int rpc_last_request_id(conn_t *conn);
 // Marks the request being built as one whose answer the caller reads itself,
 // after rpc_write_end, with rpc_read_start.
 extern void rpc_expect_answer(conn_t *conn);
@@ -466,6 +470,8 @@ extern int32_t rpc_http2_dispatch_stream(conn_t *conn);
 extern int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id);
 extern int rpc_http2_end_stream(conn_t *conn, int32_t stream_id);
 extern int32_t rpc_http2_accept_stream(conn_t *conn);
+// Server: hands rpc_http2_accept_stream a lane that arrived outside HTTP/2.
+extern void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id);
 extern int rpc_http2_client_init(conn_t *conn);
 // Sends another arena preflight on the existing HTTP/2 connection and waits
 // for its result.
@@ -484,6 +490,8 @@ extern void rpc_http2_destroy(conn_t *conn);
 struct rpc_http2_server_metadata {
   const char *backend_version = nullptr;
   const char *bulk_token = nullptr;
+  // The socket a client on this host fetches shared page-locked memory from.
+  const char *shared_host = nullptr;
 };
 // The server routes extra TCP connections that open with the bulk preamble
 // into the session named by the token it handed out in its handshake response.
@@ -537,6 +545,9 @@ extern const char *rpc_http2_client_probe(conn_t *conn);
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
 // Whether the server accepts raw bulk connections.
 extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
+// The server's shared-host socket name, or nullptr. Valid until
+// rpc_http2_destroy().
+extern const char *rpc_http2_peer_shared_host(conn_t *conn);
 // The arena window the peer stated it can host. False when it stated none.
 extern bool rpc_http2_peer_va_window(conn_t *conn, lupine_va_window *window);
 // Returns -1 on failure, 0 for an RPC connection, and a positive value when

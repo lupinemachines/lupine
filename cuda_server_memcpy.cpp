@@ -8,6 +8,7 @@
 #include "cuda_compat.h"
 #include "cuda_server.h"
 #include "cuda_server_memcpy.h"
+#include "dma_evict.h"
 #include "ops/smemcpy_module.h"
 #include "raw_io.h"
 #include "rpc.h"
@@ -32,11 +33,6 @@
 #include <utility>
 #include <vector>
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-#include <cpuid.h>
-#include <immintrin.h>
-#endif
-
 #ifndef _WIN32
 #include <cerrno>
 #include <netinet/in.h>
@@ -46,37 +42,6 @@
 #endif
 
 #include "lupine_log.h"
-
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("clflushopt"))) static void
-lupine_clflushopt(unsigned char *data, size_t size) {
-  for (size_t i = 0; i < size; i += 64) {
-    _mm_clflushopt(data + i);
-  }
-  _mm_sfence();
-}
-#endif
-
-// Staging this thread just received into or sent from is left in its core's
-// private cache, where the GPU's DMA reaches it line by line several times
-// slower than in memory; evicting it here, in parallel across connections,
-// costs less than that.
-static void lupine_evict_for_dma(const void *data, size_t size) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  static const bool supported = [] {
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) != 0 &&
-           (ebx & (1u << 23)) != 0;
-  }();
-  if (supported && size != 0) {
-    auto start = reinterpret_cast<uintptr_t>(data) & ~uintptr_t{63};
-    lupine_clflushopt(reinterpret_cast<unsigned char *>(start),
-                      size + (reinterpret_cast<uintptr_t>(data) - start));
-  }
-#else
-  (void)data, (void)size;
-#endif
-}
 
 extern "C" CUresult CUDAAPI cuCtxCreate_v2(CUcontext *context,
                                            unsigned int flags, CUdevice device);
@@ -4545,6 +4510,12 @@ int handle_cuMemcpyDtoHAsync_v2(conn_t *conn) {
   // server's copy and telling the client to mark `dstHost` stale; other
   // page-locked memory pushes to its writable alias, updating `server_host` on
   // the stream when device code can read it.
+  // Memory shared with the client sets 2 and needs nothing delivered.
+  if (refresh == 2 && server_host != nullptr) {
+    lupine_keep_async_error(
+        conn, cuMemcpyDtoHAsync_v2(server_host, srcDevice, byteCount, stream));
+    return 0;
+  }
   // A large copy leaves in pieces, so pooled staging carries it and the push
   // of one piece overlaps the copy of the next.
   size_t piece = refresh != 0 ? byteCount : kLupineDtohPieceBytes;
