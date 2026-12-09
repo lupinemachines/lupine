@@ -989,6 +989,11 @@ lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
 int lupine_client_transport_open(const lupine_client_transport_config &config,
                                  const char *servers) {
   auto &state = transport();
+  // Every call checks this; once open, the mutex would only confirm it.
+  if (state.count.load(std::memory_order_acquire) != 0 &&
+      !state.shutting_down.load(std::memory_order_acquire)) {
+    return 0;
+  }
   if (pthread_mutex_lock(&state.mutex) != 0) {
     return -1;
   }
