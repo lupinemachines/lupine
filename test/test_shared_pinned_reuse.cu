@@ -90,6 +90,9 @@ void read_after_dtoh(size_t bytes, unsigned int seed, cudaStream_t stream) {
     fill(pattern.data(), bytes, seed + way);
     check(cudaMemcpy(device, pattern.data(), bytes, cudaMemcpyHostToDevice),
           "cudaMemcpy host to device");
+    // A copy from pageable memory may return before it lands, and a
+    // non-blocking stream does not wait for it.
+    check(cudaDeviceSynchronize(), "cudaDeviceSynchronize");
     std::memset(host, 0, bytes);
     if (way == 0) {
       check(cudaMemcpy(host, device, bytes, cudaMemcpyDeviceToHost),
