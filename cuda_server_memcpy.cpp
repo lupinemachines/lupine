@@ -33,6 +33,10 @@
 
 #ifndef _WIN32
 #include <cerrno>
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#include <immintrin.h>
+#endif
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -3172,6 +3176,33 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
              staging.received == bytes;
     });
   }
+  // Without an answer to hold back, copies still running keep their buffers
+  // until a host function behind them hands the buffers back.
+  if (!queued.empty() && (flags & LUPINE_BULK_UNANSWERED) != 0) {
+    auto *held = new std::vector<lupine_dtoh_staging>();
+    for (auto &entry : queued) {
+      held->push_back(entry.first.buffer);
+      events.push_back(entry.second);
+    }
+    lock.unlock();
+    CUresult launched = cuLaunchHostFunc(
+        stream,
+        [](void *opaque) {
+          auto *buffers = static_cast<std::vector<lupine_dtoh_staging> *>(opaque);
+          for (const lupine_dtoh_staging &buffer : *buffers) {
+            lupine_give_back_dtoh_staging(buffer);
+          }
+          delete buffers;
+        },
+        held);
+    lock.lock();
+    if (launched == CUDA_SUCCESS) {
+      queued.clear();
+    } else {
+      delete held;
+      events.resize(events.size() - queued.size());
+    }
+  }
   while (!queued.empty()) {
     CUevent oldest = queued.front().second;
     lock.unlock();
@@ -3410,6 +3441,48 @@ static int lupine_raw_recv(int fd, void *data, size_t size) {
   return 0;
 }
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("clwb"))) static void lupine_clwb(unsigned char *data,
+                                                         size_t size) {
+  for (size_t i = 0; i < size; i += 64) {
+    _mm_clwb(data + i);
+  }
+  _mm_sfence();
+}
+
+__attribute__((target("clflushopt"))) static void
+lupine_clflushopt(unsigned char *data, size_t size) {
+  for (size_t i = 0; i < size; i += 64) {
+    _mm_clflushopt(data + i);
+  }
+  _mm_sfence();
+}
+#endif
+
+// A received chunk sits dirty in this core's private cache, where the GPU's
+// DMA reads it line by line from another core several times slower than from
+// memory; writing it back here, in parallel across connections, costs less.
+static void lupine_write_back_for_dma(unsigned char *data, size_t size) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const int kind = [] {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0) {
+      return 0;
+    }
+    return (ebx & (1u << 24)) != 0 ? 2 : (ebx & (1u << 23)) != 0 ? 1 : 0;
+  }();
+  auto start = reinterpret_cast<uintptr_t>(data) & ~uintptr_t{63};
+  size += reinterpret_cast<uintptr_t>(data) - start;
+  if (kind == 2) {
+    lupine_clwb(reinterpret_cast<unsigned char *>(start), size);
+  } else if (kind == 1) {
+    lupine_clflushopt(reinterpret_cast<unsigned char *>(start), size);
+  }
+#else
+  (void)data, (void)size;
+#endif
+}
+
 static int lupine_raw_drain(int fd, size_t size) {
   unsigned char scratch[64 * 1024];
   while (size != 0) {
@@ -3462,9 +3535,14 @@ void lupine_server_serve_raw_bulk(int fd) {
       result = lupine_land_bulk_chunk(
           header.copy_id, header.offset, header.bytes,
           [fd](unsigned char *destination, size_t size) {
-            return destination != nullptr
-                       ? lupine_raw_recv(fd, destination, size)
-                       : lupine_raw_drain(fd, size);
+            if (destination == nullptr) {
+              return lupine_raw_drain(fd, size);
+            }
+            if (lupine_raw_recv(fd, destination, size) < 0) {
+              return -1;
+            }
+            lupine_write_back_for_dma(destination, size);
+            return 0;
           });
     } else if (header.op == LUPINE_RAW_BULK_READ) {
       result = lupine_serve_bulk_read(
