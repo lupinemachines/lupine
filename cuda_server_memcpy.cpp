@@ -534,6 +534,10 @@ struct lupine_dtoh_push {
   std::deque<lupine_dtoh_delivery> queue;
   size_t reserved_bytes = 0;
   bool sending = false;
+  // Bulk deliveries whose header is sent and whose readers are not done.
+  size_t bulk_outstanding = 0;
+  // Set when the push lane is gone: no reader comes for what it published.
+  bool stopped = false;
   std::atomic<uint64_t> queued{0};
   std::atomic<uint64_t> assigned{0};
   std::atomic<bool> graph_dtoh{false};
@@ -790,8 +794,9 @@ static void CUDA_CB lupine_dtoh_push_callback(void *opaque) {
   }
 }
 
-static void lupine_serve_host_bulk_read(conn_t *conn, uint64_t copy_id,
-                                        const void *host, size_t bytes);
+static void lupine_publish_push_bulk(lupine_dtoh_push *push, uint64_t copy_id,
+                                     const lupine_dtoh_delivery &delivery);
+static void lupine_retire_push_bulk_all(lupine_dtoh_push *push);
 static void lupine_open_push_bulk();
 static void lupine_close_push_bulk();
 static bool lupine_bulk_lost();
@@ -843,18 +848,31 @@ int handle_lupineDtohPush(conn_t *conn) {
         rpc_write_cursor(&delivery.client, sizeof(delivery.client)),
         rpc_write_cursor(delivery.bytes.host,
                          bulk || delivery.invalidate ? 0 : bytes)};
+    // A bulk delivery is ready for its readers before its header leaves. The
+    // worker goes on to the next one without waiting for them, so the client
+    // asks for both with no round trip between, and the last reader releases
+    // the staging.
+    if (bulk) {
+      {
+        std::lock_guard<std::mutex> guard(push->mutex);
+        ++push->bulk_outstanding;
+      }
+      lupine_publish_push_bulk(push, copy_id, delivery);
+    }
     int sent =
         rpc_http2_write_stream(conn, stream_id, cursors, std::size(cursors));
-    if (sent == 0 && bulk) {
-      lupine_serve_host_bulk_read(conn, copy_id, delivery.bytes.host, bytes);
-    } else if (sent == 0 && !delivery.invalidate &&
-               delivery.bytes.buffer_id != 0) {
-      lupine_evict_for_dma(delivery.bytes.host, bytes);
+    if (!bulk) {
+      if (sent == 0 && !delivery.invalidate &&
+          delivery.bytes.buffer_id != 0) {
+        lupine_evict_for_dma(delivery.bytes.host, bytes);
+      }
+      lupine_give_back_dtoh_staging(delivery.bytes);
     }
-    lupine_give_back_dtoh_staging(delivery.bytes);
     lock.lock();
     push->sending = false;
-    push->reserved_bytes -= delivery.reserved;
+    if (!bulk) {
+      push->reserved_bytes -= delivery.reserved;
+    }
     push->changed.notify_all();
     if (sent < 0) {
       break;
@@ -868,6 +886,7 @@ int handle_lupineDtohPush(conn_t *conn) {
   push->queue.clear();
   push->changed.notify_all();
   lock.unlock();
+  lupine_retire_push_bulk_all(push);
   if (bulk_reader != 0) {
     lupine_close_push_bulk();
   }
@@ -936,7 +955,8 @@ void lupine_dtoh_drain(conn_t *conn) {
   lupine_dtoh_push *push = lupine_dtoh_push_for(conn);
   std::unique_lock<std::mutex> lock(push->mutex);
   push->changed.wait(lock, [&] {
-    return conn->closed || (push->queue.empty() && !push->sending);
+    return conn->closed || (push->queue.empty() && !push->sending &&
+                            push->bulk_outstanding == 0);
   });
 }
 
@@ -3467,11 +3487,52 @@ struct lupine_bulk_read {
   unsigned int arrived = 0;
   unsigned int finished = 0;
   CUresult result = CUDA_SUCCESS;
+  // A pushed delivery's push lane, and the staging it releases when retired.
+  lupine_dtoh_push *owner = nullptr;
+  lupine_dtoh_staging staging;
+  size_t reserved = 0;
+};
+
+struct lupine_push_bulk_release {
+  lupine_dtoh_push *owner = nullptr;
+  lupine_dtoh_staging staging;
+  size_t reserved = 0;
 };
 
 static std::unordered_map<uint64_t, lupine_bulk_read> lupine_bulk_reads;
 static uint64_t lupine_retired_push_bulk_number = 0;
 static bool lupine_push_bulk_closed = false;
+
+// Under lupine_bulk_staging_mutex. A pushed delivery is done once every reader
+// that came has finished and at least one did, or no reader will come; a
+// reader arriving later finds it retired. Hands back what to release.
+static bool lupine_retire_push_bulk_locked(uint64_t copy_id,
+                                           lupine_push_bulk_release *release) {
+  constexpr uint64_t kPushBulkBit = uint64_t{1} << 62;
+  auto it = lupine_bulk_reads.find(copy_id);
+  if (it == lupine_bulk_reads.end()) {
+    return false;
+  }
+  const lupine_bulk_read &read = it->second;
+  if (read.owner == nullptr || !read.ready || read.finished != read.arrived ||
+      (read.finished == 0 && !read.owner->stopped &&
+       !lupine_bulk_connection_lost)) {
+    return false;
+  }
+  *release = {read.owner, read.staging, read.reserved};
+  lupine_retired_push_bulk_number =
+      std::max(lupine_retired_push_bulk_number, copy_id & ~kPushBulkBit);
+  lupine_bulk_reads.erase(it);
+  return true;
+}
+
+static void lupine_release_push_bulk(const lupine_push_bulk_release &release) {
+  lupine_give_back_dtoh_staging(release.staging);
+  std::lock_guard<std::mutex> lock(release.owner->mutex);
+  release.owner->reserved_bytes -= release.reserved;
+  --release.owner->bulk_outstanding;
+  release.owner->changed.notify_all();
+}
 
 static int lupine_write_bulk_read_frame(conn_t *conn, int request_id,
                                         uint64_t offset, const void *data,
@@ -3611,7 +3672,12 @@ static int lupine_serve_bulk_read(conn_t *conn, uint64_t copy_id,
   }
   ++read.finished;
   lupine_bulk_staging_progress.notify_all();
+  lupine_push_bulk_release release;
+  bool retired = push_bulk && lupine_retire_push_bulk_locked(copy_id, &release);
   lock.unlock();
+  if (retired) {
+    lupine_release_push_bulk(release);
+  }
   for (slot &s : slots) {
     if (s.copied != nullptr) {
       (void)cuEventDestroy_v2(s.copied);
@@ -3742,28 +3808,53 @@ void lupine_server_serve_raw_bulk(int fd) {
 }
 #endif
 
-// The push lane hands a large delivery's bytes to the client's bulk reader.
-// It gives up when the session or a bulk connection goes, once a reader that
-// already started is done with the bytes.
-static void lupine_serve_host_bulk_read(conn_t *conn, uint64_t copy_id,
-                                        const void *host, size_t bytes) {
-  constexpr uint64_t kPushBulkBit = uint64_t{1} << 62;
-  std::unique_lock<std::mutex> lock(lupine_bulk_staging_mutex);
+// Hands a large delivery's staged bytes to the client's bulk readers, which
+// may already be waiting for them.
+static void lupine_publish_push_bulk(lupine_dtoh_push *push, uint64_t copy_id,
+                                     const lupine_dtoh_delivery &delivery) {
+  std::lock_guard<std::mutex> lock(lupine_bulk_staging_mutex);
   lupine_bulk_read &read = lupine_bulk_reads[copy_id];
   read.ready = true;
-  read.host = static_cast<const unsigned char *>(host);
-  read.total = bytes;
+  read.host = static_cast<const unsigned char *>(delivery.bytes.host);
+  read.total = delivery.client.bytes();
+  read.owner = push;
+  read.staging = delivery.bytes;
+  read.reserved = delivery.reserved;
   lupine_bulk_staging_progress.notify_all();
-  // Every reader that came has finished; one coming later finds the copy
-  // retired.
-  lupine_bulk_staging_progress.wait(lock, [&] {
-    return (read.finished != 0 || conn->closed ||
-            lupine_bulk_connection_lost) &&
-           read.finished == read.arrived;
-  });
-  lupine_retired_push_bulk_number =
-      std::max(lupine_retired_push_bulk_number, copy_id & ~kPushBulkBit);
-  lupine_bulk_reads.erase(copy_id);
+}
+
+// Once the push lane is gone: waits for readers still sending a published
+// delivery, and retires the ones no reader will come for.
+static void lupine_retire_push_bulk_all(lupine_dtoh_push *push) {
+  std::unique_lock<std::mutex> lock(lupine_bulk_staging_mutex);
+  push->stopped = true;
+  for (;;) {
+    std::vector<uint64_t> owned;
+    for (const auto &entry : lupine_bulk_reads) {
+      if (entry.second.owner == push) {
+        owned.push_back(entry.first);
+      }
+    }
+    if (owned.empty()) {
+      return;
+    }
+    std::vector<lupine_push_bulk_release> releases;
+    for (uint64_t copy_id : owned) {
+      lupine_push_bulk_release release;
+      if (lupine_retire_push_bulk_locked(copy_id, &release)) {
+        releases.push_back(release);
+      }
+    }
+    if (releases.empty()) {
+      lupine_bulk_staging_progress.wait(lock);
+      continue;
+    }
+    lock.unlock();
+    for (const auto &release : releases) {
+      lupine_release_push_bulk(release);
+    }
+    lock.lock();
+  }
 }
 
 static void lupine_open_push_bulk() {

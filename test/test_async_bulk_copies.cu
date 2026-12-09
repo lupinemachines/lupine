@@ -4,8 +4,9 @@
 // server pulls in pipelined fragments, page-locked destinations delivered in
 // pieces, pageable sources on a created stream, a page-locked buffer that a
 // device-to-host copy fills right before a host-to-device copy reads it on the
-// same stream, and copies into page-locked memory whose device pointer has been
-// handed out. This file is auto-discovered by test/run_custom_tests.sh.
+// same stream, copies queued back to back into one page-locked buffer, and
+// copies into page-locked memory whose device pointer has been handed out.
+// This file is auto-discovered by test/run_custom_tests.sh.
 
 #include <cstdio>
 #include <cstring>
@@ -128,6 +129,48 @@ bool pinned_relay(CUstream stream, size_t bytes, unsigned int seed) {
   return ok;
 }
 
+// Device-to-host copies queued back to back into one page-locked buffer, large
+// and small, overlapping: each overwrites what the earlier ones wrote, though
+// the large ones may still be landing when the next is queued.
+bool pinned_overwrite_order(CUstream stream, size_t bytes, unsigned int seed) {
+  CUdeviceptr first = 0;
+  CUdeviceptr second = 0;
+  void *host = nullptr;
+  std::vector<unsigned char> a(bytes);
+  std::vector<unsigned char> b(bytes);
+  fill(a.data(), bytes, seed);
+  fill(b.data(), bytes, seed + 1);
+  size_t middle = bytes / 3;
+  size_t small = 4096;
+  bool ok = check(cuMemAlloc(&first, bytes), "cuMemAlloc") &&
+            check(cuMemAlloc(&second, bytes), "cuMemAlloc") &&
+            check(cuMemAllocHost(&host, bytes), "cuMemAllocHost") &&
+            check(cuMemcpyHtoD(first, a.data(), bytes), "cuMemcpyHtoD") &&
+            check(cuMemcpyHtoD(second, b.data(), bytes), "cuMemcpyHtoD");
+  if (ok) {
+    auto *out = static_cast<unsigned char *>(host);
+    std::memset(out, 0, bytes);
+    ok = check(cuMemcpyDtoHAsync(out, first, bytes, stream),
+               "cuMemcpyDtoHAsync") &&
+         check(cuMemcpyDtoHAsync(out + middle, second + middle,
+                                 bytes - middle, stream),
+               "cuMemcpyDtoHAsync") &&
+         check(cuMemcpyDtoHAsync(out, second, small, stream),
+               "cuMemcpyDtoHAsync") &&
+         check(cuMemcpyDtoHAsync(out + middle, first + middle,
+                                 bytes - middle, stream),
+               "cuMemcpyDtoHAsync") &&
+         check(cuStreamSynchronize(stream), "cuStreamSynchronize");
+    std::vector<unsigned char> expected = a;
+    std::memcpy(expected.data(), b.data(), small);
+    ok = ok && same(expected.data(), out, bytes, "page-locked overwrite order");
+  }
+  (void)cuMemFreeHost(host);
+  (void)cuMemFree(second);
+  (void)cuMemFree(first);
+  return ok;
+}
+
 // Handing out the device pointer makes the client read the memory back from
 // the server, so the copy delivers no bytes.
 bool mapped_destination(CUstream stream, size_t bytes, unsigned int seed) {
@@ -186,6 +229,7 @@ int main() {
       if (!pinned_round_trip(on, bytes, seed++) ||
           !pageable_round_trip(on, bytes, seed++) ||
           !pinned_relay(on, bytes, seed++) ||
+          !pinned_overwrite_order(on, bytes, seed += 2) ||
           !mapped_destination(on, bytes, seed++)) {
         std::fprintf(stderr, "failed at %zu bytes\n", bytes);
         return 1;
