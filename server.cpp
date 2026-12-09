@@ -42,7 +42,6 @@
 #endif
 
 #define DEFAULT_PORT 14833
-#define MAX_CLIENTS 10
 #define MAX_LANES 256
 
 // Empty where bulk connections are unsupported, so no token is handed out.
@@ -297,6 +296,15 @@ static void lupine_serve_bulk_connection(int fd,
     }
     consumed += static_cast<size_t>(n);
   }
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  if (memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+             LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
+    lupine_server_serve_raw_bulk(fd);
+    lupine_server_bulk_connection_lost();
+    close(fd);
+    return;
+  }
+#endif
   conn_t conn = {};
   rpc_conn_init(&conn, fd, 1);
   if (rpc_http2_server_init_with_metadata(&conn, &metadata) == 0) {
@@ -525,7 +533,8 @@ int lupine_server_main() {
     exit(EXIT_FAILURE);
   }
 
-  if (listen(sockfd, MAX_CLIENTS) != 0) {
+  // A client dials all of its bulk connections at once.
+  if (listen(sockfd, SOMAXCONN) != 0) {
     LUPINE_LOG_ERROR("Listen failed.");
     exit(EXIT_FAILURE);
   }
@@ -665,8 +674,10 @@ int lupine_server_main() {
       return true;
     }
     if (n == static_cast<ssize_t>(sizeof(preamble)) &&
-        memcmp(preamble, LUPINE_BULK_PREAMBLE_MAGIC,
-               LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
+        (memcmp(preamble, LUPINE_BULK_PREAMBLE_MAGIC,
+                LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0 ||
+         memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+                LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0)) {
       for (const auto &route : bulk_routes) {
         if (memcmp(preamble + LUPINE_BULK_PREAMBLE_MAGIC_BYTES,
                    route.token.data(), route.token.size()) == 0) {

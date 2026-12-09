@@ -7441,6 +7441,43 @@ void *rpc_client_dispatch_thread(void *arg) {
       LUPINE_LOG_ERROR("Received unsupported log callback request.");
       break;
 #endif
+    } else if (op == LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK) {
+      const void *data = nullptr;
+      size_t logical_offset = 0;
+      size_t bytes = 0;
+      uint64_t copy_id = 0;
+      if (lupine_read_dtoh_watermark(conn) < 0 ||
+          rpc_read(conn, &data, sizeof(data)) < 0 ||
+          rpc_read(conn, &logical_offset, sizeof(logical_offset)) < 0 ||
+          rpc_read(conn, &bytes, sizeof(bytes)) < 0 ||
+          rpc_read(conn, &copy_id, sizeof(copy_id)) < 0) {
+        LUPINE_LOG_ERROR("Failed to read host-memory side-effect request.");
+        goto close_connection;
+      }
+      int request_id = rpc_read_end(conn);
+      if (request_id < 0) {
+        LUPINE_LOG_ERROR("Invalid host-memory side-effect request.");
+        break;
+      }
+      // 0 sends the server to the plain read: device memory, which it
+      // proxies, or bulk connections another copy holds.
+      uint8_t pushed = 0;
+      if (!lupine_side_effect_source_is_device(data)) {
+        lupine_in_host_callback = true;
+        const auto *source = static_cast<const unsigned char *>(
+            lupine_mapped_host_read_source(data, logical_offset + bytes));
+        lupine_in_host_callback = false;
+        pushed = lupine_try_raw_bulk_push(conn, copy_id, source + logical_offset,
+                                          bytes)
+                     ? 1
+                     : 0;
+      }
+      if (rpc_write_start_response(conn, request_id) < 0 ||
+          rpc_write(conn, &pushed, sizeof(pushed)) < 0 ||
+          rpc_write_end(conn) < 0) {
+        LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
+        break;
+      }
     } else if (op == LUPINE_SIDE_EFFECT_READ_HOST_MEMORY) {
       struct host_read {
         const unsigned char *source = nullptr;

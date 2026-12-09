@@ -9,6 +9,8 @@ void lupine_server_cleanup_identity_allocations(conn_t *conn);
 // Fails every copy still waiting for chunks: a lost bulk connection can never
 // deliver them.
 void lupine_server_bulk_connection_lost();
+// Serves a raw bulk connection (LUPINE_BULK_RAW_PREAMBLE_MAGIC) until it ends.
+void lupine_server_serve_raw_bulk(int fd);
 // Waits until the device-to-host deliveries already numbered have been sent,
 // so a handoff does not park them.
 void lupine_dtoh_drain(conn_t *conn);
