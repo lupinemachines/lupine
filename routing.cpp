@@ -689,6 +689,7 @@ extern "C" int lupine_rpc_request_on_each(conn_t *conn,
 
 extern "C" void lupine_forget_stream_owner(CUstream stream) {
   lupine_retire_stale_fetch_stream(stream);
+  lupine_shared_staging_forget_stream(stream);
   conn_t *conn = lupine_route_remote_conn(lupine_route_for_stream(stream));
   uintptr_t key = reinterpret_cast<uintptr_t>(stream);
   // A destroyed stream's scope only matters while the legacy stream still
