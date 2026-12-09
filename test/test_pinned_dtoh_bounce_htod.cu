@@ -39,6 +39,9 @@ static int bounce(cudaStream_t stream, unsigned int *host, size_t count,
   CHECK(cudaMalloc(&a, bytes));
   CHECK(cudaMalloc(&b, bytes));
   CHECK(cudaMemcpy(a, expected.data(), bytes, cudaMemcpyHostToDevice));
+  // A copy from pageable memory may return before it lands, and `stream` does
+  // not wait for it.
+  CHECK(cudaDeviceSynchronize());
   CHECK(cudaMemsetAsync(b, 0, bytes, stream));
   std::memset(host, 0, bytes);
 
@@ -84,6 +87,7 @@ static int bounce_graph(cudaStream_t stream, unsigned int *host, size_t count,
       expected[i] = round * 0x9e3779b1u + static_cast<unsigned int>(i);
     }
     CHECK(cudaMemcpy(a, expected.data(), bytes, cudaMemcpyHostToDevice));
+    CHECK(cudaDeviceSynchronize());
     CHECK(cudaMemsetAsync(b, 0, bytes, stream));
     std::memset(host, 0, bytes);
     CHECK(cudaGraphLaunch(exec, stream));
