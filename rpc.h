@@ -484,6 +484,8 @@ extern void rpc_http2_destroy(conn_t *conn);
 struct rpc_http2_server_metadata {
   const char *backend_version = nullptr;
   const char *bulk_token = nullptr;
+  // The socket a client on this host fetches shared page-locked memory from.
+  const char *shared_host = nullptr;
 };
 // The server routes extra TCP connections that open with the bulk preamble
 // into the session named by the token it handed out in its handshake response.
@@ -537,6 +539,9 @@ extern const char *rpc_http2_client_probe(conn_t *conn);
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
 // Whether the server accepts raw bulk connections.
 extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
+// The server's shared-host socket name, or nullptr. Valid until
+// rpc_http2_destroy().
+extern const char *rpc_http2_peer_shared_host(conn_t *conn);
 // The arena window the peer stated it can host. False when it stated none.
 extern bool rpc_http2_peer_va_window(conn_t *conn, lupine_va_window *window);
 // Returns -1 on failure, 0 for an RPC connection, and a positive value when

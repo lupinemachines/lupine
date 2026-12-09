@@ -4545,6 +4545,12 @@ int handle_cuMemcpyDtoHAsync_v2(conn_t *conn) {
   // server's copy and telling the client to mark `dstHost` stale; other
   // page-locked memory pushes to its writable alias, updating `server_host` on
   // the stream when device code can read it.
+  // Memory shared with the client sets 2 and needs nothing delivered.
+  if (refresh == 2 && server_host != nullptr) {
+    lupine_keep_async_error(
+        conn, cuMemcpyDtoHAsync_v2(server_host, srcDevice, byteCount, stream));
+    return 0;
+  }
   // A large copy leaves in pieces, so pooled staging carries it and the push
   // of one piece overlaps the copy of the next.
   size_t piece = refresh != 0 ? byteCount : kLupineDtohPieceBytes;

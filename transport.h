@@ -47,6 +47,9 @@ struct lupine_bulk_lanes {
   // The raw connection the device-to-host push receiver reads on.
   lupine_socket_t push_fd = LUPINE_INVALID_SOCKET;
   lupine_bulk_crew *crew = nullptr;
+  // The same-host channel shared page-locked memory is fetched over.
+  pthread_mutex_t shared_mutex = PTHREAD_MUTEX_INITIALIZER;
+  lupine_socket_t shared_fd = LUPINE_INVALID_SOCKET;
 };
 
 // Runs work(lane) once for each of the first `used` lanes at the same time,
@@ -93,6 +96,13 @@ lupine_client_transport_retire_lane(uint64_t lane_id);
 // endpoint uses TLS, or a lane has failed.
 LUPINE_TRANSPORT_INTERNAL lupine_bulk_lanes *
 lupine_client_transport_bulk_lanes(conn_t *conn);
+// Dials the server's shared-host channel on first use; true while it is up.
+LUPINE_TRANSPORT_INTERNAL bool
+lupine_client_transport_shared_host(conn_t *conn);
+// The memfd behind the server's page-locked allocation at `address`, or -1.
+LUPINE_TRANSPORT_INTERNAL int
+lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
+                                       size_t bytes);
 
 #undef LUPINE_TRANSPORT_INTERNAL
 

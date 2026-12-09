@@ -17,5 +17,8 @@ bool lupine_server_checkpoint_connection_ready(const char *connection_id);
 // can proceed, including when no provider is installed.
 int lupine_server_checkpoint_child_finish();
 
+// Whether a LupineCR provider can checkpoint this child.
+bool lupine_server_checkpoint_provider_loaded();
+
 // Optional provider override; null leaves the native CUDA implementation in use.
 void *lupine_server_checkpoint_cuda_symbol(const char *name);

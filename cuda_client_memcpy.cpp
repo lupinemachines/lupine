@@ -250,6 +250,8 @@ struct lupine_host_allocation {
   CUdeviceptr server_host_ptr = 0;
   CUdeviceptr device_ptr = 0;
   bool tracking_enabled = false;
+  // The view maps the server's own pages, so neither side's copy goes stale.
+  bool shared = false;
   bool device_pointer_exposed = false;
   int fault_slot = -1;
   // 0 fresh, 1 invalidated (PROT_NONE), 2 fetching (handler-only 1->2),
@@ -471,7 +473,8 @@ lupine_find_host_allocation_locked(void *p);
 static CUresult
 lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
                              CUdeviceptr device_ptr, size_t bytesize,
-                             unsigned int flags, bool managed = false);
+                             unsigned int flags, bool managed = false,
+                             bool shareable = false);
 static CUresult
 lupine_remote_cuMemHostAlloc(void **remote_host, CUdeviceptr *device_ptr,
                              size_t bytesize, unsigned int flags,
@@ -685,11 +688,22 @@ static void lupine_restore_host_allocation_reservation(void *address,
 }
 #endif
 
+// Maps `backing` when it is a memfd, which the views then own, or new storage.
 static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
                                        size_t size, void **host_view,
-                                       void **io_alias) {
+                                       void **io_alias, int backing = -1) {
   *host_view = nullptr;
   *io_alias = nullptr;
+#ifndef _WIN32
+  struct backing_guard {
+    int fd;
+    ~backing_guard() {
+      if (fd >= 0) {
+        close(fd);
+      }
+    }
+  } guard{backing};
+#endif
   if (!lupine_server_range(conn, server, size)) {
     LUPINE_TRACE_LOG("LUPINE host views rejected server="
                      << reinterpret_cast<void *>(server) << " size=" << size
@@ -702,6 +716,7 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
   uintptr_t alias_address = identity ? server + conn->w_offset
                                      : server + LUPINE_HOST_ALLOCATION_W_OFFSET;
 #if defined(_WIN32)
+  (void)backing;
   ULARGE_INTEGER mapping_size = {};
   mapping_size.QuadPart = size;
   HANDLE mapping =
@@ -733,13 +748,17 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
     return false;
   }
 #endif
-  int fd = lupine_create_shared_memory_fd();
-  if (fd < 0 || ftruncate(fd, static_cast<off_t>(size)) != 0) {
-    LUPINE_TRACE_LOG(
-        "LUPINE host views storage failed fd=" << fd << " errno=" << errno);
-    if (fd >= 0) {
+  int fd = backing;
+  guard.fd = -1;
+  if (fd < 0) {
+    fd = lupine_create_shared_memory_fd();
+    if (fd >= 0 && ftruncate(fd, static_cast<off_t>(size)) != 0) {
       close(fd);
+      fd = -1;
     }
+  }
+  if (fd < 0) {
+    LUPINE_TRACE_LOG("LUPINE host views storage failed errno=" << errno);
     return false;
   }
 #if defined(__APPLE__)
@@ -1178,6 +1197,8 @@ static void lupine_disable_dirty_tracking(void *host,
 static void
 lupine_expose_host_device_pointer(void *host,
                                   lupine_host_allocation &allocation) {
+  // Replicas on other servers are not shared and still take full flushes.
+  bool shared_only = allocation.shared && allocation.portable_routes.empty();
   if (!allocation.device_pointer_exposed) {
     allocation.device_pointer_exposed = true;
     if (!allocation.managed) {
@@ -1189,15 +1210,18 @@ lupine_expose_host_device_pointer(void *host,
     // If tracking cannot be installed, the untracked mapping uses full flushes
     // and eager readback at synchronization, like a host registration.
     if (allocation.owned && !allocation.managed && !allocation.local_cuda &&
+        !allocation.shared &&
         lupine_enable_dirty_tracking_locked(host, &allocation) &&
         allocation.tracking_enabled) {
       lupine_queue_dirty_host_range(&allocation, allocation.host_base,
                                     allocation.host_base + allocation.size);
     }
-  } else if (allocation.tracking_enabled) {
+  } else if (allocation.tracking_enabled || shared_only) {
     return;
   }
-  lupine_require_dirty_host_flush();
+  if (!shared_only) {
+    lupine_require_dirty_host_flush();
+  }
 }
 
 static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
@@ -1209,6 +1233,7 @@ static std::vector<lupine_mapped_host_snapshot> lupine_mapped_host_snapshots() {
   for (const auto &entry : lupine_mutable_host_allocations_locked()) {
     if (entry.second.device_ptr != 0 && !entry.second.local_cuda &&
         !entry.second.client_to_server_only && entry.second.user_size != 0 &&
+        !entry.second.shared &&
         (entry.second.managed || entry.second.device_pointer_exposed)) {
       snapshots.push_back({entry.first, entry.second.data_offset,
                            entry.second.user_size, entry.second.device_ptr,
@@ -2258,7 +2283,8 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
         continue;
       }
       bool primary = allocation.route_id == static_cast<int>(route_id);
-      if (primary && (allocation.tracking_enabled || allocation.local_cuda)) {
+      if (primary && (allocation.tracking_enabled || allocation.local_cuda ||
+                      allocation.shared)) {
         continue;
       }
       const auto *bytes =
@@ -2582,7 +2608,8 @@ static bool lupine_translate_client_host_range_locked(CUdeviceptr *translated,
   // dirty pages. Copies must transfer their current client bytes.
   if (it == lupine_mutable_host_allocations_locked().end() ||
       it->second.server_host_ptr == 0 || it->second.local_cuda ||
-      !it->second.tracking_enabled || it->second.route_id != route_id) {
+      !(it->second.tracking_enabled || it->second.shared) ||
+      it->second.route_id != route_id) {
     return false;
   }
   size_t offset = reinterpret_cast<uintptr_t>(host) -
@@ -2630,9 +2657,13 @@ static void lupine_note_dtoh_route_locked(lupine_host_allocation &allocation,
 static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
                                            size_t bytes, bool *page_locked,
                                            void **client_alias,
-                                           void **server_host) {
+                                           void **server_host,
+                                           bool *shared = nullptr) {
   if (page_locked != nullptr) {
     *page_locked = false;
+  }
+  if (shared != nullptr) {
+    *shared = false;
   }
   if (client_alias != nullptr) {
     *client_alias = nullptr;
@@ -2665,8 +2696,10 @@ static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
   // pushed, through its writable alias where it has one; exposed but untracked
   // memory is read back from the server's copy at a synchronize, so that copy
   // is named to be updated too.
-  bool exposed = allocation.device_pointer_exposed;
-  bool refreshed = exposed && allocation.tracking_enabled;
+  // Shared memory is the server's copy itself, so only that copy is written.
+  bool exposed = allocation.device_pointer_exposed || allocation.shared;
+  bool refreshed =
+      exposed && (allocation.tracking_enabled || allocation.shared);
   if (allocation.local_cuda || allocation.server_host_ptr == 0 ||
       allocation.route_id !=
           lupine_route_identity(lupine_remote_route_for_conn(conn)) ||
@@ -2683,6 +2716,9 @@ static bool lupine_pinned_dtoh_destination(conn_t *conn, void *destination,
   if (server_host != nullptr && exposed) {
     *server_host =
         reinterpret_cast<void *>(allocation.server_host_ptr + offset);
+  }
+  if (shared != nullptr) {
+    *shared = allocation.shared;
   }
   return true;
 }
@@ -3728,7 +3764,7 @@ extern "C" void lupine_adopt_managed_global(lupine_route route,
   void *host = nullptr;
   if (start >= end || lupine_host_ptr_is_tracked(start) ||
       lupine_adopt_host_allocation(conn, &host, reinterpret_cast<void *>(start),
-                                   start, end - start, 0,
+                                   start, end - start, 0, false,
                                    false) != CUDA_SUCCESS) {
     return;
   }
@@ -3965,11 +4001,10 @@ lupine_make_host_allocation(void *host, size_t bytesize, size_t storage_size,
   return allocation;
 }
 
-static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
-                                             void *remote_host,
-                                             CUdeviceptr device_ptr,
-                                             size_t bytesize,
-                                             unsigned int flags, bool managed) {
+static CUresult
+lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
+                             CUdeviceptr device_ptr, size_t bytesize,
+                             unsigned int flags, bool managed, bool shareable) {
   lupine_route route = lupine_remote_route_for_conn(conn);
   void *ptr = nullptr;
   void *io_alias = nullptr;
@@ -3977,6 +4012,7 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
   size_t storage_size =
       bytesize == 0 ? page_size : lupine_round_up(bytesize, page_size);
   bool mapped = false;
+  bool shared = false;
   if (bytesize == 0) {
     ptr = mmap(nullptr, storage_size, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3985,9 +4021,21 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
       ptr = nullptr;
     }
   } else {
+    int backing =
+        shareable
+            ? lupine_client_transport_shared_host_fd(
+                  conn, reinterpret_cast<uintptr_t>(remote_host), storage_size)
+            : -1;
+    shared = backing >= 0;
     mapped = lupine_create_shared_views(
         conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
-        &io_alias);
+        &io_alias, backing);
+    if (!mapped && shared) {
+      shared = false;
+      mapped = lupine_create_shared_views(
+          conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
+          &io_alias);
+    }
   }
   if (!mapped) {
     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -4001,6 +4049,7 @@ static CUresult lupine_adopt_host_allocation(conn_t *conn, void **host,
     allocation.owned = true;
     allocation.owned_mmap = true;
     allocation.io_alias = io_alias;
+    allocation.shared = shared;
     allocation.managed = managed;
     allocation.device_alloc_base = managed ? device_ptr : 0;
     auto &allocations = lupine_mutable_host_allocations_locked();
@@ -4083,6 +4132,9 @@ extern "C" CUresult cuMemHostAlloc(void **pp, size_t bytesize,
 
   void *remote_host = nullptr;
   CUdeviceptr device_ptr = 0;
+  conn_t *conn = lupine_route_remote_conn(route);
+  // Dialed before the allocation, which the server shares only once it is up.
+  bool shareable = bytesize != 0 && lupine_client_transport_shared_host(conn);
   if (bytesize != 0) {
     CUresult result =
         lupine_remote_cuMemHostAlloc(&remote_host, &device_ptr, bytesize,
@@ -4091,9 +4143,8 @@ extern "C" CUresult cuMemHostAlloc(void **pp, size_t bytesize,
       return result;
     }
   }
-  CUresult result =
-      lupine_adopt_host_allocation(lupine_route_remote_conn(route), pp,
-                                   remote_host, device_ptr, bytesize, Flags);
+  CUresult result = lupine_adopt_host_allocation(
+      conn, pp, remote_host, device_ptr, bytesize, Flags, false, shareable);
   if (result != CUDA_SUCCESS) {
     lupine_remote_cuMemFreeHost(remote_host, route);
   }
@@ -4656,7 +4707,7 @@ extern "C" CUresult cuMemAllocManaged(CUdeviceptr *dptr, size_t bytesize,
   void *ptr = nullptr;
   result = lupine_adopt_host_allocation(
       conn, &ptr, reinterpret_cast<void *>(device_alloc_base),
-      device_alloc_base, bytesize, flags, true);
+      device_alloc_base, bytesize, flags, true, false);
   if (result != CUDA_SUCCESS) {
     cuMemFree_v2(device_alloc_base);
     return result;
@@ -5242,6 +5293,22 @@ static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
       static_cast<unsigned char *>(dstHost), ByteCount);
 }
 
+static bool lupine_host_range_is_shared(conn_t *conn, const void *host,
+                                        size_t bytes) {
+  uintptr_t address = reinterpret_cast<uintptr_t>(host);
+  if (host == nullptr || bytes == 0 ||
+      !lupine_addr_in_tracked_host_bounds(address)) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  auto it = lupine_find_host_allocation_locked(const_cast<void *>(host));
+  return it != lupine_mutable_host_allocations_locked().end() &&
+         it->second.shared &&
+         it->second.route_id ==
+             lupine_route_identity(lupine_remote_route_for_conn(conn)) &&
+         lupine_allocation_covers_user_range(it->second, address, bytes);
+}
+
 extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
                                     size_t ByteCount) {
   lupine_route route = lupine_route_for_deviceptr(srcDevice);
@@ -5249,8 +5316,29 @@ extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
     return lupine_call_real_cuda_fn("cuMemcpyDtoH_v2", dstHost, srcDevice,
                                     ByteCount);
   }
-  return lupine_copy_dtoh_pageable(lupine_route_remote_conn(route), dstHost,
-                                   srcDevice, ByteCount, CU_STREAM_LEGACY);
+  conn_t *conn = lupine_route_remote_conn(route);
+  // The server writes shared memory in place, so only its stream sync is left.
+  if (lupine_host_range_is_shared(conn, dstHost, ByteCount)) {
+    CUstream legacy = nullptr;
+    CUresult result =
+        cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, legacy);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    if (lupine_prepare_rpc(conn) < 0 ||
+        lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, legacy) < 0 ||
+        rpc_write(conn, &legacy, sizeof(legacy)) < 0 ||
+        rpc_wait_for_response(conn) < 0 ||
+        lupine_read_dtoh_watermark(conn) < 0 ||
+        lupine_read_captured_stdout(conn) < 0 ||
+        rpc_read(conn, &result, sizeof(result)) < 0 || rpc_read_end(conn) < 0) {
+      return CUDA_ERROR_DEVICE_UNAVAILABLE;
+    }
+    return result == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
+                                  : result;
+  }
+  return lupine_copy_dtoh_pageable(conn, dstHost, srcDevice, ByteCount,
+                                   CU_STREAM_LEGACY);
 }
 
 // Bytes of the source that travel in the request: the whole copy for a
@@ -5830,8 +5918,10 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
   void *client_alias = nullptr;
   void *server_host = nullptr;
   bool page_locked = false;
-  bool pinned_destination = lupine_pinned_dtoh_destination(
-      conn, dstHost, ByteCount, &page_locked, &client_alias, &server_host);
+  bool shared = false;
+  bool pinned_destination =
+      lupine_pinned_dtoh_destination(conn, dstHost, ByteCount, &page_locked,
+                                     &client_alias, &server_host, &shared);
 
   // "API synchronization behavior" lets the driver make this copy synchronous
   // when the destination is pageable, and every driver does. Callers rely on it
@@ -5847,7 +5937,10 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
 
   void *client_dst =
       pinned_destination && client_alias != nullptr ? client_alias : dstHost;
-  uint8_t refresh = pinned_destination && client_alias == nullptr ? 1 : 0;
+  // 2: the server's copy is this memory, so there is nothing to deliver.
+  uint8_t refresh = !pinned_destination || client_alias != nullptr ? 0
+                    : shared                                       ? 2
+                                                                   : 1;
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, hStream) < 0 ||
       rpc_write(conn, &client_dst, sizeof(client_dst)) < 0 ||

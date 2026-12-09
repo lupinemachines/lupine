@@ -3,6 +3,7 @@
 
 #include "lupine_log.h"
 #include "monitoring.h"
+#include "shared_host.h"
 
 #include <algorithm>
 #include <condition_variable>
@@ -153,6 +154,7 @@ struct client_transport_state {
   std::array<lupine_client_endpoint, kTransportCapacity> endpoints;
   std::array<lupine_bulk_lanes, kTransportCapacity> bulk = {};
   std::array<bool, kTransportCapacity> bulk_dialed = {};
+  std::array<bool, kTransportCapacity> shared_dialed = {};
   std::array<std::thread, kTransportCapacity> checkpoint_threads;
   std::atomic<unsigned int> count{0};
   std::atomic<bool> shutting_down{false};
@@ -1023,6 +1025,92 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   return 0;
 }
 
+bool lupine_client_transport_shared_host(conn_t *conn) {
+#ifdef __linux__
+  if (conn == nullptr || conn->logical_index < 0 ||
+      static_cast<unsigned int>(conn->logical_index) >= kTransportCapacity) {
+    return false;
+  }
+  auto &state = transport();
+  if (pthread_mutex_lock(&state.mutex) != 0) {
+    return false;
+  }
+  auto index = static_cast<unsigned int>(conn->logical_index);
+  if (index >= state.count || conn != &state.connections[index]) {
+    pthread_mutex_unlock(&state.mutex);
+    return false;
+  }
+  lupine_bulk_lanes &lanes = state.bulk[index];
+  if (!state.shared_dialed[index] && !state.shutting_down) {
+    state.shared_dialed[index] = true;
+    int channel = lupine_shared_host_connect(rpc_http2_peer_shared_host(conn),
+                                             rpc_http2_peer_bulk_token(conn));
+    if (channel >= 0) {
+      pthread_mutex_lock(&lanes.shared_mutex);
+      lanes.shared_fd = channel;
+      pthread_mutex_unlock(&lanes.shared_mutex);
+      LUPINE_TRACE_LOG("LUPINE page-locked memory is shared with "
+                       << state.endpoints[index].label);
+    }
+  }
+  pthread_mutex_lock(&lanes.shared_mutex);
+  bool up = lanes.shared_fd != LUPINE_INVALID_SOCKET;
+  pthread_mutex_unlock(&lanes.shared_mutex);
+  pthread_mutex_unlock(&state.mutex);
+  return up;
+#else
+  (void)conn;
+  return false;
+#endif
+}
+
+int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
+                                           size_t bytes) {
+#ifdef __linux__
+  if (conn == nullptr || conn->logical_index < 0 ||
+      static_cast<unsigned int>(conn->logical_index) >= kTransportCapacity) {
+    return -1;
+  }
+  auto &state = transport();
+  auto index = static_cast<unsigned int>(conn->logical_index);
+  if (conn != &state.connections[index]) {
+    return -1;
+  }
+  lupine_bulk_lanes &lanes = state.bulk[index];
+  pthread_mutex_lock(&lanes.shared_mutex);
+  int fd = -1;
+  if (lanes.shared_fd != LUPINE_INVALID_SOCKET) {
+    fd = lupine_shared_host_fetch(lanes.shared_fd, address, bytes);
+    // A failed exchange leaves requests and answers out of step.
+    if (fd == -2) {
+      close(lanes.shared_fd);
+      lanes.shared_fd = LUPINE_INVALID_SOCKET;
+      fd = -1;
+    }
+  }
+  pthread_mutex_unlock(&lanes.shared_mutex);
+  return fd;
+#else
+  (void)conn;
+  (void)address;
+  (void)bytes;
+  return -1;
+#endif
+}
+
+static void close_shared_host_channel(lupine_bulk_lanes &lanes) {
+#ifndef _WIN32
+  pthread_mutex_lock(&lanes.shared_mutex);
+  if (lanes.shared_fd != LUPINE_INVALID_SOCKET) {
+    close(lanes.shared_fd);
+    lanes.shared_fd = LUPINE_INVALID_SOCKET;
+  }
+  pthread_mutex_unlock(&lanes.shared_mutex);
+#else
+  (void)lanes;
+#endif
+}
+
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {
   if (conn == nullptr || conn->logical_index < 0) {
     return;
@@ -1033,6 +1121,7 @@ void lupine_client_transport_shutdown_bulk(conn_t *conn) {
     return;
   }
   lupine_bulk_lanes &lanes = state.bulk[index];
+  close_shared_host_channel(lanes);
   if (pthread_mutex_lock(&lanes.mutex) != 0) {
     return;
   }
@@ -1106,7 +1195,9 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
     lanes.failed = false;
     lanes.raw = false;
     pthread_mutex_unlock(&lanes.mutex);
+    close_shared_host_channel(lanes);
     state.bulk_dialed[i] = false;
+    state.shared_dialed[i] = false;
     reset_connection(conn);
     state.endpoints[i] = {};
   }
