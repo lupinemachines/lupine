@@ -9,6 +9,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -17,6 +18,7 @@
 
 #if defined(__linux__)
 #include <linux/futex.h>
+#include <sched.h>
 #include <sys/mman.h>
 #include <sys/syscall.h>
 #include <time.h>
@@ -25,7 +27,7 @@
 
 namespace {
 
-constexpr uint32_t kMagic = 0x314c534c;
+constexpr uint32_t kMagic = 0x324c534c;
 constexpr uint32_t kSlots = 64;
 constexpr uint64_t kRingBytes = uint64_t{256} << 10;
 // A client lane may run ahead of its ring by HTTP/2's receive window.
@@ -42,6 +44,8 @@ static_assert(std::atomic<uint32_t>::is_always_lock_free &&
 
 struct alignas(64) ring_ctl {
   std::atomic<uint64_t> head;
+  // NUMA node of the thread that last wrote, or -1; read along with head.
+  std::atomic<int32_t> writer_node;
   alignas(64) std::atomic<uint64_t> tail;
   alignas(64) std::atomic<uint32_t> data_seq;
   std::atomic<uint32_t> reader_sleeping;
@@ -125,6 +129,101 @@ uint32_t generation_of(int32_t stream_id) {
 bool disabled() {
   const char *value = getenv("LUPINE_SHM_LANES");
   return value != nullptr && strcmp(value, "0") == 0;
+}
+
+#if defined(__linux__)
+struct numa_map {
+  std::vector<int> node_of_cpu;
+  std::vector<cpu_set_t> cpus_of_node;
+};
+
+// Empty on a host with one node.
+const numa_map &numa() {
+  static const numa_map map = [] {
+    numa_map m;
+    for (int node = 0;; ++node) {
+      std::string path =
+          "/sys/devices/system/node/node" + std::to_string(node) + "/cpulist";
+      FILE *f = fopen(path.c_str(), "r");
+      if (f == nullptr) {
+        break;
+      }
+      cpu_set_t cpus;
+      CPU_ZERO(&cpus);
+      int first = 0;
+      while (fscanf(f, "%d", &first) == 1) {
+        int last = first;
+        int next = fgetc(f);
+        if (next == '-' && fscanf(f, "%d", &last) == 1) {
+          next = fgetc(f);
+        }
+        for (int cpu = first; cpu <= last && cpu < CPU_SETSIZE; ++cpu) {
+          CPU_SET(cpu, &cpus);
+          if (static_cast<size_t>(cpu) >= m.node_of_cpu.size()) {
+            m.node_of_cpu.resize(cpu + 1, -1);
+          }
+          m.node_of_cpu[cpu] = node;
+        }
+        if (next != ',') {
+          break;
+        }
+      }
+      fclose(f);
+      m.cpus_of_node.push_back(cpus);
+    }
+    if (m.cpus_of_node.size() < 2) {
+      m = numa_map();
+    }
+    return m;
+  }();
+  return map;
+}
+#endif
+
+int current_node() {
+#if defined(__linux__)
+  const numa_map &m = numa();
+  int cpu = m.node_of_cpu.empty() ? -1 : sched_getcpu();
+  return cpu >= 0 && static_cast<size_t>(cpu) < m.node_of_cpu.size()
+             ? m.node_of_cpu[cpu]
+             : -1;
+#else
+  return -1;
+#endif
+}
+
+// Left alone, the scheduler spreads a spinning lane thread and its spinning
+// client across sockets, which costs about 1 us a round trip.
+void follow_node(int node) {
+#if defined(__linux__)
+  thread_local int followed = -1;
+  thread_local std::chrono::steady_clock::time_point moved;
+  if (node < 0 || node == followed) {
+    return;
+  }
+  const numa_map &m = numa();
+  auto now = std::chrono::steady_clock::now();
+  if (static_cast<size_t>(node) >= m.cpus_of_node.size() ||
+      (followed != -1 && now - moved < std::chrono::milliseconds(10))) {
+    return;
+  }
+  static const cpu_set_t allowed = [] {
+    cpu_set_t cpus;
+    if (sched_getaffinity(0, sizeof(cpus), &cpus) != 0) {
+      CPU_ZERO(&cpus);
+    }
+    return cpus;
+  }();
+  cpu_set_t target;
+  CPU_AND(&target, &allowed, &m.cpus_of_node[node]);
+  if (CPU_COUNT(&target) != 0) {
+    sched_setaffinity(0, sizeof(target), &target);
+  }
+  followed = node;
+  moved = now;
+#else
+  (void)node;
+#endif
 }
 
 void futex_wait(std::atomic<uint32_t> *word, uint32_t expected) {
@@ -223,6 +322,7 @@ void copy_out(const unsigned char *ring, uint64_t at, unsigned char *data,
 
 void reset(ring_ctl &r) {
   r.head.store(0, std::memory_order_relaxed);
+  r.writer_node.store(-1, std::memory_order_relaxed);
   r.tail.store(0, std::memory_order_relaxed);
   r.reader_sleeping.store(0, std::memory_order_relaxed);
   r.writer_sleeping.store(0, std::memory_order_relaxed);
@@ -378,6 +478,10 @@ int client_write(lanes &l, uint32_t index, rpc_write_cursor *cursors,
   overflow &queued = l.pending[index];
   unsigned char *ring = l.ring(index, true);
   std::unique_lock<std::mutex> lock(queued.mutex);
+  int node = current_node();
+  if (slot->up.writer_node.load(std::memory_order_relaxed) != node) {
+    slot->up.writer_node.store(node, std::memory_order_relaxed);
+  }
   uint64_t head = slot->up.head.load(std::memory_order_relaxed);
   uint64_t published = head;
   for (size_t i = 0; i < count; ++i) {
@@ -708,9 +812,13 @@ int lupine_shm_lane_read(conn_t *conn, int32_t stream_id, void *data,
     return -1;
   }
   bool up = l->server;
-  return ring_read(*l, up ? slot->up : slot->down,
-                   l->ring(index_of(stream_id), up),
-                   static_cast<unsigned char *>(data), size, ahead);
+  int read = ring_read(*l, up ? slot->up : slot->down,
+                       l->ring(index_of(stream_id), up),
+                       static_cast<unsigned char *>(data), size, ahead);
+  if (up && read == 0) {
+    follow_node(slot->up.writer_node.load(std::memory_order_relaxed));
+  }
+  return read;
 }
 
 int lupine_shm_lane_write(conn_t *conn, int32_t stream_id,
