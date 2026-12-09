@@ -5,6 +5,8 @@
 #include "monitoring.h"
 
 #include <algorithm>
+#include <condition_variable>
+#include <mutex>
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -25,7 +27,110 @@
 #include <sys/sysctl.h>
 #endif
 
+struct lupine_bulk_crew {
+  std::mutex mutex;
+  std::condition_variable start;
+  std::condition_variable done;
+  void (*work)(void *, unsigned) = nullptr;
+  void *context = nullptr;
+  uint64_t generation = 0;
+  unsigned int pending = 0;
+  bool stop = false;
+  std::vector<std::thread> threads;
+};
+
+static void lupine_bulk_crew_main(lupine_bulk_crew *crew, unsigned lane) {
+  uint64_t seen = 0;
+  std::unique_lock<std::mutex> lock(crew->mutex);
+  for (;;) {
+    crew->start.wait(lock,
+                     [&] { return crew->stop || crew->generation != seen; });
+    if (crew->stop) {
+      return;
+    }
+    seen = crew->generation;
+    auto work = crew->work;
+    void *context = crew->context;
+    lock.unlock();
+    work(context, lane);
+    lock.lock();
+    if (--crew->pending == 0) {
+      crew->done.notify_all();
+    }
+  }
+}
+
+void lupine_bulk_lanes_run(lupine_bulk_lanes *lanes,
+                           void (*work)(void *, unsigned), void *context) {
+  if (lanes->count > 1 && lanes->crew == nullptr) {
+    auto *crew = new lupine_bulk_crew();
+    for (unsigned lane = 1; lane < lanes->count; ++lane) {
+      crew->threads.emplace_back(lupine_bulk_crew_main, crew, lane);
+    }
+    lanes->crew = crew;
+  }
+  if (lanes->crew != nullptr) {
+    std::lock_guard<std::mutex> lock(lanes->crew->mutex);
+    lanes->crew->work = work;
+    lanes->crew->context = context;
+    lanes->crew->pending = static_cast<unsigned>(lanes->crew->threads.size());
+    ++lanes->crew->generation;
+    lanes->crew->start.notify_all();
+  }
+  work(context, 0);
+  if (lanes->crew != nullptr) {
+    std::unique_lock<std::mutex> lock(lanes->crew->mutex);
+    lanes->crew->done.wait(lock, [&] { return lanes->crew->pending == 0; });
+  }
+}
+
 namespace {
+
+void stop_bulk_crew(lupine_bulk_lanes &lanes) {
+  lupine_bulk_crew *crew = lanes.crew;
+  if (crew == nullptr) {
+    return;
+  }
+  {
+    std::lock_guard<std::mutex> lock(crew->mutex);
+    crew->stop = true;
+    crew->start.notify_all();
+  }
+  for (auto &thread : crew->threads) {
+    thread.join();
+  }
+  delete crew;
+  lanes.crew = nullptr;
+}
+
+#ifndef _WIN32
+// One raw bulk connection: the preamble names the session, then raw messages.
+lupine_socket_t dial_raw_bulk_connection(const lupine_client_endpoint &endpoint,
+                                         const std::string &preamble) {
+  lupine_socket_t connfd =
+      lupine_tcp_connect(endpoint.host.c_str(), endpoint.port.c_str(), 0);
+  if (connfd == LUPINE_INVALID_SOCKET) {
+    return LUPINE_INVALID_SOCKET;
+  }
+  size_t sent = 0;
+  while (sent < preamble.size()) {
+    struct iovec buffer = {const_cast<char *>(preamble.data()) + sent,
+                           preamble.size() - sent};
+    ssize_t n = lupine_socket_sendv(connfd, &buffer, 1);
+    if (n < 0 && lupine_socket_error_is_intr()) {
+      continue;
+    }
+    if (n <= 0) {
+      lupine_socket_close(connfd);
+      return LUPINE_INVALID_SOCKET;
+    }
+    sent += static_cast<size_t>(n);
+  }
+  int one = 1;
+  (void)setsockopt(connfd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+  return connfd;
+}
+#endif
 
 constexpr unsigned int kTransportCapacity = 16;
 constexpr unsigned int kBoundedRetryCount = 5;
@@ -676,7 +781,7 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
   const char *token = rpc_http2_peer_bulk_token(conn);
   const char *configured = getenv("LUPINE_BULK_CONNECTIONS");
   char *end = nullptr;
-  long parsed = configured ? strtol(configured, &end, 10) : 4;
+  long parsed = configured ? strtol(configured, &end, 10) : 8;
   unsigned int count =
       configured && (end == configured || *end != '\0') ? 0
       : parsed <= 0
@@ -688,10 +793,52 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
       state.endpoints[index].connect_headers != nullptr || count == 0) {
     return;
   }
+  lupine_bulk_lanes &lanes = state.bulk[index];
+#ifndef _WIN32
+  if (rpc_http2_peer_bulk_raw(conn)) {
+    std::string raw_preamble(LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+                             LUPINE_BULK_PREAMBLE_MAGIC_BYTES);
+    raw_preamble += token;
+    // The push receiver's connection is dialed with the lanes.
+    std::array<std::thread, LUPINE_BULK_CONNECTIONS_MAX + 1> raw_dialers;
+    std::array<lupine_socket_t, LUPINE_BULK_CONNECTIONS_MAX + 1> raw_fds;
+    raw_fds.fill(LUPINE_INVALID_SOCKET);
+    for (unsigned int i = 0; i <= count; ++i) {
+      raw_dialers[i] = std::thread([&, i]() {
+        raw_fds[i] =
+            dial_raw_bulk_connection(state.endpoints[index], raw_preamble);
+      });
+    }
+    for (unsigned int i = 0; i <= count; ++i) {
+      raw_dialers[i].join();
+    }
+    pthread_mutex_lock(&lanes.mutex);
+    lanes.raw = true;
+    lanes.push_fd = raw_fds[count];
+    for (unsigned int i = 0; i < count; ++i) {
+      if (raw_fds[i] != LUPINE_INVALID_SOCKET) {
+        lanes.fd[lanes.count++] = raw_fds[i];
+      }
+    }
+    if (lanes.failed || conn->closed || state.shutting_down) {
+      lanes.failed = true;
+      for (unsigned int b = 0; b < lanes.count; ++b) {
+        shutdown(lanes.fd[b], SHUT_RDWR);
+      }
+    }
+    bool empty = lanes.count == 0;
+    pthread_mutex_unlock(&lanes.mutex);
+    if (empty) {
+      LUPINE_LOG_DEBUG("No bulk connections to " << state.endpoints[index].label
+                                                 << "; large copies stay on "
+                                                    "the session connection");
+    }
+    return;
+  }
+#endif
   std::string preamble(LUPINE_BULK_PREAMBLE_MAGIC,
                        LUPINE_BULK_PREAMBLE_MAGIC_BYTES);
   preamble += token;
-  lupine_bulk_lanes &lanes = state.bulk[index];
   std::array<std::thread, LUPINE_BULK_CONNECTIONS_MAX> dialers;
   std::array<bool, LUPINE_BULK_CONNECTIONS_MAX> dialed = {};
   std::array<conn_t *, LUPINE_BULK_CONNECTIONS_MAX> dialed_conn = {};
@@ -870,8 +1017,19 @@ void lupine_client_transport_shutdown_bulk(conn_t *conn) {
   }
   lanes.failed = true;
   for (unsigned int b = 0; b < lanes.count; ++b) {
+#ifndef _WIN32
+    if (lanes.raw) {
+      shutdown(lanes.fd[b], SHUT_RDWR);
+      continue;
+    }
+#endif
     rpc_shutdown_transport_socket(lanes.conn[b]);
   }
+#ifndef _WIN32
+  if (lanes.push_fd != LUPINE_INVALID_SOCKET) {
+    shutdown(lanes.push_fd, SHUT_RDWR);
+  }
+#endif
   pthread_mutex_unlock(&lanes.mutex);
 }
 
@@ -908,14 +1066,24 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
     }
     lupine_bulk_lanes &lanes = state.bulk[i];
     pthread_mutex_lock(&lanes.mutex);
+    stop_bulk_crew(lanes);
     for (unsigned int b = 0; b < lanes.count; ++b) {
+      if (lanes.raw) {
+        lupine_socket_close(lanes.fd[b]);
+        continue;
+      }
       rpc_conn_destroy(lanes.conn[b]);
       delete lanes.conn[b];
       lanes.conn[b] = nullptr;
       lanes.stream[b] = 0;
     }
+    if (lanes.push_fd != LUPINE_INVALID_SOCKET) {
+      lupine_socket_close(lanes.push_fd);
+      lanes.push_fd = LUPINE_INVALID_SOCKET;
+    }
     lanes.count = 0;
     lanes.failed = false;
+    lanes.raw = false;
     pthread_mutex_unlock(&lanes.mutex);
     state.bulk_dialed[i] = false;
     reset_connection(conn);

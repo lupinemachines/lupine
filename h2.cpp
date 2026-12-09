@@ -28,6 +28,15 @@
 #include <unordered_map>
 #include <vector>
 
+static inline void h2_cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
+    defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+  asm volatile("yield" ::: "memory");
+#endif
+}
+
 // Grow/retain/shrink polling as in KVM halt polling. These bounds are a CPU
 // spending policy; the connection learns its current budget from idle times.
 void h2_writer_poll_policy::observe(std::chrono::nanoseconds idle_time) {
@@ -54,6 +63,7 @@ constexpr uint32_t kH2ServerWindow =
     static_cast<uint32_t>(LUPINE_FF_STAGING_WINDOW_BYTES);
 constexpr uint32_t kH2MaxFrame = (16 * 1024 * 1024) - 1;
 constexpr size_t kH2FrameHeaderLen = 9;
+constexpr std::chrono::microseconds kH2ReadSpin{50};
 // Level -1 uses a 512 KiB history window; pin it to bound peer memory use.
 constexpr int kH2ZstdWindowLog = 19;
 // Bound input per compression step so large compressible writes start
@@ -163,6 +173,8 @@ struct h2_transport {
   std::vector<unsigned char> encode_input;
   std::vector<unsigned char> encode_output;
   std::atomic<uint64_t> output_generation{0};
+  // Bumped by the read thread after each batch it applies.
+  std::atomic<uint64_t> recv_generation{0};
   // Protected by session_mutex. Record the first output arrival during an
   // idle wait so the polling policy does not learn scheduler wakeup latency.
   bool writer_idle = false;
@@ -204,6 +216,7 @@ struct h2_transport {
   bool shutdown_acknowledged = false;
   std::string peer_cuda_version;
   std::string peer_bulk_token;
+  std::string peer_bulk_raw;
   std::string server_version;
   std::string server_bulk_token;
   std::string workload_id;
@@ -549,6 +562,7 @@ constexpr char kLupineWorkloadIdHeader[] = "x-lupine-workload-id";
 constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
+constexpr char kLupineBulkRawHeader[] = "x-lupine-bulk-raw";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
 constexpr char kContentEncodingHeader[] = "content-encoding";
@@ -592,7 +606,7 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   } else if (status == 409) {
     status_text = "409";
   }
-  std::array<nghttp2_nv, 9> headers;
+  std::array<nghttp2_nv, 10> headers;
   size_t count = 0;
   headers[count++] = h2_nv(":status", status_text);
   if (!end_stream && transport->send_encoding == h2_encoding::zstd) {
@@ -605,6 +619,7 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (!transport->server_bulk_token.empty()) {
     headers[count++] =
         h2_nv(kLupineBulkTokenHeader, transport->server_bulk_token.c_str());
+    headers[count++] = h2_nv(kLupineBulkRawHeader, "1");
   }
   // State the window on every response, probe included: the client has to know
   // it before it reserves anything, and no single constant fits both platforms.
@@ -859,6 +874,7 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
   h2_store_header(header, text,
                   {{kLupineCudaVersionHeader, &transport->peer_cuda_version},
                    {kLupineBulkTokenHeader, &transport->peer_bulk_token},
+                   {kLupineBulkRawHeader, &transport->peer_bulk_raw},
                    {kLupineVaWindowBaseHeader, &transport->peer_window_base},
                    {kLupineVaWindowSizeHeader, &transport->peer_window_size},
                    {kLupineVaBaseHeader, &transport->peer_va_base},
@@ -1262,12 +1278,7 @@ void *h2_write_main(void *arg) {
         uint32_t spin = 0;
         while (transport->output_generation.load(std::memory_order_acquire) ==
                seen) {
-#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
-    defined(_M_IX86)
-          _mm_pause();
-#elif defined(__aarch64__) || defined(__arm__)
-          asm volatile("yield" ::: "memory");
-#endif
+          h2_cpu_relax();
           if ((++spin & 31) == 0 &&
               std::chrono::steady_clock::now() >= deadline) {
             break;
@@ -1432,6 +1443,7 @@ void *h2_read_main(void *arg) {
     }
     // Wake acceptors and flow-controlled writers after the complete batch
     // is applied and the mutex is available to them.
+    transport->recv_generation.fetch_add(1, std::memory_order_release);
     pthread_mutex_unlock(&transport->session_mutex);
     pthread_cond_broadcast(&transport->session_progress);
   }
@@ -1453,6 +1465,7 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
                                    bool probe) {
   transport->peer_cuda_version.clear();
   transport->peer_bulk_token.clear();
+  transport->peer_bulk_raw.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
   transport->peer_window_base.clear();
@@ -1698,9 +1711,34 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
   // when its read completes, the stream ends, or the transport fails.
   stream.read_destination = out + copied;
   stream.read_remaining = size - copied;
-  while (stream.read_remaining != 0 && !transport->transport_failed &&
-         !stream.closed && !stream.remote_end &&
-         (stream.response_status == 0 || stream.response_status == 200)) {
+  auto waiting = [&] {
+    return stream.read_remaining != 0 && !transport->transport_failed &&
+           !stream.closed && !stream.remote_end &&
+           (stream.response_status == 0 || stream.response_status == 200);
+  };
+  // Most answers and next requests land within tens of microseconds: watching
+  // the read thread's progress for that long saves a sleep and a wakeup.
+  auto deadline = std::chrono::steady_clock::now() + kH2ReadSpin;
+  while (waiting()) {
+    uint64_t seen = transport->recv_generation.load(std::memory_order_acquire);
+    pthread_mutex_unlock(&transport->session_mutex);
+    bool progressed = false;
+    for (uint32_t spin = 1;; ++spin) {
+      if (transport->recv_generation.load(std::memory_order_acquire) != seen) {
+        progressed = true;
+        break;
+      }
+      h2_cpu_relax();
+      if ((spin & 63) == 0 && std::chrono::steady_clock::now() >= deadline) {
+        break;
+      }
+    }
+    pthread_mutex_lock(&transport->session_mutex);
+    if (!progressed) {
+      break;
+    }
+  }
+  while (waiting()) {
     pthread_cond_wait(&stream.read_ready, &transport->session_mutex);
   }
   bool complete = stream.read_remaining == 0;
@@ -2043,6 +2081,17 @@ const char *rpc_http2_peer_bulk_token(conn_t *conn) {
                           : transport->peer_bulk_token.c_str();
   pthread_mutex_unlock(&transport->session_mutex);
   return token;
+}
+
+bool rpc_http2_peer_bulk_raw(conn_t *conn) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return false;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  bool raw = transport->peer_bulk_raw == "1";
+  pthread_mutex_unlock(&transport->session_mutex);
+  return raw;
 }
 
 int rpc_http2_server_init_with_metadata(
