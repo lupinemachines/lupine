@@ -31,12 +31,13 @@
 #include <utility>
 #include <vector>
 
-#ifndef _WIN32
-#include <cerrno>
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <cpuid.h>
 #include <immintrin.h>
 #endif
+
+#ifndef _WIN32
+#include <cerrno>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
@@ -44,6 +45,37 @@
 #endif
 
 #include "lupine_log.h"
+
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+__attribute__((target("clflushopt"))) static void
+lupine_clflushopt(unsigned char *data, size_t size) {
+  for (size_t i = 0; i < size; i += 64) {
+    _mm_clflushopt(data + i);
+  }
+  _mm_sfence();
+}
+#endif
+
+// Staging this thread just received into or sent from is left in its core's
+// private cache, where the GPU's DMA reaches it line by line several times
+// slower than in memory; evicting it here, in parallel across connections,
+// costs less than that.
+static void lupine_evict_for_dma(const void *data, size_t size) {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+  static const bool supported = [] {
+    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) != 0 &&
+           (ebx & (1u << 23)) != 0;
+  }();
+  if (supported && size != 0) {
+    auto start = reinterpret_cast<uintptr_t>(data) & ~uintptr_t{63};
+    lupine_clflushopt(reinterpret_cast<unsigned char *>(start),
+                      size + (reinterpret_cast<uintptr_t>(data) - start));
+  }
+#else
+  (void)data, (void)size;
+#endif
+}
 
 extern "C" CUresult CUDAAPI cuCtxCreate_v2(CUcontext *context,
                                            unsigned int flags, CUdevice device);
@@ -791,6 +823,9 @@ int handle_lupineDtohPush(conn_t *conn) {
         rpc_http2_write_stream(conn, stream_id, cursors, std::size(cursors));
     if (sent == 0 && bulk) {
       lupine_serve_host_bulk_read(conn, copy_id, delivery.bytes.host, bytes);
+    } else if (sent == 0 && !delivery.invalidate &&
+               delivery.bytes.buffer_id != 0) {
+      lupine_evict_for_dma(delivery.bytes.host, bytes);
     }
     lupine_give_back_dtoh_staging(delivery.bytes);
     lock.lock();
@@ -1359,6 +1394,8 @@ static int lupine_fetch_client_host(conn_t *conn, const lupine_htod_copy &copy,
       rpc_read(conn, destination, fragment.bytes) < 0 || rpc_read_end(conn) < 0) {
     return -1;
   }
+  // The transport's read thread wrote it.
+  lupine_evict_for_dma(destination, fragment.bytes);
   return 0;
 }
 
@@ -3441,48 +3478,6 @@ static int lupine_raw_recv(int fd, void *data, size_t size) {
   return 0;
 }
 
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-__attribute__((target("clwb"))) static void lupine_clwb(unsigned char *data,
-                                                         size_t size) {
-  for (size_t i = 0; i < size; i += 64) {
-    _mm_clwb(data + i);
-  }
-  _mm_sfence();
-}
-
-__attribute__((target("clflushopt"))) static void
-lupine_clflushopt(unsigned char *data, size_t size) {
-  for (size_t i = 0; i < size; i += 64) {
-    _mm_clflushopt(data + i);
-  }
-  _mm_sfence();
-}
-#endif
-
-// A received chunk sits dirty in this core's private cache, where the GPU's
-// DMA reads it line by line from another core several times slower than from
-// memory; writing it back here, in parallel across connections, costs less.
-static void lupine_write_back_for_dma(unsigned char *data, size_t size) {
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-  static const int kind = [] {
-    unsigned int eax = 0, ebx = 0, ecx = 0, edx = 0;
-    if (__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx) == 0) {
-      return 0;
-    }
-    return (ebx & (1u << 24)) != 0 ? 2 : (ebx & (1u << 23)) != 0 ? 1 : 0;
-  }();
-  auto start = reinterpret_cast<uintptr_t>(data) & ~uintptr_t{63};
-  size += reinterpret_cast<uintptr_t>(data) - start;
-  if (kind == 2) {
-    lupine_clwb(reinterpret_cast<unsigned char *>(start), size);
-  } else if (kind == 1) {
-    lupine_clflushopt(reinterpret_cast<unsigned char *>(start), size);
-  }
-#else
-  (void)data, (void)size;
-#endif
-}
-
 static int lupine_raw_drain(int fd, size_t size) {
   unsigned char scratch[64 * 1024];
   while (size != 0) {
@@ -3541,7 +3536,7 @@ void lupine_server_serve_raw_bulk(int fd) {
             if (lupine_raw_recv(fd, destination, size) < 0) {
               return -1;
             }
-            lupine_write_back_for_dma(destination, size);
+            lupine_evict_for_dma(destination, size);
             return 0;
           });
     } else if (header.op == LUPINE_RAW_BULK_READ) {
@@ -3551,7 +3546,11 @@ void lupine_server_serve_raw_bulk(int fd) {
             lupine_raw_bulk_frame frame = {offset, bytes};
             struct iovec iov[] = {{&frame, sizeof(frame)},
                                   {const_cast<void *>(data), bytes}};
-            return lupine_raw_send(fd, iov, bytes != 0 ? 2 : 1);
+            if (lupine_raw_send(fd, iov, bytes != 0 ? 2 : 1) < 0) {
+              return -1;
+            }
+            lupine_evict_for_dma(data, bytes);
+            return 0;
           });
     }
     if (result < 0) {
