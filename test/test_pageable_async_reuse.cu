@@ -145,6 +145,51 @@ int main() {
            "async copy queued behind other reads", i);
   }
 
+  // Copies of several staging pieces, some read back behind a slow kernel.
+  constexpr int kLarge = 9;
+  constexpr size_t kLargeSlot = 8u << 20;
+  const size_t large_sizes[] = {(3u << 20) + 5, 8u << 20, (2u << 20) - 3};
+  unsigned char *large = nullptr;
+  check(cudaMalloc(reinterpret_cast<void **>(&large), kLargeSlot * kLarge),
+        "cudaMalloc");
+  std::vector<std::vector<unsigned char>> large_expected(kLarge);
+  std::vector<unsigned char> large_source(kLargeSlot), large_back(kLargeSlot);
+  for (int i = 0; i < kLarge; ++i) {
+    large_expected[i].resize(large_sizes[i % 3]);
+    fill(large_expected[i].data(), large_expected[i].size(), 13u * i + 1);
+  }
+  spin<<<1, 1, 0, streams[1]>>>(50000000);
+  check(cudaGetLastError(), "spin launch");
+  for (int i = 0; i < kLarge; ++i) {
+    size_t bytes = large_expected[i].size();
+    std::memcpy(large_source.data(), large_expected[i].data(), bytes);
+    check(cudaMemcpyAsync(large + kLargeSlot * i, large_source.data(), bytes,
+                          cudaMemcpyHostToDevice, streams[1]),
+          "cudaMemcpyAsync host to device");
+    std::memset(large_source.data(), 0x77, bytes);
+  }
+  for (int i = 0; i < kLarge; ++i) {
+    size_t bytes = large_expected[i].size();
+    std::memset(large_back.data(), 0, bytes);
+    if (i % 3 == 0) {
+      spin<<<1, 1, 0, streams[1]>>>(20000000);
+      check(cudaGetLastError(), "spin launch");
+    }
+    if (i % 2 == 0) {
+      check(cudaMemcpyAsync(large_back.data(), large + kLargeSlot * i, bytes,
+                            cudaMemcpyDeviceToHost, streams[1]),
+            "cudaMemcpyAsync device to host");
+      check(cudaStreamSynchronize(streams[1]), "cudaStreamSynchronize");
+    } else {
+      check(cudaMemcpy(large_back.data(), large + kLargeSlot * i, bytes,
+                       cudaMemcpyDeviceToHost),
+            "cudaMemcpy device to host");
+    }
+    expect(large_back.data(), large_expected[i].data(), bytes,
+           "copy of several staging pieces", i);
+  }
+  check(cudaFree(large), "cudaFree");
+
   check(cudaEventDestroy(spun), "cudaEventDestroy");
   check(cudaFree(device), "cudaFree");
   check(cudaStreamDestroy(streams[0]), "cudaStreamDestroy");
