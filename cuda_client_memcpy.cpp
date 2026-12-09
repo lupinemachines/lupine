@@ -5258,6 +5258,24 @@ static lupine_copy_out_helper &lupine_copy_out() {
   return *helper;
 }
 
+// The stream this thread's staged copy last synchronized, and the id of that
+// synchronize: a later one with no request in between answers the same.
+struct lupine_settled_stream {
+  conn_t *conn = nullptr;
+  CUstream stream = nullptr;
+  CUcontext context = nullptr;
+  int request_id = 0;
+};
+static thread_local lupine_settled_stream lupine_settled;
+
+bool lupine_stream_settled(conn_t *conn, CUstream stream) {
+  CUcontext context = nullptr;
+  return lupine_settled.conn == conn && lupine_settled.stream == stream &&
+         rpc_last_request_id(conn) == lupine_settled.request_id &&
+         cuCtxGetCurrent(&context) == CUDA_SUCCESS &&
+         context == lupine_settled.context;
+}
+
 // A pageable destination on this host: the server copies into shared staging
 // in place, and each piece is copied out once the stream has run it.
 static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
@@ -5371,6 +5389,7 @@ static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
   if (result == CUDA_SUCCESS) {
     lupine_copy_out().copy(destination + copied,
                            staging->view + offset + copied, bytes - copied);
+    lupine_settled = {conn, stream, context, rpc_last_request_id(conn)};
   }
   *out = result;
   return true;
