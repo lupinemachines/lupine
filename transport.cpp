@@ -598,9 +598,16 @@ int connect_endpoint(client_transport_state &state,
       }
     }
     if (http2_result < 0) {
+      // Name what the peer did: a proxy or gateway answering 403 or 502 needs
+      // a different fix than a connection that dropped before any answer.
+      int status = rpc_http2_client_response_status(conn);
+      std::string answer = status == 0
+                               ? std::string("no usable HTTP response")
+                               : "HTTP status " + std::to_string(status);
       LUPINE_LOG_ERROR("Completing the HTTP/2 handshake with "
                        << endpoint.host << " port " << endpoint.port
-                       << " failed (result " << http2_result << ")");
+                       << " failed (result " << http2_result << ", " << answer
+                       << ")");
       reset_connection(conn);
       return -1;
     }

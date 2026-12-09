@@ -292,6 +292,7 @@ struct raw_h2_peer {
   nghttp2_session *session = nullptr;
   unsigned headers = 0;
   const char *response_encoding;
+  const char *response_status = "200";
   std::vector<std::string> encodings;
   std::vector<std::string> accepted;
   std::vector<std::string> schemes;
@@ -334,7 +335,7 @@ struct raw_h2_peer {
             ++peer->headers;
             if (frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
               std::vector<nghttp2_nv> response = {
-                  raw_h2_header(":status", "200")};
+                  raw_h2_header(":status", peer->response_status)};
               if (peer->response_encoding != nullptr) {
                 response.push_back(
                     raw_h2_header("content-encoding", peer->response_encoding));
@@ -403,6 +404,23 @@ void test_client_rejects_unsupported_response_encoding() {
             "client did not request Zstd");
     require(rpc_http2_client_await_ready(&pair.client) < 0,
             "client accepted an unsupported response encoding");
+    require(rpc_http2_client_response_status(&pair.client) == 0,
+            "a rejected response was reported as a usable status");
+  }
+}
+
+void test_client_reports_rejected_handshake_status() {
+  for (const char *status : std::array<const char *, 2>{"403", "502"}) {
+    h2_pair pair;
+    init_pair_sockets(&pair);
+    require(rpc_http2_client_init(&pair.client) == 0, "client init");
+    raw_h2_peer server(pair.server.connfd, true);
+    server.response_status = status;
+    server.receive_headers(1);
+    require(rpc_http2_client_await_ready(&pair.client) < 0,
+            "client accepted a rejected handshake");
+    require(rpc_http2_client_response_status(&pair.client) == std::atoi(status),
+            "client did not report the handshake's HTTP status");
   }
 }
 
@@ -2874,6 +2892,7 @@ int main() {
           "failed to install RPC test lifecycle hooks");
   RUN_CASE(test_server_rejects_unsupported_request_encoding());
   RUN_CASE(test_client_rejects_unsupported_response_encoding());
+  RUN_CASE(test_client_reports_rejected_handshake_status());
   RUN_CASE(test_client_identity_encoding_headers());
   RUN_CASE(test_server_honors_identity_accept_encoding());
   RUN_CASE(test_client_request_scheme(false));

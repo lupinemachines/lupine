@@ -1977,6 +1977,21 @@ int rpc_http2_client_await_ready(conn_t *conn) {
   return responded && status == 409 ? LUPINE_RPC_HTTP2_VA_CONFLICT : -1;
 }
 
+int rpc_http2_client_response_status(conn_t *conn) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return 0;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  auto found = transport->streams.find(transport->dispatch_stream_id);
+  int status =
+      found != transport->streams.end() && found->second.response_received
+          ? found->second.response_status
+          : 0;
+  pthread_mutex_unlock(&transport->session_mutex);
+  return status;
+}
+
 void rpc_http2_client_start_heartbeat(conn_t *conn) {
   if (conn == nullptr || conn->http2 == nullptr) {
     return;
