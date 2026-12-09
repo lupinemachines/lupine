@@ -146,7 +146,8 @@ bool pinned_overwrite_order(CUstream stream, size_t bytes, unsigned int seed) {
             check(cuMemAlloc(&second, bytes), "cuMemAlloc") &&
             check(cuMemAllocHost(&host, bytes), "cuMemAllocHost") &&
             check(cuMemcpyHtoD(first, a.data(), bytes), "cuMemcpyHtoD") &&
-            check(cuMemcpyHtoD(second, b.data(), bytes), "cuMemcpyHtoD");
+            check(cuMemcpyHtoD(second, b.data(), bytes), "cuMemcpyHtoD") &&
+            settled();
   if (ok) {
     auto *out = static_cast<unsigned char *>(host);
     std::memset(out, 0, bytes);
