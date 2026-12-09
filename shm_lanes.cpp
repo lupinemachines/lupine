@@ -36,6 +36,9 @@ constexpr uint64_t kRingBytes = uint64_t{256} << 10;
 constexpr size_t kOverflowBytes = LUPINE_FF_STAGING_WINDOW_BYTES;
 // As long as an HTTP/2 lane watches for its next bytes before sleeping.
 constexpr auto kSpin = std::chrono::microseconds(50);
+// A client waiting for an answer spins as CUDA does by default: the GPU reads
+// lines a parked core holds several times slower.
+constexpr auto kAnswerSpin = std::chrono::microseconds(2000);
 
 static_assert(std::atomic<uint32_t>::is_always_lock_free &&
                   std::atomic<uint64_t>::is_always_lock_free,
@@ -168,14 +171,16 @@ bool closed(lanes &l) {
 // Spins, then sleeps until `ready`; false once the lanes are closed.
 template <typename Ready>
 bool wait_for(lanes &l, std::atomic<uint32_t> &seq,
-              std::atomic<uint32_t> &sleeping, Ready ready) {
-  auto deadline = std::chrono::steady_clock::now() + kSpin;
+              std::atomic<uint32_t> &sleeping, Ready ready,
+              std::chrono::microseconds spin_for = kSpin) {
+  auto deadline = std::chrono::steady_clock::now() + spin_for;
   for (uint32_t spin = 1;; ++spin) {
     if (ready()) {
       return true;
     }
     cpu_relax();
-    if ((spin & 63) == 0 && std::chrono::steady_clock::now() >= deadline) {
+    if ((spin & 63) == 0 &&
+        (closed(l) || std::chrono::steady_clock::now() >= deadline)) {
       break;
     }
   }
@@ -275,10 +280,13 @@ int ring_read(lanes &l, ring_ctl &r, const unsigned char *ring,
         r.head.load(std::memory_order_acquire) == tail) {
       return LUPINE_RPC_HTTP2_STREAM_END;
     }
-    if (!wait_for(l, r.data_seq, r.reader_sleeping, [&] {
-          return r.head.load(std::memory_order_acquire) != tail ||
-                 r.ended.load(std::memory_order_acquire) != 0;
-        })) {
+    if (!wait_for(
+            l, r.data_seq, r.reader_sleeping,
+            [&] {
+              return r.head.load(std::memory_order_acquire) != tail ||
+                     r.ended.load(std::memory_order_acquire) != 0;
+            },
+            l.server ? kSpin : kAnswerSpin)) {
       return -1;
     }
   }
