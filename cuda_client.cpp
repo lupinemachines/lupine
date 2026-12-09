@@ -7459,12 +7459,12 @@ void *rpc_client_dispatch_thread(void *arg) {
         LUPINE_LOG_ERROR("Invalid host-memory side-effect request.");
         break;
       }
-      // Device memory goes back to the plain read, which proxies it.
-      uint8_t pushed = 2;
-      const unsigned char *source = nullptr;
+      // 0 sends the server to the plain read: device memory, which it
+      // proxies, or bulk connections another copy holds.
+      uint8_t pushed = 0;
       if (!lupine_side_effect_source_is_device(data)) {
         lupine_in_host_callback = true;
-        source = static_cast<const unsigned char *>(
+        const auto *source = static_cast<const unsigned char *>(
             lupine_mapped_host_read_source(data, logical_offset + bytes));
         lupine_in_host_callback = false;
         pushed = lupine_try_raw_bulk_push(conn, copy_id, source + logical_offset,
@@ -7474,7 +7474,6 @@ void *rpc_client_dispatch_thread(void *arg) {
       }
       if (rpc_write_start_response(conn, request_id) < 0 ||
           rpc_write(conn, &pushed, sizeof(pushed)) < 0 ||
-          (pushed == 0 && rpc_write(conn, source + logical_offset, bytes) < 0) ||
           rpc_write_end(conn) < 0) {
         LUPINE_LOG_ERROR("Failed to return host-memory side effect.");
         break;

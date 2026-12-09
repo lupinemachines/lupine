@@ -24,9 +24,9 @@ static constexpr int LUPINE_SIDE_EFFECT_HOST_FUNCTION = 1;
 static constexpr int LUPINE_SIDE_EFFECT_STREAM_CALLBACK = 2;
 static constexpr int LUPINE_SIDE_EFFECT_READ_HOST_MEMORY = 3;
 static constexpr int LUPINE_SIDE_EFFECT_LOG_CALLBACK = 4;
-// READ_HOST_MEMORY with a bulk copy id: the client may push the bytes over its
-// raw bulk connections instead, and answers whether it did. Sent only to a
-// client with raw bulk connections open.
+// A linear READ_HOST_MEMORY with a bulk copy id: the client pushes the bytes
+// over its raw bulk connections and answers 1, or answers 0 and the server
+// falls back to the plain read. Sent only to a client with them open.
 static constexpr int LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK = 5;
 
 static constexpr uint8_t LUPINE_COPY_DIRECTION_HTOH = 0;

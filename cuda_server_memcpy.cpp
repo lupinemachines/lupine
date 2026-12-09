@@ -459,9 +459,13 @@ void lupine_erase_graph_resources(CUgraph graph) {
   lupine_free_retired_dtoh_staging();
 }
 
-// Lets a host buffer take bulk chunks directly: returns the copy id the client
-// pushes them under, or 0 when no raw bulk connection is open.
-static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes);
+class lupine_htod_pipeline;
+// Lets a host buffer, or a pipeline's slots from fill sequence `first`, take
+// bulk chunks directly: returns the copy id the client pushes them under, or 0
+// when no raw bulk connection is open.
+static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes,
+                                         lupine_htod_pipeline *pipeline = nullptr,
+                                         uint32_t first = 0);
 // Waits for every byte when `pushed`, then forgets the landing; false when the
 // bytes cannot all arrive.
 static bool lupine_close_bulk_landing(uint64_t copy_id, bool pushed);
@@ -1341,11 +1345,50 @@ struct lupine_htod_callback_data {
 };
 
 // Reads a fragment of the client's host source into `destination`.
+// Asks the client to push bytes [offset, offset + bytes) of the copy's linear
+// source as bulk copy `copy_id`: 1 when it did, 0 when the plain read must
+// fetch them instead, -1 when the session failed.
+static int lupine_request_bulk_push(conn_t *conn, const lupine_htod_copy &copy,
+                                    uint64_t delivered, uint64_t offset,
+                                    uint64_t bytes, uint64_t copy_id) {
+  uint8_t pushed = 0;
+  if (rpc_write_start_request(conn, LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK) <
+          0 ||
+      rpc_write(conn, &delivered, sizeof(delivered)) < 0 ||
+      rpc_write(conn, &copy.source, sizeof(copy.source)) < 0 ||
+      rpc_write(conn, &offset, sizeof(offset)) < 0 ||
+      rpc_write(conn, &bytes, sizeof(bytes)) < 0 ||
+      rpc_write(conn, &copy_id, sizeof(copy_id)) < 0 ||
+      rpc_wait_for_response(conn) < 0 ||
+      rpc_read(conn, &pushed, sizeof(pushed)) < 0 || rpc_read_end(conn) < 0) {
+    return -1;
+  }
+  return pushed == 1 ? 1 : 0;
+}
+
+// Streams the whole linear source into `pipeline`'s slots from fill sequence
+// `first`, one round trip for the copy: 1 when it arrived, 0 when the client
+// could not push it, -1 when it failed.
+static int lupine_stream_client_host(conn_t *conn, const lupine_htod_copy &copy,
+                                     lupine_htod_pipeline *pipeline,
+                                     uint32_t first) {
+  // A device-to-host copy into this source that the stream ran before it got
+  // here is numbered by now; the client applies it before reading.
+  uint64_t delivered = lupine_dtoh_watermark(conn);
+  uint64_t copy_id =
+      lupine_open_bulk_landing(nullptr, copy.bytes, pipeline, first);
+  if (copy_id == 0) {
+    return 0;
+  }
+  int pushed =
+      lupine_request_bulk_push(conn, copy, delivered, 0, copy.bytes, copy_id);
+  bool landed = lupine_close_bulk_landing(copy_id, pushed == 1);
+  return pushed < 0 || (pushed == 1 && !landed) ? -1 : pushed;
+}
+
 static int lupine_fetch_client_host(conn_t *conn, const lupine_htod_copy &copy,
                                     const lupine_htod_fragment &fragment,
                                     unsigned char *destination) {
-  // A device-to-host copy into this source that the stream ran before it got
-  // here is numbered by now; the client applies it before reading.
   uint64_t delivered = lupine_dtoh_watermark(conn);
   // A linear source can come straight into `destination` over the bulk
   // connections.
@@ -1355,25 +1398,11 @@ static int lupine_fetch_client_host(conn_t *conn, const lupine_htod_copy &copy,
     copy_id = lupine_open_bulk_landing(destination, fragment.bytes);
   }
   if (copy_id != 0) {
-    uint8_t pushed = 0;
-    int failed =
-        rpc_write_start_request(conn,
-                                LUPINE_SIDE_EFFECT_READ_HOST_MEMORY_BULK) <
-                0 ||
-        rpc_write(conn, &delivered, sizeof(delivered)) < 0 ||
-        rpc_write(conn, &copy.source, sizeof(copy.source)) < 0 ||
-        rpc_write(conn, &fragment.logical_offset,
-                  sizeof(fragment.logical_offset)) < 0 ||
-        rpc_write(conn, &fragment.bytes, sizeof(fragment.bytes)) < 0 ||
-        rpc_write(conn, &copy_id, sizeof(copy_id)) < 0 ||
-        rpc_wait_for_response(conn) < 0 ||
-        rpc_read(conn, &pushed, sizeof(pushed)) < 0 ||
-        (pushed == 0 && rpc_read(conn, destination, fragment.bytes) < 0) ||
-        rpc_read_end(conn) < 0;
-    bool landed = lupine_close_bulk_landing(copy_id, !failed && pushed == 1);
-    // 2: the source is device memory the plain read proxies.
-    if (failed || pushed != 2) {
-      return landed && !failed ? 0 : -1;
+    int pushed = lupine_request_bulk_push(
+        conn, copy, delivered, fragment.logical_offset, fragment.bytes, copy_id);
+    bool landed = lupine_close_bulk_landing(copy_id, pushed == 1);
+    if (pushed != 0) {
+      return pushed == 1 && landed ? 0 : -1;
     }
   }
   if (rpc_write_start_request(conn, LUPINE_SIDE_EFFECT_READ_HOST_MEMORY) <
@@ -2305,6 +2334,28 @@ public:
     return wait_for_source ? source_read.get() : CUDA_SUCCESS;
   }
 
+  // Where byte `offset` of the copy filling from `first` lands, once its slot's
+  // previous fragment is copied out; null when the bulk connections are gone.
+  unsigned char *reserve(uint32_t first, uint64_t offset) {
+    uint32_t sequence = first + static_cast<uint32_t>(offset / slot_bytes);
+    if (!wait_copied_out(sequence)) {
+      return nullptr;
+    }
+    return slot(sequence % slot_count) + offset % slot_bytes;
+  }
+
+  // Publishes a fragment once all of its bytes have landed.
+  void landed(uint32_t first, uint64_t total, uint64_t offset, uint64_t bytes) {
+    uint64_t start = offset / slot_bytes * slot_bytes;
+    uint32_t sequence = first + static_cast<uint32_t>(offset / slot_bytes);
+    size_t index = sequence % slot_count;
+    if (landed_[index].fetch_add(bytes) + bytes ==
+        std::min<uint64_t>(slot_bytes, total - start)) {
+      landed_[index] = 0;
+      publish(counter(index), fill_for(sequence));
+    }
+  }
+
 private:
   static constexpr size_t kCounterBytes = 4096;
   static constexpr size_t kStorageBytes = kCounterBytes + slot_count * slot_bytes;
@@ -2325,22 +2376,46 @@ private:
     __atomic_store_n(counter, value, __ATOMIC_RELEASE);
   }
 
+  bool wait_copied_out(uint32_t sequence) {
+    if (sequence < slot_count) {
+      return true;
+    }
+    uint32_t *copied = counter(slot_count + sequence % slot_count);
+    while (static_cast<int32_t>(__atomic_load_n(copied, __ATOMIC_ACQUIRE) -
+                                fill_for(sequence - slot_count)) < 0) {
+      if (lupine_bulk_lost()) {
+        return false;
+      }
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    return true;
+  }
+
   CUresult fill(conn_t *conn, const lupine_htod_copy &copy, CUevent reached,
                 uint32_t first, size_t fragments) {
     CUresult result = CUDA_SUCCESS;
     lupine_with_pushed_context(context_,
                                [&] { result = cuEventSynchronize(reached); });
+    int streamed = result == CUDA_SUCCESS
+                       ? lupine_stream_client_host(conn, copy, this, first)
+                       : 0;
+    if (streamed != 0) {
+      if (streamed < 0) {
+        LUPINE_LOG_ERROR("HtoD pull transport failed");
+        for (size_t i = 0; i < fragments; ++i) {
+          publish(counter((first + i) % slot_count), fill_for(first + i));
+        }
+        for (auto &bytes : landed_) {
+          bytes = 0;
+        }
+        return CUDA_ERROR_DEVICE_UNAVAILABLE;
+      }
+      return CUDA_SUCCESS;
+    }
     for (size_t i = 0; i < fragments; ++i) {
       uint32_t sequence = first + static_cast<uint32_t>(i);
       size_t index = sequence % slot_count;
-      // The slot's previous fragment has been copied out.
-      if (sequence >= slot_count) {
-        uint32_t *copied = counter(slot_count + index);
-        while (static_cast<int32_t>(__atomic_load_n(copied, __ATOMIC_ACQUIRE) -
-                                    fill_for(sequence - slot_count)) < 0) {
-          std::this_thread::sleep_for(std::chrono::microseconds(20));
-        }
-      }
+      (void)wait_copied_out(sequence);
       size_t offset = i * slot_bytes;
       lupine_htod_fragment fragment = copy.fragment(offset, slot_bytes);
       if (result == CUDA_SUCCESS &&
@@ -2359,6 +2434,7 @@ private:
   CUdeviceptr device_ = 0;
   CUstream stream_ = nullptr;
   uint32_t next_fill_ = 0;
+  std::array<std::atomic<uint64_t>, slot_count> landed_ = {};
 };
 
 static bool lupine_htod_pipeline_fits(const lupine_htod_copy &copy) {
@@ -2962,9 +3038,12 @@ struct lupine_bulk_chunk {
 
 struct lupine_bulk_staging {
   bool published = false;
-  // A host destination takes its chunks directly, up to host_bytes.
+  // A host destination takes its chunks directly, up to host_bytes, as does a
+  // pipeline's slots from fill sequence pipeline_first.
   unsigned char *host = nullptr;
   size_t host_bytes = 0;
+  lupine_htod_pipeline *pipeline = nullptr;
+  uint32_t pipeline_first = 0;
   // A copy that failed before lending buffers discards its chunks.
   bool discard = false;
   size_t capacity = 0;
@@ -2992,18 +3071,29 @@ static int lupine_land_bulk_chunk(uint64_t copy_id, uint64_t offset,
                                   uint64_t bytes, Receive receive) {
   unsigned char *destination = nullptr;
   lupine_dtoh_staging buffer;
+  lupine_htod_pipeline *pipeline = nullptr;
+  uint32_t first = 0;
+  uint64_t total = 0;
   {
     std::unique_lock<std::mutex> lock(lupine_bulk_staging_mutex);
     lupine_bulk_staging &staging = lupine_bulk_stagings[copy_id];
     lupine_bulk_staging_progress.wait(lock, [&] {
       return lupine_bulk_connection_lost ||
-             (staging.published && (staging.host != nullptr ||
-                                    staging.discard || !staging.free.empty()));
+             (staging.published &&
+              (staging.host != nullptr || staging.pipeline != nullptr ||
+               staging.discard || !staging.free.empty()));
     });
     if (lupine_bulk_connection_lost) {
       return -1;
     }
-    if (staging.host != nullptr) {
+    if (staging.pipeline != nullptr) {
+      if (offset <= staging.host_bytes &&
+          bytes <= staging.host_bytes - offset) {
+        pipeline = staging.pipeline;
+        first = staging.pipeline_first;
+        total = staging.host_bytes;
+      }
+    } else if (staging.host != nullptr) {
       if (offset <= staging.host_bytes &&
           bytes <= staging.host_bytes - offset) {
         destination = staging.host + offset;
@@ -3014,7 +3104,20 @@ static int lupine_land_bulk_chunk(uint64_t copy_id, uint64_t offset,
       destination = static_cast<unsigned char *>(buffer.host);
     }
   }
-  if (receive(destination, bytes) < 0) {
+  if (pipeline != nullptr) {
+    // A chunk may span two slots.
+    for (uint64_t done = 0; done < bytes;) {
+      uint64_t at = offset + done;
+      uint64_t piece = std::min<uint64_t>(
+          bytes - done,
+          lupine_htod_pipeline::slot_bytes - at % lupine_htod_pipeline::slot_bytes);
+      if (receive(pipeline->reserve(first, at), piece) < 0) {
+        return -1;
+      }
+      pipeline->landed(first, total, at, piece);
+      done += piece;
+    }
+  } else if (receive(destination, bytes) < 0) {
     return -1;
   }
   std::lock_guard<std::mutex> lock(lupine_bulk_staging_mutex);
@@ -3050,7 +3153,9 @@ int handle_lupineBulkChunk(conn_t *conn) {
       });
 }
 
-static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes) {
+static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes,
+                                         lupine_htod_pipeline *pipeline,
+                                         uint32_t first) {
   // Above any id a client numbers its own copies with.
   static std::atomic<uint64_t> next_landing{uint64_t{1} << 61};
   if (lupine_raw_bulk_connections.load() == 0) {
@@ -3065,6 +3170,8 @@ static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes) {
   staging.published = true;
   staging.host = host;
   staging.host_bytes = bytes;
+  staging.pipeline = pipeline;
+  staging.pipeline_first = first;
   lupine_bulk_staging_progress.notify_all();
   return copy_id;
 }
