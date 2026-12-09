@@ -5285,15 +5285,27 @@ struct lupine_shared_staging {
   bool attempted = false;
   unsigned char *view = nullptr;
   uintptr_t server = 0;
+  CUdeviceptr device = 0;
   size_t size = 0;
   std::deque<region> used;
   size_t head = 0;
+  // The stream writes the sequence of each device-to-host piece it has run,
+  // once a first mark shows the GPU can.
+  uint32_t piece_sequence = 0;
+  std::unordered_map<CUcontext, bool> marks;
 };
 
 static constexpr size_t kLupineSharedStagingBytes = size_t{32} << 20;
+// The last page holds the device-to-host piece counter.
+static constexpr size_t kLupineSharedStagingRing =
+    kLupineSharedStagingBytes - 4096;
 // Larger pageable copies stripe over the bulk connections, whose threads copy
 // in parallel and go faster.
-static constexpr size_t kLupineSharedStagingMaxCopy = size_t{1} << 20;
+static constexpr size_t kLupineSharedStagingMaxCopy = size_t{8} << 20;
+static_assert(kLupineSharedStagingMaxCopy <= kLupineSharedStagingRing / 2,
+              "a copy has to fit the ring beside a reclaimed one");
+// Staged in pieces, so the CPU's copy of one overlaps the GPU's of another.
+static constexpr size_t kLupineSharedStagingPiece = size_t{1} << 20;
 
 struct lupine_shared_stagings {
   std::mutex mutex;
@@ -5359,7 +5371,8 @@ static bool lupine_shared_staging_ready_locked(conn_t *conn,
   }
   staging.view = static_cast<unsigned char *>(view);
   staging.server = reinterpret_cast<uintptr_t>(server);
-  staging.size = kLupineSharedStagingBytes;
+  staging.device = device;
+  staging.size = kLupineSharedStagingRing;
   return true;
 #else
   (void)conn;
@@ -5439,13 +5452,113 @@ static bool lupine_host_range_tracked(const void *host, size_t bytes) {
   return lupine_host_range_registered_locked(start, bytes);
 }
 
+static void lupine_staging_relax() {
+#if defined(__x86_64__)
+  __builtin_ia32_pause();
+#elif defined(__aarch64__)
+  asm volatile("yield");
+#endif
+}
+
 static bool lupine_shared_staging_fits(size_t bytes) {
   return bytes != 0 && bytes <= kLupineSharedStagingMaxCopy &&
          lupine_active_stream_captures.load(std::memory_order_relaxed) == 0;
 }
 
+// One core copies out of staging well below the rate the GPU fills it, so a
+// helper thread copies half of each large piece.
+class lupine_copy_out_helper {
+public:
+  void copy(unsigned char *dst, const unsigned char *src, size_t bytes) {
+    if (bytes < (size_t{256} << 10) || !started()) {
+      memcpy(dst, src, bytes);
+      return;
+    }
+    size_t half = (bytes / 2 + 4095) & ~size_t{4095};
+    job other{dst + half, src + half, bytes - half};
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      jobs_.push_back(&other);
+      queued_.fetch_add(1, std::memory_order_release);
+    }
+    work_.notify_one();
+    memcpy(dst, src, half);
+    // Takes back a half the helper has not started, so it never waits on one.
+    bool reclaimed = false;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = std::find(jobs_.begin(), jobs_.end(), &other);
+      if (it != jobs_.end()) {
+        jobs_.erase(it);
+        queued_.fetch_sub(1, std::memory_order_relaxed);
+        reclaimed = true;
+      }
+    }
+    if (reclaimed) {
+      memcpy(other.dst, other.src, other.bytes);
+      return;
+    }
+    while (!other.done.load(std::memory_order_acquire)) {
+      lupine_staging_relax();
+    }
+  }
+
+private:
+  struct job {
+    unsigned char *dst;
+    const unsigned char *src;
+    size_t bytes;
+    std::atomic<bool> done{false};
+  };
+
+  bool started() {
+    std::call_once(start_, [this] {
+      try {
+        std::thread([this] { run(); }).detach();
+        running_ = true;
+      } catch (const std::system_error &) {
+      }
+    });
+    return running_;
+  }
+
+  void run() {
+    for (;;) {
+      // Pieces come back to back, so it spins briefly before sleeping.
+      auto until =
+          std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+      while (queued_.load(std::memory_order_acquire) == 0 &&
+             std::chrono::steady_clock::now() < until) {
+        lupine_staging_relax();
+      }
+      job *next = nullptr;
+      {
+        std::unique_lock<std::mutex> lock(mutex_);
+        work_.wait(lock, [this] { return !jobs_.empty(); });
+        next = jobs_.front();
+        jobs_.pop_front();
+        queued_.fetch_sub(1, std::memory_order_relaxed);
+      }
+      memcpy(next->dst, next->src, next->bytes);
+      next->done.store(true, std::memory_order_release);
+    }
+  }
+
+  std::once_flag start_;
+  bool running_ = false;
+  std::mutex mutex_;
+  std::condition_variable work_;
+  std::deque<job *> jobs_;
+  std::atomic<int> queued_{0};
+};
+
+static lupine_copy_out_helper &lupine_copy_out() {
+  static auto *helper = new lupine_copy_out_helper();
+  return *helper;
+}
+
 // A pageable destination on this host: the server copies into shared staging
-// in place, and the bytes are copied out once the stream has run the copy.
+// in place, and each piece is copied out once the stream has run it.
 static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
                                CUdeviceptr srcDevice, size_t bytes,
                                CUstream stream, CUresult *out) {
@@ -5463,19 +5576,89 @@ static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
   if (*out != CUDA_SUCCESS) {
     return true;
   }
-  void *client_dst = staging->view + offset;
-  void *server_host = reinterpret_cast<void *>(staging->server + offset);
+  auto *counter = reinterpret_cast<std::atomic<uint32_t> *>(
+      staging->view + kLupineSharedStagingRing);
+  CUdeviceptr counter_device = staging->device + kLupineSharedStagingRing;
+  size_t piece = kLupineSharedStagingPiece;
+  size_t pieces = (bytes + piece - 1) / piece;
+  uint32_t first_sequence = staging->piece_sequence + 1;
+  CUcontext context = nullptr;
+  (void)cuCtxGetCurrent(&context);
+  auto known = staging->marks.find(context);
+  int marks = known == staging->marks.end() ? -1 : known->second ? 1 : 0;
   uint8_t refresh = 2;
+  bool sent = true;
+  for (size_t k = 0; sent && k < pieces; ++k) {
+    size_t at = k * piece;
+    size_t count = std::min(piece, bytes - at);
+    void *client_dst = staging->view + offset + at;
+    void *server_host = reinterpret_cast<void *>(staging->server + offset + at);
+    CUdeviceptr src = srcDevice + at;
+    sent = lupine_prepare_rpc(conn) >= 0 &&
+           lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, stream) >=
+               0 &&
+           rpc_write(conn, &client_dst, sizeof(client_dst)) >= 0 &&
+           rpc_write(conn, &server_host, sizeof(server_host)) >= 0 &&
+           rpc_write(conn, &refresh, sizeof(refresh)) >= 0 &&
+           rpc_write(conn, &src, sizeof(src)) >= 0 &&
+           rpc_write(conn, &count, sizeof(count)) >= 0 &&
+           rpc_write(conn, &stream, sizeof(stream)) >= 0 &&
+           rpc_write_end(conn) >= 0;
+    if (sent && k + 1 < pieces && marks != 0) {
+      // Marks the piece run, so it is copied out while the next one runs.
+      uint32_t sequence = staging->piece_sequence + 1;
+      unsigned int flags = 0;
+      // The first mark is answered: a GPU without stream memory operations
+      // refuses it, and an unanswered refusal would fail the copy.
+      bool probe = marks < 0;
+      CUresult marked = CUDA_SUCCESS;
+      sent = lupine_prepare_rpc(conn) >= 0 &&
+             lupine_rpc_start_on_stream(conn, RPC_cuStreamWriteValue32_v2,
+                                        stream) >= 0 &&
+             rpc_write(conn, &stream, sizeof(stream)) >= 0 &&
+             rpc_write(conn, &counter_device, sizeof(counter_device)) >= 0 &&
+             rpc_write(conn, &sequence, sizeof(sequence)) >= 0 &&
+             rpc_write(conn, &flags, sizeof(flags)) >= 0 &&
+             (probe ? rpc_wait_for_response(conn) >= 0 &&
+                          rpc_read(conn, &marked, sizeof(marked)) >= 0 &&
+                          rpc_read_end(conn) >= 0
+                    : rpc_write_end(conn) >= 0);
+      if (sent && probe) {
+        marks = marked == CUDA_SUCCESS ? 1 : 0;
+        staging->marks[context] = marks == 1;
+      }
+      if (sent && marked == CUDA_SUCCESS) {
+        staging->piece_sequence = sequence;
+      }
+    }
+  }
+  // A piece still unmarked after a while is left for the synchronize, which
+  // also returns any error.
+  auto *destination = static_cast<unsigned char *>(dstHost);
+  size_t copied = 0;
+  for (size_t k = 0; sent && marks > 0 && k + 1 < pieces; ++k) {
+    uint32_t sequence = first_sequence + static_cast<uint32_t>(k);
+    auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::microseconds(200);
+    bool marked = false;
+    for (uint32_t spin = 1;; ++spin) {
+      marked = static_cast<int32_t>(counter->load(std::memory_order_acquire) -
+                                    sequence) >= 0;
+      if (marked ||
+          ((spin & 63) == 0 && std::chrono::steady_clock::now() >= deadline)) {
+        break;
+      }
+      lupine_staging_relax();
+    }
+    if (!marked) {
+      break;
+    }
+    lupine_copy_out().copy(destination + copied,
+                           staging->view + offset + copied, piece);
+    copied += piece;
+  }
   CUresult result = CUDA_SUCCESS;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuMemcpyDtoHAsync_v2, stream) < 0 ||
-      rpc_write(conn, &client_dst, sizeof(client_dst)) < 0 ||
-      rpc_write(conn, &server_host, sizeof(server_host)) < 0 ||
-      rpc_write(conn, &refresh, sizeof(refresh)) < 0 ||
-      rpc_write(conn, &srcDevice, sizeof(srcDevice)) < 0 ||
-      rpc_write(conn, &bytes, sizeof(bytes)) < 0 ||
-      rpc_write(conn, &stream, sizeof(stream)) < 0 || rpc_write_end(conn) < 0 ||
-      lupine_prepare_rpc(conn) < 0 ||
+  if (!sent || lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, stream) < 0 ||
       rpc_write(conn, &stream, sizeof(stream)) < 0 ||
       rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
@@ -5485,7 +5668,8 @@ static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
     return true;
   }
   if (result == CUDA_SUCCESS) {
-    memcpy(dstHost, staging->view + offset, bytes);
+    lupine_copy_out().copy(destination + copied,
+                           staging->view + offset + copied, bytes - copied);
   }
   *out = result;
   return true;
@@ -5837,15 +6021,20 @@ static bool lupine_staged_htod(conn_t *conn, int rpc_op, CUdeviceptr dstDevice,
   if (*out != CUDA_SUCCESS) {
     return true;
   }
-  lupine_stream_copy_for_dma(staging->view + offset, srcHost, bytes);
-  state.wire_source = reinterpret_cast<const void *>(staging->server + offset);
-  CUdeviceptr dst = dstDevice;
-  size_t count = bytes;
-  *out = CUDA_SUCCESS;
-  if (!lupine_send_htod_rpc(conn, rpc_op, dst, srcHost, count, stream, state,
-                            fire_and_forget, out)) {
-    *out = CUDA_ERROR_DEVICE_UNAVAILABLE;
-    return true;
+  const auto *source = static_cast<const unsigned char *>(srcHost);
+  size_t piece = kLupineSharedStagingPiece;
+  for (size_t done = 0; done < bytes && *out == CUDA_SUCCESS; done += piece) {
+    size_t count = std::min(piece, bytes - done);
+    lupine_stream_copy_for_dma(staging->view + offset + done, source + done,
+                               count);
+    state.wire_source =
+        reinterpret_cast<const void *>(staging->server + offset + done);
+    CUdeviceptr dst = dstDevice + done;
+    if (!lupine_send_htod_rpc(conn, rpc_op, dst, source + done, count, stream,
+                              state, fire_and_forget, out)) {
+      *out = CUDA_ERROR_DEVICE_UNAVAILABLE;
+      return true;
+    }
   }
   // An answered synchronous copy has already run, and a failed one never will.
   if (*out == CUDA_SUCCESS && (fire_and_forget || stream != nullptr)) {
