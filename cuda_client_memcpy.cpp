@@ -6306,10 +6306,6 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
     return cuMemcpyDtoH_v2(dstHost, srcDevice, ByteCount);
   }
   if (lupine_route_is_local(route)) {
-    if (ByteCount != 0 && lupine_dtoh_blocks(dstHost, ByteCount, hStream)) {
-      return lupine_call_real_cuda_fn("cuMemcpyDtoH_v2", dstHost, srcDevice,
-                                      ByteCount);
-    }
     return lupine_call_real_cuda_fn("cuMemcpyDtoHAsync_v2", dstHost, srcDevice,
                                     ByteCount, hStream);
   }
