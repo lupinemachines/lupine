@@ -498,6 +498,10 @@ static size_t lupine_dtoh_raw_bulk_threshold(conn_t *conn) {
 }
 // Raw bulk connections this client has open.
 static std::atomic<int> lupine_raw_bulk_connections{0};
+// A tunnel can land pinned uploads too, but does not speak raw DtoH frames.
+// Once a lane is lost the session stops accepting landings altogether.
+static std::atomic<bool> lupine_tunnel_ready{false};
+void lupine_server_tunnel_ready() { lupine_tunnel_ready = true; }
 
 struct lupine_dtoh_push {
   conn_t *conn = nullptr;
@@ -3271,7 +3275,7 @@ static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes,
                                          uint32_t first) {
   // Above any id a client numbers its own copies with.
   static std::atomic<uint64_t> next_landing{uint64_t{1} << 61};
-  if (lupine_raw_bulk_connections.load() == 0) {
+  if (!lupine_tunnel_ready && lupine_raw_bulk_connections.load() == 0) {
     return 0;
   }
   uint64_t copy_id = next_landing.fetch_add(1);

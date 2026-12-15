@@ -41,6 +41,8 @@ struct lupine_bulk_lanes {
   unsigned int count = 0;
   bool failed = false;
   bool raw = false;
+  bool tunneled = false;
+  bool extended() const { return raw || tunneled; }
   conn_t *conn[LUPINE_BULK_CONNECTIONS_MAX] = {};
   int32_t stream[LUPINE_BULK_CONNECTIONS_MAX] = {};
   lupine_socket_t fd[LUPINE_BULK_CONNECTIONS_MAX] = {};

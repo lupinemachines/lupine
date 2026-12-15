@@ -7468,10 +7468,10 @@ void *rpc_client_dispatch_thread(void *arg) {
         const auto *source = static_cast<const unsigned char *>(
             lupine_mapped_host_read_source(data, logical_offset + bytes));
         lupine_in_host_callback = false;
-        pushed = lupine_try_raw_bulk_push(conn, copy_id, source + logical_offset,
-                                          bytes)
-                     ? 1
-                     : 0;
+        pushed =
+            lupine_try_bulk_push(conn, copy_id, source + logical_offset, bytes)
+                ? 1
+                : 0;
       }
       if (rpc_write_start_response(conn, request_id) < 0 ||
           rpc_write(conn, &pushed, sizeof(pushed)) < 0 ||

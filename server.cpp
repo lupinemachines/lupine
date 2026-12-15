@@ -1,4 +1,5 @@
 #include <atomic>
+#include <cctype>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -28,6 +29,9 @@
 
 #include "dispatch.h"
 #include "ipc.h"
+#ifdef __linux__
+#include "ipc_message.h"
+#endif
 #include "lupine_log.h"
 #include "monitoring.h"
 #include "process_handoff.h"
@@ -48,6 +52,7 @@
 
 // Empty where bulk connections are unsupported, so no token is handed out.
 static std::string lupine_child_bulk_token;
+static std::string lupine_bulk_tunnel;
 
 #ifndef _WIN32
 static volatile sig_atomic_t lupine_parent_termination_requested = 0;
@@ -219,7 +224,7 @@ static int rpc_server_dispatch(conn_t *conn, int op) {
   return -1;
 }
 
-static void lupine_serve_lanes(conn_t &conn) {
+static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
   std::unordered_map<int32_t, std::shared_ptr<lupine_lane>> lanes;
   while (!conn.closed) {
     for (auto it = lanes.begin(); it != lanes.end();) {
@@ -244,13 +249,22 @@ static void lupine_serve_lanes(conn_t &conn) {
 
     auto lane = std::make_shared<lupine_lane>();
     lane->id = stream_id;
-    lane->worker = std::thread([&conn, lane]() {
+    lane->worker = std::thread([&conn, lane, bulk]() {
       if (rpc_bind_http2_stream(&conn, lane->id) == 0) {
         while (!conn.closed) {
           int op = rpc_dispatch(&conn, 0);
           if (op < 0) {
             break;
           }
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+          if (bulk && op != LUPINE_RPC_lupineBulkChunk &&
+              op != LUPINE_RPC_lupineBulkRead) {
+            rpc_shutdown_transport_socket(&conn);
+            break;
+          }
+#else
+          (void)bulk;
+#endif
           if (rpc_server_dispatch(&conn, op) < 0) {
             // A failed async handler cannot satisfy another lane's prefix.
             rpc_shutdown_transport_socket(&conn);
@@ -287,7 +301,7 @@ static void lupine_serve_bulk_connection(int fd,
                                          rpc_http2_server_metadata metadata) {
   unsigned char preamble[LUPINE_BULK_PREAMBLE_BYTES];
   size_t consumed = 0;
-  while (consumed < sizeof(preamble)) {
+  while (!metadata.bulk_tunnel && consumed < sizeof(preamble)) {
     ssize_t n = recv(fd, preamble + consumed, sizeof(preamble) - consumed, 0);
     if (n < 0 && errno == EINTR) {
       continue;
@@ -299,8 +313,8 @@ static void lupine_serve_bulk_connection(int fd,
     consumed += static_cast<size_t>(n);
   }
 #ifdef LUPINE_BUILD_CUDA_BACKEND
-  if (memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
-             LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
+  if (!metadata.bulk_tunnel && memcmp(preamble, LUPINE_BULK_RAW_PREAMBLE_MAGIC,
+                                      LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
     lupine_server_serve_raw_bulk(fd);
     lupine_server_bulk_connection_lost();
     close(fd);
@@ -310,7 +324,11 @@ static void lupine_serve_bulk_connection(int fd,
   conn_t conn = {};
   rpc_conn_init(&conn, fd, 1);
   if (rpc_http2_server_init_with_metadata(&conn, &metadata) == 0) {
-    lupine_serve_lanes(conn);
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+    if (metadata.bulk_tunnel)
+      lupine_server_tunnel_ready();
+#endif
+    lupine_serve_lanes(conn, metadata.bulk_tunnel != nullptr);
   }
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   lupine_server_bulk_connection_lost();
@@ -345,6 +363,7 @@ int client_handler(lupine_socket_t connfd) {
       lupine_child_bulk_token.empty() ? nullptr
                                       : lupine_child_bulk_token.c_str(),
       shared_host.empty() ? nullptr : shared_host.c_str(),
+      lupine_bulk_tunnel.empty() ? nullptr : lupine_bulk_tunnel.c_str(),
   };
 
   // Identify the protocol before any RPC state exists: HTTP/2 preface means
@@ -467,6 +486,27 @@ int lupine_server_serve_connection_v1(int fd) {
     lupine_socket_close(fd);
     return EXIT_FAILURE;
   }
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  // The embedding supervisor queues the token before exec (server_api.h).
+  if (const char *value = getenv("LUPINE_SERVER_BULK_FD")) {
+    char *end = nullptr;
+    long broker = strtol(value, &end, 10);
+    char token[32];
+    int type;
+    socklen_t size = sizeof(type);
+    if (*value && !*end && broker >= 3 && broker <= INT_MAX && broker != fd &&
+        getsockopt(static_cast<int>(broker), SOL_SOCKET, SO_TYPE, &type,
+                   &size) == 0 &&
+        type == SOCK_SEQPACKET &&
+        lupine_ipc::receive_message(static_cast<int>(broker), token, nullptr,
+                                    MSG_DONTWAIT) &&
+        std::all_of(token, token + sizeof(token),
+                    [](unsigned char c) { return std::isxdigit(c); })) {
+      lupine_child_bulk_fd = static_cast<int>(broker);
+      lupine_bulk_tunnel.assign(token, sizeof(token));
+    }
+  }
+#endif
   // The embedding application owns checkpoint publication and restore.
   return lupine_serve_inherited_connection(fd, false);
 }

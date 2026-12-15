@@ -205,6 +205,7 @@ struct h2_transport {
   std::string peer_cuda_version;
   std::string peer_bulk_token;
   std::string peer_bulk_raw;
+  std::string bulk_tunnel;
   std::string peer_shared_host;
   std::string server_version;
   std::string server_bulk_token;
@@ -553,6 +554,7 @@ constexpr char kLupineWorkloadIdHeader[] = "x-lupine-workload-id";
 constexpr char kLupineVaBaseHeader[] = "x-lupine-va-base";
 constexpr char kLupineVaSizeHeader[] = "x-lupine-va-size";
 constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
+constexpr char kLupineBulkTunnelHeader[] = "x-lupine-bulk-tunnel";
 constexpr char kLupineBulkRawHeader[] = "x-lupine-bulk-raw";
 constexpr char kLupineSharedHostHeader[] = "x-lupine-shared-host";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
@@ -607,6 +609,10 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (!transport->server_version.empty()) {
     headers[count++] =
         h2_nv(kLupineCudaVersionHeader, transport->server_version.c_str());
+  }
+  if (!transport->bulk_tunnel.empty()) {
+    headers[count++] =
+        h2_nv(kLupineBulkTunnelHeader, transport->bulk_tunnel.c_str());
   }
   if (!transport->server_bulk_token.empty()) {
     headers[count++] =
@@ -870,6 +876,7 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
   h2_store_header(header, text,
                   {{kLupineCudaVersionHeader, &transport->peer_cuda_version},
                    {kLupineBulkTokenHeader, &transport->peer_bulk_token},
+                   {kLupineBulkTunnelHeader, &transport->bulk_tunnel},
                    {kLupineBulkRawHeader, &transport->peer_bulk_raw},
                    {kLupineSharedHostHeader, &transport->peer_shared_host},
                    {kLupineVaWindowBaseHeader, &transport->peer_window_base},
@@ -1463,6 +1470,7 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   transport->peer_cuda_version.clear();
   transport->peer_bulk_token.clear();
   transport->peer_bulk_raw.clear();
+  transport->bulk_tunnel.clear();
   transport->peer_shared_host.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
@@ -1477,6 +1485,10 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   headers[count++] = h2_nv(":authority", "lupine");
   if (!probe) {
     count += h2_encoding_headers(transport->send_encoding, &headers[count]);
+    if (!conn->bulk_tunnel.empty()) {
+      headers[count++] =
+          h2_nv(kLupineBulkTunnelHeader, conn->bulk_tunnel.c_str());
+    }
     if (!conn->workload_id.empty()) {
       headers[count++] =
           h2_nv(kLupineWorkloadIdHeader, conn->workload_id.c_str());
@@ -1531,6 +1543,9 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   }
   if (metadata != nullptr && metadata->backend_version != nullptr) {
     transport->server_version = metadata->backend_version;
+  }
+  if (metadata != nullptr && metadata->bulk_tunnel != nullptr) {
+    transport->bulk_tunnel = metadata->bulk_tunnel;
   }
   if (metadata != nullptr && metadata->bulk_token != nullptr) {
     transport->server_bulk_token = metadata->bulk_token;
@@ -2135,6 +2150,16 @@ const char *rpc_http2_peer_shared_host(conn_t *conn) {
                          : transport->peer_shared_host.c_str();
   pthread_mutex_unlock(&transport->session_mutex);
   return name;
+}
+
+std::string rpc_http2_peer_bulk_tunnel(conn_t *conn) {
+  if (!conn || !conn->http2)
+    return {};
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  auto token = transport->bulk_tunnel;
+  pthread_mutex_unlock(&transport->session_mutex);
+  return token;
 }
 
 bool rpc_http2_peer_bulk_raw(conn_t *conn) {
