@@ -156,28 +156,58 @@ static bool lupine_raw_bulk_read(int fd, uint64_t copy_id, unsigned char *data,
          lupine_raw_bulk_receive(fd, data, size);
 }
 
-// Sends data[0, bytes) as copy copy_id's chunks over every raw lane. The
-// caller holds lanes->mutex.
-static bool lupine_raw_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
-                                   const unsigned char *data, size_t bytes,
-                                   size_t chunk_size) {
+#endif
+
+struct lupine_bulk_chunk_header {
+  int request_id;
+  int op;
+  // No ticket: the copy RPC on the caller's lane orders the chunks.
+  uint64_t ticket;
+  uint64_t copy_id;
+  uint64_t total;
+  uint64_t offset;
+  uint64_t bytes;
+};
+
+// The caller holds lanes->mutex. Faster lanes claim more chunks.
+static bool lupine_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
+                               const unsigned char *data, size_t bytes,
+                               size_t chunk_size) {
   size_t chunks = (bytes + chunk_size - 1) / chunk_size;
-  std::atomic<size_t> next_chunk{0};
+  std::atomic<size_t> next{0};
   std::atomic<bool> sent{true};
-  auto feed = [&](unsigned int lane) {
-    for (size_t chunk = next_chunk.fetch_add(1); chunk < chunks && sent;
-         chunk = next_chunk.fetch_add(1)) {
+  auto feed = [&](unsigned lane) {
+    while (sent) {
+      size_t chunk = next.fetch_add(1);
+      if (chunk >= chunks) {
+        return;
+      }
       size_t offset = chunk * chunk_size;
-      lupine_raw_bulk_header header;
-      header.op = LUPINE_RAW_BULK_CHUNK;
-      header.copy_id = copy_id;
-      header.total = bytes;
-      header.offset = offset;
-      header.bytes = std::min(chunk_size, bytes - offset);
-      struct iovec iov[] = {
-          {&header, sizeof(header)},
-          {const_cast<unsigned char *>(data + offset), header.bytes}};
-      if (lupine_raw_send(lanes->fd[lane], iov, 2) < 0) {
+      size_t size = std::min(chunk_size, bytes - offset);
+#ifndef _WIN32
+      if (lanes->raw) {
+        lupine_raw_bulk_header header;
+        header.op = LUPINE_RAW_BULK_CHUNK;
+        header.copy_id = copy_id;
+        header.total = bytes;
+        header.offset = offset;
+        header.bytes = size;
+        struct iovec iov[] = {
+            {&header, sizeof(header)},
+            {const_cast<unsigned char *>(data + offset), size}};
+        if (lupine_raw_send(lanes->fd[lane], iov, 2) < 0) {
+          sent = false;
+        }
+        continue;
+      }
+#endif
+      lupine_bulk_chunk_header header = {
+          2,   LUPINE_RPC_lupineBulkChunk, ~uint64_t{0}, copy_id, bytes, offset,
+          size};
+      rpc_write_cursor cursors[] = {{&header, sizeof(header)},
+                                    {data + offset, size}};
+      if (rpc_http2_write_stream(lanes->conn[lane], lanes->stream[lane],
+                                 cursors, 2) < 0) {
         sent = false;
       }
     }
@@ -185,7 +215,6 @@ static bool lupine_raw_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
   lupine_run_lanes(lanes, lupine_lanes_for_chunks(lanes, chunks), feed);
   return sent;
 }
-#endif
 
 bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
                               const void *data, size_t bytes) {
@@ -199,9 +228,9 @@ bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
     pthread_mutex_unlock(&lanes->mutex);
     return false;
   }
-  if (!lupine_raw_push_chunks(lanes, copy_id,
-                              static_cast<const unsigned char *>(data), bytes,
-                              lupine_bulk_chunk_for(bytes, lanes->count))) {
+  if (!lupine_push_chunks(lanes, copy_id,
+                          static_cast<const unsigned char *>(data), bytes,
+                          lupine_bulk_chunk_for(bytes, lanes->count))) {
     lanes->failed = true;
   }
   pthread_mutex_unlock(&lanes->mutex);
@@ -1495,8 +1524,19 @@ struct lupine_dtoh_receiver {
   std::thread thread;
   conn_t *bulk_conn = nullptr;
   int32_t bulk_stream = -1;
-  lupine_socket_t bulk_fd = LUPINE_INVALID_SOCKET;
   lupine_push_pipeline *pipeline = nullptr;
+
+  void apply(uint64_t number) {
+    std::lock_guard<std::mutex> lock(mutex);
+    applied.store(number, std::memory_order_release);
+    applied_changed.notify_all();
+  }
+
+  void stop() {
+    std::lock_guard<std::mutex> lock(mutex);
+    stopped.store(true, std::memory_order_release);
+    applied_changed.notify_all();
+  }
 };
 
 // The copy id of a delivery that carries no bytes: its copy wrote the server's
@@ -1583,286 +1623,186 @@ struct lupine_push_job {
   bool aliased = false;
   bool pinned_destination = false;
   // Connections that asked for it and have not finished.
-  unsigned int pending = 0;
-  bool assigned = false;
-  bool failed = false;
-  bool done = false;
+  unsigned pending = 0;
 };
 
-// What one connection asked for and has not finished, in request order. Each
-// waits on its own condition, so a finished chunk wakes no other.
-struct lupine_push_reader {
-  std::deque<lupine_push_job *> asked;
-  std::condition_variable wake;
-};
-
+// One worker owns a batch until all its deliveries land. It borrows the bulk
+// crew if available, otherwise it reads the dedicated socket itself. While
+// readers drain replies, the receiver keeps sending requests on those sockets.
 struct lupine_push_pipeline {
-  conn_t *conn = nullptr;
-  lupine_dtoh_receiver *receiver = nullptr;
-  lupine_bulk_lanes *lanes = nullptr;
-  lupine_socket_t own_fd = LUPINE_INVALID_SOCKET;
+  struct reader {
+    std::deque<lupine_push_job *> asked;
+    std::condition_variable wake;
+  };
+
+  conn_t *conn;
+  lupine_dtoh_receiver &receiver;
+  lupine_bulk_lanes &lanes;
   std::mutex mutex;
-  // The receiver waits here for deliveries to land, the lane holder for work.
-  std::condition_variable landed;
-  std::condition_variable wanted;
-  // Posted and not yet applied, in delivery order.
-  std::deque<std::unique_ptr<lupine_push_job>> jobs;
-  lupine_push_reader own;
-  std::vector<std::unique_ptr<lupine_push_reader>> lane;
-  bool lanes_held = false;
-  bool want_lanes = false;
-  bool stopping = false;
-  bool failed = false;
-  std::thread own_thread;
-  std::thread lanes_thread;
-};
+  std::condition_variable changed;
+  // Stable addresses, retired in delivery order.
+  std::deque<lupine_push_job> jobs;
+  std::deque<reader> readers;
+  bool active = false;
+  bool striped = false;
+  bool stopped = false;
+  std::thread worker;
 
-// Under p.mutex. A delivery that cannot be read is never applied, so callers
-// waiting for it learn the receiver stopped.
-static void lupine_push_fail(lupine_push_pipeline &p) {
-  p.failed = true;
-  p.landed.notify_all();
-  {
-    std::lock_guard<std::mutex> lock(p.receiver->mutex);
-    p.receiver->stopped.store(true, std::memory_order_release);
-  }
-  p.receiver->applied_changed.notify_all();
-}
+  lupine_push_pipeline(conn_t *c, lupine_dtoh_receiver &r, lupine_bulk_lanes &l)
+      : conn(c), receiver(r), lanes(l), readers(std::max(1u, l.count)),
+        worker(&lupine_push_pipeline::run, this) {}
 
-// Under p.mutex.
-static void lupine_push_request(lupine_push_pipeline &p, lupine_socket_t fd,
-                                lupine_push_reader &reader,
-                                lupine_push_job *job) {
-  if (!lupine_raw_bulk_request(fd, job->copy_id, job->bytes)) {
-    lupine_push_fail(p);
-    return;
-  }
-  reader.asked.push_back(job);
-  ++job->pending;
-  reader.wake.notify_one();
-}
-
-// Under p.mutex: wakes every lane reader, to stop or to see a failure.
-static void lupine_push_wake_lanes(lupine_push_pipeline &p) {
-  for (auto &reader : p.lane) {
-    reader->wake.notify_one();
-  }
-}
-
-// Under p.mutex: on the bulk lanes while held, else the push connection.
-static void lupine_push_assign(lupine_push_pipeline &p, lupine_push_job *job) {
-  job->assigned = true;
-  if (!p.lanes_held) {
-    lupine_push_request(p, p.own_fd, p.own, job);
-    return;
-  }
-  unsigned int lanes = lupine_lanes_for_chunks(
-      p.lanes, (job->bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
-                   LUPINE_BULK_CHUNK_MIN_BYTES);
-  for (unsigned int lane = 0; lane < lanes && !p.failed; ++lane) {
-    lupine_push_request(p, p.lanes->fd[lane], *p.lane[lane], job);
-  }
-}
-
-// Under p.mutex: one connection is done with `job`. Applies every finished
-// delivery at the front, in order.
-static void lupine_push_finished(lupine_push_pipeline &p, lupine_push_job *job,
-                                 bool received) {
-  if (!received) {
-    job->failed = true;
-    lupine_push_fail(p);
-  }
-  if (--job->pending == 0) {
-    job->done = true;
-  }
-  while (!p.jobs.empty() && p.jobs.front()->done) {
-    std::unique_ptr<lupine_push_job> front = std::move(p.jobs.front());
-    p.jobs.pop_front();
-    if (!p.failed &&
-        (front->failed ||
-         lupine_note_pushed_write(p.conn, front->destination, front->bytes,
-                                  front->aliased,
-                                  front->pinned_destination) < 0)) {
-      lupine_push_fail(p);
-    }
-    if (p.failed) {
-      continue;
-    }
+  ~lupine_push_pipeline() {
     {
-      std::lock_guard<std::mutex> lock(p.receiver->mutex);
-      p.receiver->applied.store(front->number, std::memory_order_release);
+      std::lock_guard<std::mutex> lock(mutex);
+      stop();
     }
-    p.receiver->applied_changed.notify_all();
+    worker.join();
   }
-  if (p.jobs.empty() && p.lanes_held) {
-    p.lanes_held = false;
-    lupine_push_wake_lanes(p);
-  }
-  p.landed.notify_all();
-}
 
-static void lupine_push_own_main(lupine_push_pipeline *p) {
-  std::unique_lock<std::mutex> lock(p->mutex);
-  for (;;) {
-    p->own.wake.wait(lock,
-                     [&] { return p->stopping || !p->own.asked.empty(); });
-    if (p->own.asked.empty()) {
+  int socket_for(unsigned i) const {
+    return striped ? lanes.fd[i] : lanes.push_fd;
+  }
+
+  void finish_batch() {
+    active = false;
+    for (auto &r : readers) {
+      r.wake.notify_one();
+    }
+    changed.notify_all();
+  }
+
+  void stop() {
+    if (stopped) {
       return;
     }
-    lupine_push_job *job = p->own.asked.front();
-    lock.unlock();
-    bool received =
-        lupine_raw_bulk_receive(p->own_fd, job->landing, job->bytes);
-    lock.lock();
-    p->own.asked.pop_front();
-    lupine_push_finished(*p, job, received);
-  }
-}
-
-static void lupine_push_lane_work(lupine_push_pipeline *p, unsigned int lane,
-                                  std::atomic<bool> *lane_failed) {
-  std::unique_lock<std::mutex> lock(p->mutex);
-  lupine_push_reader &reader = *p->lane[lane];
-  std::deque<lupine_push_job *> &asked = reader.asked;
-  for (;;) {
-    reader.wake.wait(lock, [&] { return !asked.empty() || !p->lanes_held; });
-    if (asked.empty()) {
-      return;
-    }
-    lupine_push_job *job = asked.front();
-    lock.unlock();
-    bool received =
-        lupine_raw_bulk_receive(p->lanes->fd[lane], job->landing, job->bytes);
-    if (!received) {
-      *lane_failed = true;
-    }
-    lock.lock();
-    asked.pop_front();
-    lupine_push_finished(*p, job, received);
-  }
-}
-
-// Holds the bulk lanes while deliveries are outstanding. Deliveries posted
-// while a caller's copy has them go to the push connection instead.
-static void lupine_push_lanes_main(lupine_push_pipeline *p) {
-  std::unique_lock<std::mutex> lock(p->mutex);
-  for (;;) {
-    p->wanted.wait(lock, [&] { return p->stopping || p->want_lanes; });
-    if (p->stopping) {
-      return;
-    }
-    p->want_lanes = false;
-    lock.unlock();
-    bool held = pthread_mutex_trylock(&p->lanes->mutex) == 0;
-    if (held && p->lanes->failed) {
-      pthread_mutex_unlock(&p->lanes->mutex);
-      held = false;
-    }
-    lock.lock();
-    bool use = held && !p->jobs.empty() && !p->failed && !p->stopping;
-    p->lanes_held = use;
-    for (auto &job : p->jobs) {
-      if (!job->assigned && !p->failed) {
-        lupine_push_assign(*p, job.get());
+    stopped = true;
+    shutdown(lanes.push_fd, SHUT_RDWR);
+    if (striped) {
+      for (unsigned i = 0; i < lanes.count; ++i) {
+        shutdown(lanes.fd[i], SHUT_RDWR);
       }
     }
-    if (!use) {
-      if (held) {
-        lock.unlock();
-        pthread_mutex_unlock(&p->lanes->mutex);
-        lock.lock();
+    finish_batch();
+    receiver.stop();
+  }
+
+  void request(lupine_push_job &job) {
+    size_t chunks = (job.bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                    LUPINE_BULK_CHUNK_MIN_BYTES;
+    job.pending = striped ? lupine_lanes_for_chunks(&lanes, chunks) : 1;
+    for (unsigned i = 0; i < job.pending; ++i) {
+      if (!lupine_raw_bulk_request(socket_for(i), job.copy_id, job.bytes)) {
+        stop();
+        return;
       }
-      continue;
-    }
-    lock.unlock();
-    std::atomic<bool> lane_failed{false};
-    auto work = [p, &lane_failed](unsigned int lane) {
-      lupine_push_lane_work(p, lane, &lane_failed);
-    };
-    lupine_run_lanes(p->lanes, p->lanes->count, work);
-    if (lane_failed) {
-      p->lanes->failed = true;
-    }
-    pthread_mutex_unlock(&p->lanes->mutex);
-    lock.lock();
-  }
-}
-
-// Returns false once a delivery could not be read.
-static bool lupine_push_post(lupine_push_pipeline &p,
-                             std::unique_ptr<lupine_push_job> job) {
-  auto *start = static_cast<unsigned char *>(job->destination);
-  std::unique_lock<std::mutex> lock(p.mutex);
-  // One overlapping a delivery still landing waits for it, so its bytes win.
-  p.landed.wait(lock, [&] {
-    return p.failed ||
-           std::none_of(p.jobs.begin(), p.jobs.end(), [&](const auto &other) {
-             auto *other_start =
-                 static_cast<unsigned char *>(other->destination);
-             return start < other_start + other->bytes &&
-                    other_start < start + job->bytes;
-           });
-  });
-  if (p.failed) {
-    return false;
-  }
-  lupine_push_job *posted = job.get();
-  p.jobs.push_back(std::move(job));
-  if (p.lanes_held || p.lanes == nullptr) {
-    lupine_push_assign(p, posted);
-  } else {
-    // The lane holder assigns it once it knows whether it has the lanes.
-    p.want_lanes = true;
-    p.wanted.notify_one();
-  }
-  return !p.failed;
-}
-
-// Returns false once a delivery could not be read.
-static bool lupine_push_wait_idle(lupine_push_pipeline &p) {
-  std::unique_lock<std::mutex> lock(p.mutex);
-  p.landed.wait(lock, [&] { return p.failed || p.jobs.empty(); });
-  return !p.failed;
-}
-
-static void lupine_push_start(lupine_push_pipeline &p) {
-  if (p.lanes != nullptr) {
-    for (unsigned int lane = 0; lane < p.lanes->count; ++lane) {
-      p.lane.push_back(std::make_unique<lupine_push_reader>());
+      readers[i].asked.push_back(&job);
+      readers[i].wake.notify_one();
     }
   }
-  p.own_thread = std::thread(lupine_push_own_main, &p);
-  if (p.lanes != nullptr) {
-    p.lanes_thread = std::thread(lupine_push_lanes_main, &p);
-  }
-}
 
-// The receiver is leaving with the connection: reads still waiting on a
-// socket end once it is shut down.
-static void lupine_push_stop(lupine_push_pipeline &p) {
-  {
-    std::lock_guard<std::mutex> lock(p.mutex);
-    p.stopping = true;
-    p.failed = true;
-    shutdown(p.own_fd, SHUT_RDWR);
-    if (p.lanes_held) {
-      for (unsigned int lane = 0; lane < p.lanes->count; ++lane) {
-        shutdown(p.lanes->fd[lane], SHUT_RDWR);
+  bool post(lupine_push_job job) {
+    std::unique_lock<std::mutex> lock(mutex);
+    // An overlapping delivery must land second so its bytes win.
+    auto start = reinterpret_cast<uintptr_t>(job.destination);
+    changed.wait(lock, [&] {
+      return stopped ||
+             std::none_of(jobs.begin(), jobs.end(), [&](const auto &other) {
+               auto at = reinterpret_cast<uintptr_t>(other.destination);
+               return start < at + other.bytes && at < start + job.bytes;
+             });
+    });
+    if (stopped) {
+      return false;
+    }
+    jobs.push_back(job);
+    if (active) {
+      request(jobs.back());
+    } else {
+      changed.notify_one();
+    }
+    return !stopped;
+  }
+
+  bool wait_idle() {
+    std::unique_lock<std::mutex> lock(mutex);
+    changed.wait(lock, [&] { return stopped || jobs.empty(); });
+    return !stopped;
+  }
+
+  void read(unsigned i) {
+    std::unique_lock<std::mutex> lock(mutex);
+    reader &r = readers[i];
+    while (active) {
+      r.wake.wait(lock, [&] { return !active || !r.asked.empty(); });
+      if (!active) {
+        return;
+      }
+      auto *job = r.asked.front();
+      r.asked.pop_front();
+      lock.unlock();
+      bool received =
+          lupine_raw_bulk_receive(socket_for(i), job->landing, job->bytes);
+      lock.lock();
+      if (!received) {
+        stop();
+        return;
+      }
+      --job->pending;
+      while (active && !jobs.empty() && jobs.front().pending == 0) {
+        auto &front = jobs.front();
+        if (lupine_note_pushed_write(conn, front.destination, front.bytes,
+                                     front.aliased,
+                                     front.pinned_destination) < 0) {
+          stop();
+          return;
+        }
+        receiver.apply(front.number);
+        jobs.pop_front();
+        changed.notify_all();
+      }
+      if (jobs.empty()) {
+        finish_batch();
       }
     }
-    p.lanes_held = false;
-    lupine_push_wake_lanes(p);
-    p.own.wake.notify_one();
-    p.wanted.notify_one();
-    p.landed.notify_all();
   }
-  if (p.own_thread.joinable()) {
-    p.own_thread.join();
+
+  void run() {
+    std::unique_lock<std::mutex> lock(mutex);
+    for (;;) {
+      changed.wait(lock, [&] { return stopped || !jobs.empty(); });
+      if (stopped) {
+        return;
+      }
+      // Never wait for a caller's copy, which may depend on this delivery.
+      striped = pthread_mutex_trylock(&lanes.mutex) == 0;
+      if (striped && (lanes.failed || lanes.count == 0)) {
+        pthread_mutex_unlock(&lanes.mutex);
+        striped = false;
+      }
+      active = true;
+      for (auto &job : jobs) {
+        request(job);
+        if (stopped) {
+          break;
+        }
+      }
+      lock.unlock();
+      if (striped) {
+        auto work = [this](unsigned i) { read(i); };
+        lupine_run_lanes(&lanes, lanes.count, work);
+      } else {
+        read(0);
+      }
+      lock.lock();
+      if (striped) {
+        lanes.failed |= stopped;
+        pthread_mutex_unlock(&lanes.mutex);
+        striped = false;
+      }
+    }
   }
-  if (p.lanes_thread.joinable()) {
-    p.lanes_thread.join();
-  }
-}
+};
 #endif
 
 // Lands one pushed span: from the push lane, or with a nonzero copy id over
@@ -1894,15 +1834,11 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
         static_cast<unsigned char *>(alias != nullptr ? alias : destination);
 #ifndef _WIN32
     if (receiver->pipeline != nullptr) {
-      auto job = std::make_unique<lupine_push_job>();
-      job->number = number;
-      job->copy_id = copy_id;
-      job->landing = landing;
-      job->bytes = bytes;
-      job->destination = destination;
-      job->aliased = alias != nullptr;
-      job->pinned_destination = pinned_destination;
-      return lupine_push_post(*receiver->pipeline, std::move(job)) ? 1 : -1;
+      return receiver->pipeline->post({number, copy_id, landing, bytes,
+                                       destination, alias != nullptr,
+                                       pinned_destination})
+                 ? 1
+                 : -1;
     }
 #endif
     if (!lupine_bulk_read_stream(receiver->bulk_conn, receiver->bulk_stream,
@@ -1978,56 +1914,31 @@ static lupine_dtoh_receiver *lupine_dtoh_receiver_for(conn_t *conn) {
   return rpc_dtoh_state<lupine_dtoh_receiver>(conn);
 }
 
-static void lupine_dtoh_receiver_stop(lupine_dtoh_receiver *receiver) {
-  {
-    std::lock_guard<std::mutex> lock(receiver->mutex);
-    receiver->stopped.store(true, std::memory_order_release);
-  }
-  receiver->applied_changed.notify_all();
-}
-
 static void lupine_dtoh_receiver_main(conn_t *conn) {
   lupine_dtoh_receiver *receiver = lupine_dtoh_receiver_for(conn);
   uint64_t lane = std::hash<std::thread::id>{}(std::this_thread::get_id());
-  if (lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn)) {
-    if (lanes->raw) {
-      receiver->bulk_fd = lanes->push_fd;
-    } else {
+#ifndef _WIN32
+  std::unique_ptr<lupine_push_pipeline> pipeline;
+#endif
+  if (auto *lanes = lupine_client_transport_bulk_lanes(conn)) {
+    if (!lanes->raw) {
       receiver->bulk_stream = rpc_http2_lane_stream(lanes->conn[0], lane);
       if (receiver->bulk_stream >= 0) {
         receiver->bulk_conn = lanes->conn[0];
       }
     }
-  }
 #ifndef _WIN32
-  std::unique_ptr<lupine_push_pipeline> pipeline;
-  if (receiver->bulk_fd != LUPINE_INVALID_SOCKET) {
-    pipeline = std::make_unique<lupine_push_pipeline>();
-    pipeline->conn = conn;
-    pipeline->receiver = receiver;
-    pipeline->own_fd = receiver->bulk_fd;
-    lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn);
-    pipeline->lanes = lanes != nullptr && lanes->raw && lanes->count != 0
-                          ? lanes
-                          : nullptr;
-    try {
-      lupine_push_start(*pipeline);
-      receiver->pipeline = pipeline.get();
-    } catch (const std::system_error &) {
-      // Without the pipeline every delivery comes inline.
-      {
-        std::lock_guard<std::mutex> lock(pipeline->mutex);
-        pipeline->stopping = true;
-        pipeline->own.wake.notify_one();
+    else if (lanes->push_fd != LUPINE_INVALID_SOCKET) {
+      try {
+        pipeline =
+            std::make_unique<lupine_push_pipeline>(conn, *receiver, *lanes);
+        receiver->pipeline = pipeline.get();
+      } catch (const std::system_error &) {
+        // Without the worker every delivery comes inline.
       }
-      if (pipeline->own_thread.joinable()) {
-        pipeline->own_thread.join();
-      }
-      pipeline.reset();
-      receiver->bulk_fd = LUPINE_INVALID_SOCKET;
     }
-  }
 #endif
+  }
   // A request nobody waits for an answer to, that the server keeps as the
   // lane its push worker sends on.
   struct {
@@ -2036,8 +1947,7 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     uint64_t ticket;
     uint64_t bulk_reader;
   } request = {2, LUPINE_RPC_lupineDtohPush, ~uint64_t{0},
-               receiver->bulk_conn != nullptr ||
-                       receiver->bulk_fd != LUPINE_INVALID_SOCKET
+               receiver->bulk_conn != nullptr || receiver->pipeline != nullptr
                    ? 1u
                    : 0u};
   rpc_write_cursor cursors[] = {rpc_write_cursor(&request, sizeof(request))};
@@ -2054,7 +1964,7 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
       // Anything but a bulk delivery lands after the ones still landing.
       bool bulk = copy_id != 0 && copy_id != kLupineDtohInvalidate &&
                   copy_id != kLupineDtohEventDone;
-      if (pipeline != nullptr && !bulk && !lupine_push_wait_idle(*pipeline)) {
+      if (pipeline != nullptr && !bulk && !pipeline->wait_idle()) {
         break;
       }
 #endif
@@ -2065,21 +1975,14 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
       if (read > 0) {
         continue;
       }
-      {
-        std::lock_guard<std::mutex> lock(receiver->mutex);
-        receiver->applied.store(number, std::memory_order_release);
-      }
-      receiver->applied_changed.notify_all();
+      receiver->apply(number);
     }
     rpc_unbind_http2_stream(conn);
   }
 #ifndef _WIN32
-  if (pipeline != nullptr) {
-    lupine_push_stop(*pipeline);
-    receiver->pipeline = nullptr;
-  }
+  receiver->pipeline = nullptr;
 #endif
-  lupine_dtoh_receiver_stop(receiver);
+  receiver->stop();
 }
 
 void lupine_start_dtoh_receiver(conn_t *conn) {
@@ -2088,7 +1991,7 @@ void lupine_start_dtoh_receiver(conn_t *conn) {
     receiver->thread = std::thread(lupine_dtoh_receiver_main, conn);
   } catch (const std::system_error &) {
     LUPINE_LOG_ERROR("Starting the device-to-host receiver failed");
-    lupine_dtoh_receiver_stop(receiver);
+    receiver->stop();
   }
 }
 
@@ -5918,17 +5821,6 @@ lupine_query_htod_host_state(CUdeviceptr destination, const void *source,
   return info;
 }
 
-struct lupine_bulk_chunk_header {
-  int request_id;
-  int op;
-  // No ticket: the copy RPC on the caller's lane orders the chunks.
-  uint64_t ticket;
-  uint64_t copy_id;
-  uint64_t total;
-  uint64_t offset;
-  uint64_t bytes;
-};
-
 // The copy into `destination` (device memory, or with to_host the server's
 // copy of a host allocation) is requested on the caller's lane before any
 // chunk is queued: it stays FIFO behind the caller's earlier work on that lane,
@@ -5980,40 +5872,9 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
     pthread_mutex_unlock(&lanes->mutex);
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
-  size_t chunks = (bytes + chunk_size - 1) / chunk_size;
-  std::atomic<size_t> next_chunk{0};
-  std::atomic<bool> queued{true};
-  auto feed = [&](unsigned int lane) {
-    const auto *data = static_cast<const unsigned char *>(source);
-    for (size_t chunk = next_chunk.fetch_add(1); chunk < chunks && queued;
-         chunk = next_chunk.fetch_add(1)) {
-      size_t offset = chunk * chunk_size;
-      size_t chunk_bytes = std::min<size_t>(chunk_size, bytes - offset);
-      lupine_bulk_chunk_header header = {2,
-                                         LUPINE_RPC_lupineBulkChunk,
-                                         ~uint64_t{0},
-                                         copy_id,
-                                         bytes,
-                                         offset,
-                                         chunk_bytes};
-      rpc_write_cursor cursors[] = {{&header, sizeof(header)},
-                                    {data + offset, chunk_bytes}};
-      if (rpc_http2_write_stream(lanes->conn[lane], lanes->stream[lane],
-                                 cursors, 2) < 0) {
-        queued = false;
-      }
-    }
-  };
-#ifndef _WIN32
-  if (lanes->raw) {
-    queued = lupine_raw_push_chunks(
-        lanes, copy_id, static_cast<const unsigned char *>(source), bytes,
-        chunk_size);
-  } else
-#endif
-  {
-    lupine_run_lanes(lanes, lanes->count, feed);
-  }
+  bool queued = lupine_push_chunks(lanes, copy_id,
+                                   static_cast<const unsigned char *>(source),
+                                   bytes, chunk_size);
   if (!queued) {
     lanes->failed = true;
   }
