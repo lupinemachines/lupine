@@ -862,4 +862,19 @@ inline int lupine_socket_connect_with_timeout(
 #endif
 }
 
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
+    defined(_M_IX86)
+#include <immintrin.h>
+#endif
+
+// Tells the core it is in a spin-wait.
+inline void lupine_cpu_relax() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) ||             \
+    defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(__arm__)
+  asm volatile("yield" ::: "memory");
+#endif
+}
+
 #endif

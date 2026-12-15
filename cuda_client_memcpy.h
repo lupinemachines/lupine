@@ -49,6 +49,12 @@ extern "C" int lupine_write_cross_route_device_source(conn_t *destination_conn,
                                                       CUdeviceptr source,
                                                       size_t bytes);
 bool lupine_tracked_host_bounds(uintptr_t *min_addr, uintptr_t *max_addr);
+// Pushes data[0, bytes) as bulk copy copy_id over conn's raw bulk connections,
+// if they are open and free. False when the caller must send the bytes itself.
+bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
+                              const void *data, size_t bytes);
+// Whether a side-effect read source is device memory this client tracks.
+bool lupine_side_effect_source_is_device(const void *source);
 bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
 void lupine_prepare_mapped_host_pointers(
     const uintptr_t *candidates, size_t count, bool *portable = nullptr,
