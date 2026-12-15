@@ -785,6 +785,10 @@ int connect_endpoint(client_transport_state &state,
   }
 
   state.endpoints[index] = endpoint;
+  if (endpoint.tls && endpoint.connect_headers &&
+      !endpoint.workload_id.empty()) {
+    state.bulk[index].tunneled = rpc_http2_peer_bulk_tunnel(conn).size() == 32;
+  }
   attach_shm_lanes(state, index, conn);
   if (state.config.connection_kind != nullptr &&
       lupine_report_client_metadata(conn, state.config.connection_kind) < 0) {
@@ -818,17 +822,30 @@ int connect_endpoint(client_transport_state &state,
 bool dial_bulk_connection(const lupine_client_endpoint &endpoint,
                           const std::string &preamble, unsigned int index,
                           conn_t **out, int32_t *stream) {
-  lupine_socket_t connfd = dial_bulk_socket(endpoint, preamble);
-  if (connfd == LUPINE_INVALID_SOCKET) {
-    return false;
+  conn_t dialed = {};
+  if (endpoint.connect_headers) {
+    if (!open_connection(&dialed, endpoint, 0, nullptr))
+      return false;
+  } else {
+    dialed.connfd = dial_bulk_socket(endpoint, preamble);
+    if (dialed.connfd == LUPINE_INVALID_SOCKET)
+      return false;
   }
   auto *conn = new conn_t();
-  rpc_conn_init(conn, connfd, 0);
+  rpc_conn_init(conn, dialed.connfd, 0);
+  conn->tls_session = dialed.tls_session;
+  if (endpoint.connect_headers) {
+    conn->workload_id = endpoint.workload_id;
+    conn->bulk_tunnel = preamble;
+  }
   conn->logical_index = static_cast<int>(index);
   if (rpc_http2_client_init(conn) < 0 ||
       rpc_http2_client_await_ready(conn) != 0 ||
+      (endpoint.connect_headers &&
+       rpc_http2_peer_bulk_tunnel(conn) != preamble) ||
       (*stream = rpc_http2_lane_stream(conn, 0)) < 0) {
     rpc_conn_destroy(conn);
+    free_tls(conn);
     delete conn;
     return false;
   }
@@ -873,9 +890,16 @@ void shutdown_bulk_locked(lupine_bulk_lanes &lanes) {
 
 void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
                      unsigned int index) {
+  const auto &endpoint = state.endpoints[index];
+  lupine_bulk_lanes &lanes = state.bulk[index];
   const char *token = rpc_http2_peer_bulk_token(conn);
+  // A tunnel must use the connection library and TLS for every lane. Never
+  // send the direct server's preamble through a gateway, or vice versa.
+  if (!lanes.tunneled && (endpoint.tls || endpoint.connect_headers || !token)) {
+    return;
+  }
 #ifndef _WIN32
-  bool raw = rpc_http2_peer_bulk_raw(conn);
+  bool raw = !lanes.tunneled && rpc_http2_peer_bulk_raw(conn);
 #else
   bool raw = false;
 #endif
@@ -891,15 +915,18 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
           ? 0
           : static_cast<unsigned int>(std::min(
                 parsed, static_cast<long>(LUPINE_BULK_CONNECTIONS_MAX)));
-  // Lanes dial the server directly, past any TLS front or connection library.
-  if (token == nullptr || state.endpoints[index].tls ||
-      state.endpoints[index].connect_headers != nullptr || count == 0) {
+  if (count == 0) {
     return;
   }
-  lupine_bulk_lanes &lanes = state.bulk[index];
-  std::string preamble =
-      raw ? LUPINE_BULK_RAW_PREAMBLE_MAGIC : LUPINE_BULK_PREAMBLE_MAGIC;
-  preamble += token;
+  std::string preamble;
+  if (lanes.tunneled) {
+    count = std::min(count, 4u);
+    preamble = rpc_http2_peer_bulk_tunnel(conn);
+  } else {
+    preamble =
+        raw ? LUPINE_BULK_RAW_PREAMBLE_MAGIC : LUPINE_BULK_PREAMBLE_MAGIC;
+    preamble += token;
+  }
   struct connection {
     lupine_socket_t fd = LUPINE_INVALID_SOCKET;
     conn_t *conn = nullptr;
@@ -1160,6 +1187,7 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
         continue;
       }
       rpc_conn_destroy(lanes.conn[b]);
+      free_tls(lanes.conn[b]);
       delete lanes.conn[b];
       lanes.conn[b] = nullptr;
       lanes.stream[b] = 0;
@@ -1171,6 +1199,7 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
     lanes.count = 0;
     lanes.failed = false;
     lanes.raw = false;
+    lanes.tunneled = false;
     pthread_mutex_unlock(&lanes.mutex);
     state.shared[i].reset();
     state.bulk_dialed[i] = false;

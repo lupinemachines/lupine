@@ -190,12 +190,13 @@ extern "C" int lupine_ipc_broker_get_fd(uint32_t kind,
 }
 
 extern "C" int lupine_ipc_send_fd(int sock, int fd) {
-  return lupine_send_broker_msg(sock, {}, fd);
+  return lupine_ipc::send_message(sock, char{1}, fd) ? 0 : -1;
 }
 
 extern "C" int lupine_ipc_recv_fd(int sock) {
-  lupine_ipc_broker_msg msg;
-  return lupine_recv_broker_msg(sock, &msg);
+  char tag;
+  int fd;
+  return lupine_ipc::receive_message(sock, tag, &fd) ? fd : -1;
 }
 
 extern "C" int lupine_ipc_broker_parent_handle(int fd) {

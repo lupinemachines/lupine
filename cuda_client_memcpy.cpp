@@ -216,11 +216,11 @@ static bool lupine_push_chunks(lupine_bulk_lanes *lanes, uint64_t copy_id,
   return sent;
 }
 
-bool lupine_try_raw_bulk_push(conn_t *conn, uint64_t copy_id,
-                              const void *data, size_t bytes) {
+bool lupine_try_bulk_push(conn_t *conn, uint64_t copy_id, const void *data,
+                          size_t bytes) {
 #ifndef _WIN32
   lupine_bulk_lanes *lanes = lupine_client_transport_bulk_lanes(conn);
-  if (lanes == nullptr || !lanes->raw ||
+  if (lanes == nullptr || !lanes->extended() ||
       pthread_mutex_trylock(&lanes->mutex) != 0) {
     return false;
   }
@@ -5818,7 +5818,7 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
   uint8_t flags = to_host ? LUPINE_BULK_TO_HOST : 0;
   uint64_t chunk_size = LUPINE_RPC_TRANSFER_CHUNK_BYTES;
   CUstream order = stream != nullptr ? stream : CU_STREAM_LEGACY;
-  if (lanes->raw) {
+  if (lanes->extended()) {
     flags |= LUPINE_BULK_EXTENDED;
     chunk_size = lupine_bulk_chunk_for(bytes, lanes->count);
     // The bytes are in the sockets once sent, like an unanswered inline copy.
@@ -5837,8 +5837,9 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
       rpc_write(conn, &destination, sizeof(destination)) < 0 ||
       rpc_write(conn, &bytes, sizeof(bytes)) < 0 ||
       rpc_write(conn, &flags, sizeof(flags)) < 0 ||
-      (lanes->raw && (rpc_write(conn, &chunk_size, sizeof(chunk_size)) < 0 ||
-                      rpc_write(conn, &order, sizeof(order)) < 0)) ||
+      (lanes->extended() &&
+       (rpc_write(conn, &chunk_size, sizeof(chunk_size)) < 0 ||
+        rpc_write(conn, &order, sizeof(order)) < 0)) ||
       ((answered ? rpc_expect_answer(conn) : void()),
        request_id = rpc_write_end(conn)) < 0) {
     pthread_mutex_unlock(&lanes->mutex);
@@ -5889,6 +5890,15 @@ lupine_prepare_htod_wire_state(const lupine_htod_routing_info &routing,
       !routing.src_deviceptr_tracked &&
       lupine_is_client_mapped_address(reinterpret_cast<CUdeviceptr>(srcHost))) {
     state.pushed_bytes = ByteCount;
+  }
+  // A pinned upload travels as a server-initiated read. Open its lanes
+  // before submitting the copy so the very first upload can use them.
+  if (state.host.source_registered && !state.is_server_authoritative &&
+      ByteCount >= LUPINE_BULK_COPY_MIN_BYTES) {
+    auto *conn = lupine_route_remote_conn(routing.dst_route);
+    if (conn && conn->tls_session) {
+      (void)lupine_bulk_lanes_for(conn, ByteCount);
+    }
   }
   return state;
 }
@@ -6092,13 +6102,13 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
                          ByteCount, &hStream, routing, state, &staged)) {
     return staged;
   }
-  // A pageable source too large to travel inline stripes over raw lanes,
+  // A pageable source too large to travel inline stripes over bulk lanes,
   // ordered on hStream; it waits for its stream either way.
   if (state.pushed_bytes == ByteCount && ByteCount > LUPINE_INLINE_HTOD_BYTES &&
       lupine_active_stream_captures.load(std::memory_order_relaxed) == 0) {
     conn_t *conn = lupine_route_remote_conn(route);
     lupine_bulk_lanes *lanes = lupine_bulk_lanes_for(conn, ByteCount);
-    if (lanes != nullptr && lanes->raw) {
+    if (lanes != nullptr && lanes->extended()) {
       return lupine_prepare_rpc(conn) < 0
                  ? CUDA_ERROR_DEVICE_UNAVAILABLE
                  : lupine_bulk_push(

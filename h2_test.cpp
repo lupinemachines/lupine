@@ -992,7 +992,8 @@ void test_client_retries_va_conflict_on_same_connection() {
 }
 #endif
 
-void test_client_await_ready_reports_bulk_token(bool advertise) {
+void test_client_await_ready_reports_bulk_token(bool advertise,
+                                                bool tunnel = false) {
   h2_pair pair;
   init_pair_sockets(&pair);
 
@@ -1007,6 +1008,8 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
   const rpc_http2_server_metadata metadata = {
       nullptr,
       advertise ? "0123456789abcdef0123456789abcdef" : nullptr,
+      nullptr,
+      tunnel ? "abcdef0123456789abcdef0123456789" : nullptr,
   };
   require(rpc_http2_server_init_with_metadata(&pair.server, &metadata) == 0,
           "server h2 init failed");
@@ -1014,6 +1017,10 @@ void test_client_await_ready_reports_bulk_token(bool advertise) {
 
   require(token == (advertise ? "0123456789abcdef0123456789abcdef" : ""),
           "bulk token was reported incorrectly");
+  require(rpc_http2_peer_bulk_tunnel(&pair.client) ==
+                  (tunnel ? metadata.bulk_tunnel : "") &&
+              rpc_http2_peer_bulk_raw(&pair.client) == advertise,
+          "a bulk tunnel and raw TCP must be negotiated independently");
 }
 
 void test_client_metadata_report(bool old_receiver = false,
@@ -3131,6 +3138,7 @@ int main() {
 #endif
   RUN_CASE(test_client_await_ready_reports_bulk_token(true));
   RUN_CASE(test_client_await_ready_reports_bulk_token(false));
+  RUN_CASE(test_client_await_ready_reports_bulk_token(false, true));
   RUN_CASE(test_client_metadata_report());
   RUN_CASE(test_client_metadata_report(true, "job:old-server"));
   RUN_CASE(test_client_metadata_report(false, "job:worker-1"));
