@@ -271,6 +271,14 @@ int lupine_server_checkpoint_child_finish() {
 #endif
 }
 
+bool lupine_server_checkpoint_provider_loaded() {
+#ifdef _WIN32
+  return false;
+#else
+  return checkpoint_state().provider.api != nullptr;
+#endif
+}
+
 void *lupine_server_checkpoint_cuda_symbol(const char *name) {
 #ifdef _WIN32
   (void)name;

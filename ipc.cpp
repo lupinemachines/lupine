@@ -24,6 +24,7 @@ extern "C" int lupine_ipc_recv_fd(int) { return -1; }
 
 #else
 
+#include "ipc_message.h"
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -100,54 +101,13 @@ int lupine_temporary_proxy_fd() {
 }
 
 int lupine_send_broker_msg(int sock, const lupine_ipc_broker_msg &msg, int fd) {
-  struct iovec iov = {const_cast<lupine_ipc_broker_msg *>(&msg), sizeof(msg)};
-  char control[CMSG_SPACE(sizeof(int))] = {};
-  struct msghdr hdr = {};
-  hdr.msg_iov = &iov;
-  hdr.msg_iovlen = 1;
-  if (fd >= 0) {
-    hdr.msg_control = control;
-    hdr.msg_controllen = sizeof(control);
-    struct cmsghdr *cmsg = CMSG_FIRSTHDR(&hdr);
-    cmsg->cmsg_level = SOL_SOCKET;
-    cmsg->cmsg_type = SCM_RIGHTS;
-    cmsg->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(cmsg), &fd, sizeof(fd));
-  }
-#ifdef MSG_NOSIGNAL
-  constexpr int kSendFlags = MSG_NOSIGNAL;
-#else
-  constexpr int kSendFlags = 0;
-#endif
-  while (sendmsg(sock, &hdr, kSendFlags) < 0) {
-    if (errno != EINTR) {
-      return -1;
-    }
-  }
-  return 0;
+  return lupine_ipc::send_message(sock, msg, fd) ? 0 : -1;
 }
 
-// Receives one broker message; returns the attached fd or -1.
 int lupine_recv_broker_msg(int sock, lupine_ipc_broker_msg *msg) {
-  struct iovec iov = {msg, sizeof(*msg)};
-  char control[CMSG_SPACE(sizeof(int))] = {};
-  struct msghdr hdr = {};
-  hdr.msg_iov = &iov;
-  hdr.msg_iovlen = 1;
-  hdr.msg_control = control;
-  hdr.msg_controllen = sizeof(control);
-  ssize_t n;
-  do {
-    n = recvmsg(sock, &hdr, 0);
-  } while (n < 0 && errno == EINTR);
-  // The broker's peers attach at most one descriptor to a message.
-  int fd = -1;
-  struct cmsghdr *cmsg = n > 0 ? CMSG_FIRSTHDR(&hdr) : nullptr;
-  if (cmsg != nullptr && cmsg->cmsg_type == SCM_RIGHTS) {
-    memcpy(&fd, CMSG_DATA(cmsg), sizeof(fd));
-  }
-  if (n != static_cast<ssize_t>(sizeof(*msg))) {
-    memset(msg, 0, sizeof(*msg));
+  int fd;
+  if (!lupine_ipc::receive_message(sock, *msg, &fd)) {
+    *msg = {};
     return -1;
   }
   return fd;

@@ -1,6 +1,7 @@
 #include "rpc.h"
 #include "lupine_log.h"
 #include "process_handoff.h"
+#include "shm_lanes.h"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -400,7 +401,10 @@ void rpc_conn_destroy(conn_t *conn) {
   if (conn == nullptr) {
     return;
   }
+  // The watcher offers lanes to the transport, whose threads wake the lanes.
+  lupine_shm_lanes_stop(conn);
   rpc_close_transport_socket(conn);
+  lupine_shm_lanes_destroy(conn);
   lupine_va_release(conn);
   std::deque<bool>().swap(conn->completed_async_sequences);
   conn->scope_last.clear();
@@ -888,6 +892,10 @@ static uint64_t lupine_rpc_stats_now_ns() {
 
 void rpc_expect_answer(conn_t *conn) { conn->write_awaited = true; }
 
+int rpc_last_request_id(conn_t *conn) {
+  return __atomic_load_n(&conn->request_id, __ATOMIC_RELAXED);
+}
+
 // rpc_wait_for_response is a convenience function that sends the current
 // request and then waits for the corresponding response. this pattern is
 // so common that having this function keeps the codegen much cleaner.
@@ -1057,7 +1065,8 @@ int rpc_write_start_request_on(conn_t *conn, const int op, uintptr_t key,
   }
 
   rpc_write_queue_reset(conn);
-  conn->request_id = conn->request_id + 2; // leave the last bit the same
+  // Leaves the last bit the same; read without the builder lock.
+  __atomic_store_n(&conn->request_id, conn->request_id + 2, __ATOMIC_RELAXED);
   conn->write_id = conn->request_id;
   conn->write_op = op;
   // Dependencies are taken under the builder lock, in the order requests are

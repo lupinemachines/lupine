@@ -93,6 +93,13 @@ lupine_client_transport_retire_lane(uint64_t lane_id);
 // endpoint uses TLS, or a lane has failed.
 LUPINE_TRANSPORT_INTERNAL lupine_bulk_lanes *
 lupine_client_transport_bulk_lanes(conn_t *conn);
+// True while the shared-host channel opened at connection time is up.
+LUPINE_TRANSPORT_INTERNAL bool
+lupine_client_transport_shared_host(conn_t *conn);
+// The memfd behind the server's page-locked allocation at `address`, or -1.
+LUPINE_TRANSPORT_INTERNAL int
+lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
+                                       size_t bytes);
 
 #undef LUPINE_TRANSPORT_INTERNAL
 

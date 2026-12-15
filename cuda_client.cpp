@@ -119,6 +119,7 @@ static void lupine_complete_pending_log_callbacks(conn_t *conn,
                                                   int32_t stream_id);
 
 static void lupine_rpc_connection_closed(conn_t *conn) {
+  lupine_shared_staging_forget_conn(conn);
   lupine_reset_conn_cache(conn);
   lupine_invalidate_current_context_cache();
   lupine_discard_pending_log_callbacks(conn);

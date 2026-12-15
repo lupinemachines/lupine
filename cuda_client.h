@@ -39,6 +39,9 @@ struct lupine_function_attribute_key {
 
 #include "rpc.h"
 
+// Whether this thread last synchronized the stream for a staged copy, with no
+// request sent since.
+bool lupine_stream_settled(conn_t *conn, CUstream stream);
 bool lupine_driver_version_cache_lookup(conn_t *conn, int *driverVersion);
 void lupine_driver_version_cache_insert(conn_t *conn, int driverVersion);
 bool lupine_loading_mode_cache_lookup(conn_t *conn, CUmoduleLoadingMode *mode);

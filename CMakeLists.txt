@@ -311,6 +311,7 @@ endif()
 add_library(lupine_rpc_core STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/rpc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/h2.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shm_lanes.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/dispatch.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/device_stdout.cpp
 )
@@ -338,9 +339,10 @@ lupine_internal_target(lupine_client_transport)
 target_include_directories(lupine_client_transport PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
-    ${CMAKE_DL_LIBS})
+    lupine_ipc ${CMAKE_DL_LIBS})
 
-add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp)
+add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp
+    ${CMAKE_CURRENT_SOURCE_DIR}/shared_host.cpp)
 lupine_internal_target(lupine_ipc)
 target_include_directories(lupine_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_ipc PUBLIC Threads::Threads)

@@ -3,6 +3,8 @@
 
 #include "lupine_log.h"
 #include "monitoring.h"
+#include "shared_host.h"
+#include "shm_lanes.h"
 
 #include <algorithm>
 #include <array>
@@ -144,6 +146,35 @@ constexpr unsigned int kTransportCapacity = 16;
 constexpr unsigned int kBoundedRetryCount = 5;
 constexpr const char *kDefaultPort = "14833";
 
+// One channel per session. Serialize each descriptor request with its reply.
+struct shared_channel {
+  std::mutex mutex;
+  int fd = -1;
+
+  void reset(int next = -1) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (fd >= 0) {
+      lupine_socket_close(fd);
+    }
+    fd = next;
+  }
+
+  int fetch(uintptr_t address, size_t bytes) {
+    std::lock_guard<std::mutex> lock(mutex);
+    if (fd < 0) {
+      return -1;
+    }
+    int result = lupine_shared_host_fetch(fd, address, bytes);
+    if (result == -2) {
+      // A failed exchange leaves requests and answers out of step.
+      lupine_socket_close(fd);
+      fd = -1;
+      return -1;
+    }
+    return result;
+  }
+};
+
 struct client_transport_state {
   lupine_client_transport_config config;
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -152,6 +183,7 @@ struct client_transport_state {
   std::array<lupine_client_endpoint, kTransportCapacity> endpoints;
   std::array<lupine_bulk_lanes, kTransportCapacity> bulk = {};
   std::array<bool, kTransportCapacity> bulk_dialed = {};
+  std::array<shared_channel, kTransportCapacity> shared;
   std::array<std::thread, kTransportCapacity> checkpoint_threads;
   std::atomic<unsigned int> count{0};
   std::atomic<bool> shutting_down{false};
@@ -624,6 +656,31 @@ void reset_connection(conn_t *conn) {
   conn->connfd = LUPINE_INVALID_SOCKET;
 }
 
+// Dialed up front so a same-host server's lanes use shared memory throughout.
+void attach_shm_lanes(client_transport_state &state, unsigned int index,
+                      conn_t *conn) {
+#ifdef __linux__
+  int channel = lupine_shared_host_connect(rpc_http2_peer_shared_host(conn),
+                                           rpc_http2_peer_bulk_token(conn));
+  if (channel < 0) {
+    return;
+  }
+  auto &shared = state.shared[index];
+  shared.reset(channel);
+  size_t bytes = lupine_shm_lanes_region_bytes();
+  int fd = shared.fetch(LUPINE_SHM_LANES_ADDRESS, bytes);
+  if (fd >= 0) {
+    if (lupine_shm_lanes_client_attach(conn, fd, bytes)) {
+      LUPINE_TRACE_LOG("LUPINE RPC lanes to " << state.endpoints[index].label
+                                              << " run in shared memory");
+    }
+    close(fd);
+  }
+#else
+  (void)state, (void)index, (void)conn;
+#endif
+}
+
 void *dispatch_connection(void *argument) {
   auto *conn = static_cast<conn_t *>(argument);
   auto &state = transport();
@@ -728,11 +785,13 @@ int connect_endpoint(client_transport_state &state,
   }
 
   state.endpoints[index] = endpoint;
+  attach_shm_lanes(state, index, conn);
   if (state.config.connection_kind != nullptr &&
       lupine_report_client_metadata(conn, state.config.connection_kind) < 0) {
     LUPINE_LOG_ERROR("Reporting client metadata to "
                      << endpoint.host << " port " << endpoint.port
                      << " failed");
+    state.shared[index].reset();
     reset_connection(conn);
     return -1;
   }
@@ -744,6 +803,7 @@ int connect_endpoint(client_transport_state &state,
     LUPINE_LOG_ERROR("Starting the RPC dispatch thread for "
                      << endpoint.host << " port " << endpoint.port
                      << " failed");
+    state.shared[index].reset();
     reset_connection(conn);
     return -1;
   }
@@ -924,6 +984,11 @@ lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
 int lupine_client_transport_open(const lupine_client_transport_config &config,
                                  const char *servers) {
   auto &state = transport();
+  // Every call checks this; once open, the mutex would only confirm it.
+  if (state.count.load(std::memory_order_acquire) != 0 &&
+      !state.shutting_down.load(std::memory_order_acquire)) {
+    return 0;
+  }
   if (pthread_mutex_lock(&state.mutex) != 0) {
     return -1;
   }
@@ -1012,6 +1077,31 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   return 0;
 }
 
+static shared_channel *shared_for(conn_t *conn) {
+  auto &state = transport();
+  if (!conn || conn->logical_index < 0) {
+    return nullptr;
+  }
+  auto i = static_cast<unsigned>(conn->logical_index);
+  return i < state.count && conn == &state.connections[i] ? &state.shared[i]
+                                                          : nullptr;
+}
+
+bool lupine_client_transport_shared_host(conn_t *conn) {
+  auto *shared = shared_for(conn);
+  if (!shared) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(shared->mutex);
+  return shared->fd >= 0;
+}
+
+int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
+                                           size_t bytes) {
+  auto *shared = shared_for(conn);
+  return shared ? shared->fetch(address, bytes) : -1;
+}
+
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {
   if (conn == nullptr || conn->logical_index < 0) {
     return;
@@ -1022,6 +1112,7 @@ void lupine_client_transport_shutdown_bulk(conn_t *conn) {
     return;
   }
   lupine_bulk_lanes &lanes = state.bulk[index];
+  state.shared[index].reset();
   if (pthread_mutex_lock(&lanes.mutex) != 0) {
     return;
   }
@@ -1081,6 +1172,7 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
     lanes.failed = false;
     lanes.raw = false;
     pthread_mutex_unlock(&lanes.mutex);
+    state.shared[i].reset();
     state.bulk_dialed[i] = false;
     reset_connection(conn);
     state.endpoints[i] = {};
