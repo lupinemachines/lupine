@@ -3260,14 +3260,13 @@ int handle_lupineBulkChunk(conn_t *conn) {
       rpc_read(conn, &bytes, sizeof(bytes)) < 0) {
     return -1;
   }
-  return lupine_land_bulk_chunk(
+  // One RPC can span two pipeline slots. Keep its read open for both.
+  int result = lupine_land_bulk_chunk(
       copy_id, offset, bytes, [conn](unsigned char *destination, size_t size) {
-        return (destination != nullptr ? rpc_read(conn, destination, size)
-                                       : rpc_drain(conn, size)) < 0 ||
-                       rpc_read_end(conn) < 0
-                   ? -1
-                   : 0;
+        return destination != nullptr ? rpc_read(conn, destination, size)
+                                      : rpc_drain(conn, size);
       });
+  return result < 0 || rpc_read_end(conn) < 0 ? -1 : 0;
 }
 
 static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes,

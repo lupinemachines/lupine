@@ -162,6 +162,8 @@ int main() {
   };
   unsigned int seed = 1;
   for (CUstream on : {CU_STREAM_LEGACY, stream}) {
+    // With four lanes, a 1.75 MiB chunk straddles the 8 MiB slot boundary.
+    pinned_round_trip(on, 14u << 20, seed++);
     for (size_t bytes : sizes) {
       pinned_round_trip(on, bytes, seed++);
       pageable_round_trip(on, bytes, seed++);
