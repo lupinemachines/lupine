@@ -1,36 +1,15 @@
-#include <cuda.h>
+#include "bulk_copy_test.h"
 
 // A synchronous copy from page-locked memory returns once the bytes are on the
 // device, so work on a stream that does not wait for the legacy stream sees
 // them straight away.
 // This file is auto-discovered by test/run_custom_tests.sh.
 
-#include <cstdio>
-#include <cstdlib>
-#include <cstring>
-#include <vector>
-
 namespace {
 
 constexpr size_t kBytes = 64 * 1024 * 1024;
 constexpr size_t kTail = 1024 * 1024;
 constexpr int kRounds = 16;
-
-const char *error_name(CUresult result) {
-  const char *name = nullptr;
-  (void)cuGetErrorName(result, &name);
-  return name == nullptr ? "unknown" : name;
-}
-
-#define CHECK(call)                                                            \
-  do {                                                                         \
-    CUresult check_result_ = (call);                                           \
-    if (check_result_ != CUDA_SUCCESS) {                                       \
-      std::fprintf(stderr, "%s failed: %s (%d)\n", #call,                      \
-                   error_name(check_result_), (int)check_result_);             \
-      return 1;                                                                \
-    }                                                                          \
-  } while (0)
 
 int check_visible(const char *label, void *pinned, CUdeviceptr target,
                   CUdeviceptr tail, CUstream independent) {
@@ -60,14 +39,8 @@ int check_visible(const char *label, void *pinned, CUdeviceptr target,
 } // namespace
 
 int main() {
-  CHECK(cuInit(0));
-  CUdevice device = 0;
-  CHECK(cuDeviceGet(&device, 0));
-  CUcontext context = nullptr;
-  CHECK(cuDevicePrimaryCtxRetain(&context, device));
-  CHECK(cuCtxSetCurrent(context));
-  CUstream independent = nullptr;
-  CHECK(cuStreamCreate(&independent, CU_STREAM_NON_BLOCKING));
+  CUdevice device;
+  CUstream independent = open_stream(device);
 
   CUdeviceptr target = 0;
   CUdeviceptr tail = 0;
