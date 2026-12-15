@@ -5,7 +5,6 @@
 #include <chrono>
 #include <climits>
 #include <condition_variable>
-#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -124,11 +123,6 @@ uint32_t index_of(int32_t stream_id) {
 uint32_t generation_of(int32_t stream_id) {
   return (static_cast<uint32_t>(stream_id - LUPINE_SHM_LANE_STREAM_BASE) >> 6) &
          0xffff;
-}
-
-bool disabled() {
-  const char *value = getenv("LUPINE_SHM_LANES");
-  return value != nullptr && strcmp(value, "0") == 0;
 }
 
 #if defined(__linux__)
@@ -585,7 +579,7 @@ size_t lupine_shm_lanes_region_bytes() {
 
 int lupine_shm_lanes_server_create(conn_t *conn) {
 #if defined(__linux__)
-  if (conn == nullptr || disabled()) {
+  if (conn == nullptr) {
     return -1;
   }
   size_t bytes = lupine_shm_lanes_region_bytes();
@@ -632,8 +626,7 @@ void lupine_shm_lanes_serve(conn_t *conn) {
 
 bool lupine_shm_lanes_client_attach(conn_t *conn, int fd, size_t bytes) {
 #if defined(__linux__)
-  if (conn == nullptr || disabled() ||
-      bytes != lupine_shm_lanes_region_bytes()) {
+  if (conn == nullptr || bytes != lupine_shm_lanes_region_bytes()) {
     return false;
   }
   void *base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);

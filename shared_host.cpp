@@ -16,7 +16,6 @@ int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
-#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -56,11 +55,6 @@ struct published {
 std::mutex published_mutex;
 std::unordered_map<uintptr_t, published> published_fds;
 std::atomic<bool> channel_active{false};
-
-bool disabled() {
-  const char *value = getenv("LUPINE_SHARED_HOST_MEMORY");
-  return value != nullptr && strcmp(value, "0") == 0;
-}
 
 socklen_t abstract_address(const char *name, sockaddr_un *address) {
   memset(address, 0, sizeof(*address));
@@ -142,7 +136,7 @@ void serve(int listener, std::string token) {
 } // namespace
 
 std::string lupine_shared_host_listen(const std::string &bulk_token) {
-  if (disabled() || bulk_token.size() != kTokenBytes) {
+  if (bulk_token.size() != kTokenBytes) {
     return {};
   }
   unsigned char random[16];
@@ -214,8 +208,7 @@ void lupine_shared_host_forget(uintptr_t address) {
 }
 
 int lupine_shared_host_connect(const char *name, const char *bulk_token) {
-  if (disabled() || bulk_token == nullptr ||
-      strlen(bulk_token) != kTokenBytes) {
+  if (bulk_token == nullptr || strlen(bulk_token) != kTokenBytes) {
     return -1;
   }
   sockaddr_un address;
