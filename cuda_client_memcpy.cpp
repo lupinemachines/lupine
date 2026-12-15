@@ -1522,7 +1522,7 @@ struct lupine_dtoh_receiver {
   std::atomic<uint64_t> applied{0};
   std::atomic<bool> stopped{false};
   std::thread thread;
-  conn_t *bulk_conn = nullptr;
+  lupine_bulk_lanes *bulk = nullptr;
   int32_t bulk_stream = -1;
   lupine_push_pipeline *pipeline = nullptr;
 
@@ -1581,6 +1581,31 @@ static bool lupine_bulk_read_stream(conn_t *bulk, int32_t stream_id,
       return true;
     }
   }
+}
+
+// Callers hold the lane mutex until every reader has finished.
+static bool lupine_read_bulk_lanes(lupine_bulk_lanes *lanes, unsigned readers,
+                                   uint64_t copy_id, unsigned char *data,
+                                   size_t bytes) {
+  std::atomic<bool> received{true};
+  auto pull = [&](unsigned int lane) {
+    bool read =
+#ifndef _WIN32
+        lanes->raw
+            ? lupine_raw_bulk_read(lanes->fd[lane], copy_id, data, bytes)
+            :
+#endif
+            lupine_bulk_read_stream(lanes->conn[lane], lanes->stream[lane],
+                                    copy_id, data);
+    if (!read) {
+      received = false;
+    }
+  };
+  lupine_run_lanes(lanes, readers, pull);
+  if (!received) {
+    lanes->failed = true;
+  }
+  return received;
 }
 
 // Records bytes a delivery wrote: through a writable alias, so collection knows
@@ -1841,8 +1866,18 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
                  : -1;
     }
 #endif
-    if (!lupine_bulk_read_stream(receiver->bulk_conn, receiver->bulk_stream,
-                                 copy_id, landing)) {
+    // A caller holding the lanes might be waiting for this delivery.
+    // Fall back to the receiver's own stream without waiting for the lock.
+    auto *lanes = receiver->bulk;
+    if (lanes->tunneled && pthread_mutex_trylock(&lanes->mutex) == 0) {
+      bool ok = !lanes->failed && lupine_read_bulk_lanes(
+          lanes, lanes->count, copy_id, landing, bytes);
+      pthread_mutex_unlock(&lanes->mutex);
+      if (!ok) {
+        return -1;
+      }
+    } else if (!lupine_bulk_read_stream(lanes->conn[0], receiver->bulk_stream,
+                                        copy_id, landing)) {
       return -1;
     }
     return lupine_note_pushed_write(conn, destination, bytes, alias != nullptr,
@@ -1924,7 +1959,7 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     if (!lanes->raw) {
       receiver->bulk_stream = rpc_http2_lane_stream(lanes->conn[0], lane);
       if (receiver->bulk_stream >= 0) {
-        receiver->bulk_conn = lanes->conn[0];
+        receiver->bulk = lanes;
       }
     }
 #ifndef _WIN32
@@ -1947,7 +1982,7 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     uint64_t ticket;
     uint64_t bulk_reader;
   } request = {2, LUPINE_RPC_lupineDtohPush, ~uint64_t{0},
-               receiver->bulk_conn != nullptr || receiver->pipeline != nullptr
+               receiver->bulk != nullptr || receiver->pipeline != nullptr
                    ? 1u
                    : 0u};
   rpc_write_cursor cursors[] = {rpc_write_cursor(&request, sizeof(request))};
@@ -5145,27 +5180,11 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
   }
 
   void *alias = rpc_host_allocation_alias(conn, destination, bytes);
-  std::atomic<bool> received{true};
   auto *data =
       static_cast<unsigned char *>(alias != nullptr ? alias : destination);
-  auto pull = [&](unsigned int lane) {
-    bool read =
-#ifndef _WIN32
-        lanes->raw
-            ? lupine_raw_bulk_read(lanes->fd[lane], copy_id, data, bytes)
-            :
-#endif
-            lupine_bulk_read_stream(lanes->conn[lane], lanes->stream[lane],
-                                    copy_id, data);
-    if (!read) {
-      received = false;
-    }
-  };
-  lupine_run_lanes(lanes, readers, pull);
-  if (!received) {
-    lanes->failed = true;
-  } else if (alias != nullptr &&
-             rpc_note_host_allocation_write(conn, destination, bytes) < 0) {
+  bool received = lupine_read_bulk_lanes(lanes, readers, copy_id, data, bytes);
+  if (received && alias != nullptr &&
+      rpc_note_host_allocation_write(conn, destination, bytes) < 0) {
     received = false;
   }
   pthread_mutex_unlock(&lanes->mutex);
