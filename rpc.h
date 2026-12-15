@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <memory>
 #include <stdint.h>
 #include <string>
 #include <unordered_map>
@@ -251,6 +252,8 @@ struct conn_t : rpc_write_builder {
   void *http2;
   // Lanes carried in memory shared with a peer on the same host, if any.
   void *shm_lanes;
+  // Copies can outlive the session that owns the shared mapping.
+  std::shared_ptr<struct lupine_shared_staging> shared_staging;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;

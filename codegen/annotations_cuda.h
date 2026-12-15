@@ -2179,7 +2179,8 @@ CUresult cuStreamSynchronize(CUstream hStream) {
  */
 CUresult cuStreamDestroy_v2(CUstream hStream) {
   if (!lupine_route_is_local(route))
-    lupine_shared_staging_before_stream_destroy(hStream);
+    lupine_shared_staging_before_stream_destroy(lupine_route_remote_conn(route),
+                                                hStream);
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_stream_owner(hStream);

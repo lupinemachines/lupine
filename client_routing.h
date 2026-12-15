@@ -152,8 +152,8 @@ extern "C" void lupine_mark_context_green(CUcontext ctx);
 extern "C" bool lupine_context_is_green(CUcontext ctx);
 extern "C" void lupine_forget_stream_owner(CUstream stream);
 extern "C" void lupine_retire_stale_fetch_stream(CUstream stream);
-extern "C" void lupine_shared_staging_forget_stream(CUstream stream);
-extern "C" void lupine_shared_staging_before_stream_destroy(CUstream stream);
+extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
+                                                            CUstream stream);
 extern "C" void lupine_shared_staging_forget_conn(conn_t *conn);
 extern "C" void lupine_forget_event_owner(CUevent event);
 
