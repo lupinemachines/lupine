@@ -471,39 +471,58 @@ bool start_pump(lanes &l, uint32_t index, overflow &queued) {
   return true;
 }
 
-// Queues what does not fit, since waiting under the write lock can deadlock.
-int client_write(lanes &l, uint32_t index, rpc_write_cursor *cursors,
-                 size_t count) {
-  slot_ctl *slot = l.slot(index);
+// Answers wait for room. Requests spill to the overflow queue because
+// waiting for a server reader under the client's write lock can deadlock.
+int ring_write(lanes &l, uint32_t index, slot_ctl &slot,
+               rpc_write_cursor *cursors, size_t count) {
+  ring_ctl &r = l.server ? slot.down : slot.up;
+  unsigned char *ring = l.ring(index, !l.server);
   overflow &queued = l.pending[index];
-  unsigned char *ring = l.ring(index, true);
-  std::unique_lock<std::mutex> lock(queued.mutex);
-  int node = current_node();
-  if (slot->up.writer_node.load(std::memory_order_relaxed) != node) {
-    slot->up.writer_node.store(node, std::memory_order_relaxed);
+  std::unique_lock<std::mutex> lock(queued.mutex, std::defer_lock);
+  if (!l.server) {
+    lock.lock();
+    int node = current_node();
+    if (r.writer_node.load(std::memory_order_relaxed) != node) {
+      r.writer_node.store(node, std::memory_order_relaxed);
+    }
   }
-  uint64_t head = slot->up.head.load(std::memory_order_relaxed);
+  uint64_t head = r.head.load(std::memory_order_relaxed);
   uint64_t published = head;
+  auto publish = [&] {
+    if (published != head) {
+      publish_head(r, head);
+      published = head;
+    }
+  };
   for (size_t i = 0; i < count; ++i) {
-    rpc_write_cursor &cursor = cursors[i];
+    auto &cursor = cursors[i];
     while (cursor.pending()) {
-      if (cursor.size == 0) {
+      if (!cursor.size) {
         if (!refill(cursor)) {
           return -1;
         }
         continue;
       }
       size_t moved = 0;
-      if (queued.bytes == 0 &&
-          !fill(l, slot->up, ring, head, cursor.data, cursor.size, &moved)) {
+      if ((l.server || !queued.bytes) &&
+          !fill(l, r, ring, head, cursor.data, cursor.size, &moved)) {
         return -1;
       }
-      if (moved == 0) {
-        if (queued.bytes >= kOverflowBytes) {
-          if (published != head) {
-            publish_head(slot->up, head);
-            published = head;
+      if (!moved && !l.server && queued.bytes < kOverflowBytes) {
+        moved = std::min(cursor.size, kOverflowBytes - queued.bytes);
+        queued.chunks.emplace_back(cursor.data, cursor.data + moved);
+        queued.bytes += moved;
+      }
+      if (!moved) {
+        publish();
+        if (l.server) {
+          if (!wait_for(l, r.space_seq, r.writer_sleeping, [&] {
+                return head - r.tail.load(std::memory_order_acquire) !=
+                       kRingBytes;
+              })) {
+            return -1;
           }
+        } else {
           if (!start_pump(l, index, queued)) {
             return -1;
           }
@@ -513,67 +532,16 @@ int client_write(lanes &l, uint32_t index, rpc_write_cursor *cursors,
           if (closed(l) || (!queued.pumping && queued.bytes != 0)) {
             return -1;
           }
-          head = slot->up.head.load(std::memory_order_relaxed);
-          published = head;
-          continue;
+          published = head = r.head.load(std::memory_order_relaxed);
         }
-        moved = std::min(cursor.size, kOverflowBytes - queued.bytes);
-        queued.chunks.emplace_back(cursor.data, cursor.data + moved);
-        queued.bytes += moved;
+        continue;
       }
       cursor.data += moved;
       cursor.size -= moved;
     }
   }
-  if (published != head) {
-    publish_head(slot->up, head);
-  }
-  return queued.bytes == 0 || start_pump(l, index, queued) ? 0 : -1;
-}
-
-// An answer waits for room: its reader is the caller waiting for it.
-int ring_write_wait(lanes &l, ring_ctl &r, unsigned char *ring,
-                    rpc_write_cursor *cursors, size_t count) {
-  uint64_t head = r.head.load(std::memory_order_relaxed);
-  uint64_t published = head;
-  for (size_t i = 0; i < count; ++i) {
-    rpc_write_cursor &cursor = cursors[i];
-    while (cursor.pending()) {
-      if (cursor.size == 0) {
-        if (!refill(cursor)) {
-          return -1;
-        }
-        continue;
-      }
-      uint64_t used = head - r.tail.load(std::memory_order_acquire);
-      if (!sane(l, used)) {
-        return -1;
-      }
-      uint64_t room = kRingBytes - used;
-      if (room == 0) {
-        if (published != head) {
-          publish_head(r, head);
-          published = head;
-        }
-        if (!wait_for(l, r.space_seq, r.writer_sleeping, [&] {
-              return head - r.tail.load(std::memory_order_acquire) !=
-                     kRingBytes;
-            })) {
-          return -1;
-        }
-        continue;
-      }
-      size_t chunk = static_cast<size_t>(std::min<uint64_t>(room, cursor.size));
-      copy_in(ring, head, cursor.data, chunk);
-      head += chunk;
-      cursor.data += chunk;
-      cursor.size -= chunk;
-    }
-  }
-  if (published != head) {
-    publish_head(r, head);
-  }
-  return 0;
+  publish();
+  return l.server || !queued.bytes || start_pump(l, index, queued) ? 0 : -1;
 }
 
 void watch(lanes *l) {
@@ -828,10 +796,7 @@ int lupine_shm_lane_write(conn_t *conn, int32_t stream_id,
   if (slot == nullptr || closed(*l)) {
     return -1;
   }
-  uint32_t index = index_of(stream_id);
-  return l->server ? ring_write_wait(*l, slot->down, l->ring(index, false),
-                                     cursors, count)
-                   : client_write(*l, index, cursors, count);
+  return ring_write(*l, index_of(stream_id), *slot, cursors, count);
 }
 
 int lupine_shm_lane_end(conn_t *conn, int32_t stream_id) {

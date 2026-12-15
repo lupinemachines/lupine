@@ -12,6 +12,7 @@ int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
 
 #else
 
+#include "ipc_message.h"
 #include <atomic>
 #include <cerrno>
 #include <cstddef>
@@ -86,77 +87,19 @@ bool tokens_equal(const char *a, const char *b) {
   return difference == 0;
 }
 
-bool send_message(int sock, const void *data, size_t size, int fd) {
-  iovec iov = {const_cast<void *>(data), size};
-  msghdr message = {};
-  message.msg_iov = &iov;
-  message.msg_iovlen = 1;
-  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-  if (fd >= 0) {
-    message.msg_control = control;
-    message.msg_controllen = sizeof(control);
-    cmsghdr *header = CMSG_FIRSTHDR(&message);
-    header->cmsg_level = SOL_SOCKET;
-    header->cmsg_type = SCM_RIGHTS;
-    header->cmsg_len = CMSG_LEN(sizeof(int));
-    memcpy(CMSG_DATA(header), &fd, sizeof(int));
-  }
-  ssize_t sent;
-  do {
-    sent = sendmsg(sock, &message, MSG_NOSIGNAL);
-  } while (sent < 0 && errno == EINTR);
-  return sent == static_cast<ssize_t>(size);
-}
-
-bool receive_message(int sock, void *data, size_t size, int *fd) {
-  *fd = -1;
-  iovec iov = {data, size};
-  msghdr message = {};
-  message.msg_iov = &iov;
-  message.msg_iovlen = 1;
-  alignas(cmsghdr) char control[CMSG_SPACE(sizeof(int))] = {};
-  message.msg_control = control;
-  message.msg_controllen = sizeof(control);
-  ssize_t received;
-  do {
-    received = recvmsg(sock, &message, MSG_CMSG_CLOEXEC);
-  } while (received < 0 && errno == EINTR);
-  if (received > 0) {
-    for (cmsghdr *header = CMSG_FIRSTHDR(&message); header != nullptr;
-         header = CMSG_NXTHDR(&message, header)) {
-      if (header->cmsg_level == SOL_SOCKET && header->cmsg_type == SCM_RIGHTS &&
-          header->cmsg_len >= CMSG_LEN(sizeof(int))) {
-        memcpy(fd, CMSG_DATA(header), sizeof(int));
-      }
-    }
-  }
-  if (received != static_cast<ssize_t>(size)) {
-    if (*fd >= 0) {
-      close(*fd);
-      *fd = -1;
-    }
-    return false;
-  }
-  return true;
-}
-
 void serve_channel(int channel) {
   for (;;) {
     request asked = {};
-    int ignored = -1;
-    if (!receive_message(channel, &asked, sizeof(asked), &ignored)) {
+    if (!lupine_ipc::receive_message(channel, asked)) {
       break;
-    }
-    if (ignored >= 0) {
-      close(ignored);
     }
     // Held while sending, so a free cannot close the fd mid-send.
     std::lock_guard<std::mutex> lock(published_mutex);
     auto it = published_fds.find(static_cast<uintptr_t>(asked.address));
     bool found = it != published_fds.end() && it->second.bytes >= asked.bytes;
     reply answer = {found ? 0 : -1};
-    if (!send_message(channel, &answer, sizeof(answer),
-                      found ? it->second.fd : -1)) {
+    if (!lupine_ipc::send_message(channel, answer,
+                                  found ? it->second.fd : -1)) {
       break;
     }
   }
@@ -175,25 +118,18 @@ void serve(int listener, std::string token) {
     // Anyone in the namespace can connect, so a silent peer must not hold it.
     set_receive_timeout(fd, 1);
     hello greeting = {};
-    int ignored = -1;
-    if (!receive_message(fd, &greeting, sizeof(greeting), &ignored) ||
+    if (!lupine_ipc::receive_message(fd, greeting) ||
         memcmp(greeting.magic, kMagic, sizeof(kMagic)) != 0 ||
         !tokens_equal(greeting.token, token.data())) {
-      if (ignored >= 0) {
-        close(ignored);
-      }
       close(fd);
       continue;
-    }
-    if (ignored >= 0) {
-      close(ignored);
     }
     close(listener);
     set_receive_timeout(fd, 0);
     // Set before answering, so every allocation asked for after it is shared.
     channel_active.store(true, std::memory_order_release);
     reply answer = {0};
-    if (send_message(fd, &answer, sizeof(answer), -1)) {
+    if (lupine_ipc::send_message(fd, answer)) {
       serve_channel(fd);
     } else {
       close(fd);
@@ -297,22 +233,14 @@ int lupine_shared_host_connect(const char *name, const char *bulk_token) {
   // Bounds a wedged server; a timed-out fetch drops the channel.
   set_receive_timeout(fd, 5);
   reply answer = {-1};
-  int ignored = -1;
   int connected;
   do {
     connected = connect(fd, reinterpret_cast<sockaddr *>(&address), length);
   } while (connected != 0 && errno == EINTR);
-  if (connected != 0 || !send_message(fd, &greeting, sizeof(greeting), -1) ||
-      !receive_message(fd, &answer, sizeof(answer), &ignored) ||
-      answer.status != 0) {
-    if (ignored >= 0) {
-      close(ignored);
-    }
+  if (connected != 0 || !lupine_ipc::send_message(fd, greeting) ||
+      !lupine_ipc::receive_message(fd, answer) || answer.status != 0) {
     close(fd);
     return -1;
-  }
-  if (ignored >= 0) {
-    close(ignored);
   }
   return fd;
 }
@@ -322,8 +250,8 @@ int lupine_shared_host_fetch(int channel, uintptr_t address, size_t bytes) {
                    static_cast<uint64_t>(bytes)};
   reply answer = {-1};
   int fd = -1;
-  if (!send_message(channel, &asked, sizeof(asked), -1) ||
-      !receive_message(channel, &answer, sizeof(answer), &fd)) {
+  if (!lupine_ipc::send_message(channel, asked) ||
+      !lupine_ipc::receive_message(channel, answer, &fd, MSG_CMSG_CLOEXEC)) {
     return -2;
   }
   if (answer.status != 0 || fd < 0) {
