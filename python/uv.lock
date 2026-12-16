@@ -147,7 +147,7 @@ wheels = [
 
 [[package]]
 name = "lupine"
-version = "2.3.5"
+version = "2.3.6"
 source = { editable = "." }
 
 [package.optional-dependencies]
