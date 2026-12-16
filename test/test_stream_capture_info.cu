@@ -120,6 +120,26 @@ int main() {
   require(cuMemsetD8Async(memory, 7, 64, stream) == CUDA_SUCCESS,
           "captured memset failed");
   check_status(stream, CU_STREAM_CAPTURE_STATUS_ACTIVE);
+  auto terminal = [&] {
+    CUstreamCaptureStatus status;
+    const CUgraphNode *nodes = nullptr;
+    size_t count = 0;
+    require(cuStreamGetCaptureInfo_v2(stream, &status, nullptr, nullptr, &nodes,
+                                      &count) == CUDA_SUCCESS &&
+                status == CU_STREAM_CAPTURE_STATUS_ACTIVE && count == 1 &&
+                nodes != nullptr && nodes[0] != nullptr,
+            "expected one capture dependency");
+    return nodes[0];
+  };
+  CUgraphNode first = terminal();
+  require(terminal() == first, "unchanged dependency was lost");
+  std::thread writer([&] {
+    require(cuCtxSetCurrent(context) == CUDA_SUCCESS, "writer context failed");
+    require(cuMemsetD8Async(memory, 8, 64, stream) == CUDA_SUCCESS,
+            "second captured memset failed");
+  });
+  writer.join();
+  require(terminal() != first, "stale dependency after cross-thread memset");
   check_status(idle, CU_STREAM_CAPTURE_STATUS_NONE);
   CUstreamCaptureStatus status;
   require(cuStreamGetCaptureInfo_v2(nullptr, &status, nullptr, nullptr, nullptr,
