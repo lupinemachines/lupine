@@ -5520,6 +5520,7 @@ static thread_local lupine_settled_stream lupine_settled;
 // Unlike lupine_settled, this advances past consecutive device uploads.
 // Those still need to be synchronized before reporting the stream idle.
 static thread_local lupine_settled_stream lupine_upload_chain;
+static thread_local lupine_settled_stream lupine_last_pageable_upload;
 
 static bool lupine_stream_settled(conn_t *conn, CUstream stream) {
   CUcontext context = nullptr;
@@ -5530,16 +5531,18 @@ static bool lupine_stream_settled(conn_t *conn, CUstream stream) {
          context == lupine_settled.context;
 }
 
-// Wait on the copy's connection, which can differ from the default route.
+// Query or wait on the copy's connection, which can differ from the default route.
 // rpc_read_end identifies this response even if another request followed it.
-static CUresult lupine_wait_copy_stream(conn_t *conn, CUstream stream,
-                                        int &sync_id) {
+static CUresult lupine_check_copy_stream(conn_t *conn, CUstream stream,
+                                         int &sync_id, bool query = false) {
   CUresult result;
+  int op = query ? RPC_cuStreamQuery : RPC_cuStreamSynchronize;
   if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, stream) < 0 ||
+      lupine_rpc_start_on_stream(conn, op, stream,
+                                 query ? RPC_REQUEST_SOFT : 0) < 0 ||
       rpc_write(conn, &stream, sizeof(stream)) < 0 ||
       rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
-      lupine_read_captured_stdout(conn) < 0 ||
+      (!query && lupine_read_captured_stdout(conn) < 0) ||
       rpc_read(conn, &result, sizeof(result)) < 0 ||
       (sync_id = rpc_read_end(conn)) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
@@ -5552,7 +5555,7 @@ static CUresult lupine_wait_copy_stream(conn_t *conn, CUstream stream,
 
 static CUresult lupine_sync_remote_stream(conn_t *conn, CUstream stream) {
   int id;
-  CUresult result = lupine_wait_copy_stream(conn, stream, id);
+  CUresult result = lupine_check_copy_stream(conn, stream, id);
   return result == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host() : result;
 }
 
@@ -5681,7 +5684,7 @@ static bool lupine_staged_dtoh(conn_t *conn, void *dstHost,
     copied += piece;
   }
   int sync_id = 0;
-  CUresult result = sent ? lupine_wait_copy_stream(conn, stream, sync_id)
+  CUresult result = sent ? lupine_check_copy_stream(conn, stream, sync_id)
                          : CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (result == CUDA_SUCCESS) {
     lupine_copy_out_helper::copy(
@@ -5980,6 +5983,9 @@ static bool lupine_send_htod_rpc(conn_t *conn, int rpc_op, CUdeviceptr &dst,
       state.pushed_bytes = bytes;
     }
     lupine_upload_chain.request_id = conn->write_id;
+  } else if (stream && state.device_destination && state.pushed_bytes) {
+    lupine_last_pageable_upload = {conn, *stream, lupine_current_context_hint(),
+                                   conn->write_id};
   }
   return rpc_write(conn, &state.is_server_authoritative,
                    sizeof(state.is_server_authoritative)) >= 0 &&
@@ -6194,11 +6200,25 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
        state.host.source_registered) &&
       lupine_active_stream_captures.load(std::memory_order_relaxed) == 0 &&
       state.device_destination;
+  // A batch can start after a stream wait, without an explicit sync.
+  // Probe once when the batch switches from pageable to pinned sources.
+  // A busy stream must keep pulling at execution time.
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (fire_and_forget && state.host.plain_pinned && conn &&
+      lupine_last_pageable_upload.conn == conn &&
+      lupine_last_pageable_upload.stream == hStream &&
+      lupine_last_pageable_upload.context == lupine_current_context_hint() &&
+      lupine_last_pageable_upload.request_id == rpc_last_request_id(conn)) {
+    int id;
+    CUresult ready = lupine_check_copy_stream(conn, hStream, id, true);
+    if (ready != CUDA_SUCCESS && ready != CUDA_ERROR_NOT_READY) {
+      return ready;
+    }
+  }
   CUresult return_value = CUDA_SUCCESS;
-  return lupine_send_htod_rpc(lupine_route_remote_conn(route),
-                              RPC_cuMemcpyHtoDAsync_v2, dstDevice, srcHost,
-                              ByteCount, &hStream, state, fire_and_forget,
-                              &return_value)
+  return lupine_send_htod_rpc(conn, RPC_cuMemcpyHtoDAsync_v2, dstDevice,
+                              srcHost, ByteCount, &hStream, state,
+                              fire_and_forget, &return_value)
              ? return_value
              : CUDA_ERROR_DEVICE_UNAVAILABLE;
 }
