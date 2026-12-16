@@ -6309,24 +6309,55 @@ static CUresult lupine_cuStreamGetCaptureInfo(
   CUgraph graph = nullptr;
   uint64_t epoch = lupine_stream_capture_epoch.load();
   lupine_stream_capture_entry cached;
-  if (dependencies_out == nullptr && edgeData_out == nullptr &&
-      numDependencies_out == nullptr &&
-      lupine_stream_capture_cache().find(stream, cached) &&
-      cached.epoch == epoch) {
+  auto set_outputs = [&](CUstreamCaptureStatus status, cuuint64_t id,
+                         CUgraph graph) {
     if (captureStatus_out != nullptr) {
-      *captureStatus_out = CU_STREAM_CAPTURE_STATUS_ACTIVE;
+      *captureStatus_out = status;
     }
     if (id_out != nullptr) {
-      *id_out = cached.id;
+      *id_out = id;
     }
     if (graph_out != nullptr) {
-      *graph_out = cached.graph;
+      *graph_out = graph;
     }
+    if (dependencies_out != nullptr) {
+      *dependencies_out =
+          capture_dependencies.empty() ? nullptr : capture_dependencies.data();
+    }
+    if (edgeData_out != nullptr) {
+      *edgeData_out =
+          capture_edge_data.empty() ? nullptr : capture_edge_data.data();
+    }
+    if (numDependencies_out != nullptr) {
+      *numDependencies_out = capture_dependencies.size();
+    }
+  };
+  // The dependency and edge arrays belong to this thread's last reply.
+  // Even a launch on another thread can change them. Reuse them only
+  // while the connection has started no request since that exact reply.
+  struct snapshot {
+    conn_t *conn;
+    CUstream stream;
+    CUcontext context;
+    int request;
+  };
+  static thread_local snapshot last{};
+  conn_t *conn = lupine_route_remote_conn(route);
+  const bool wants_dependencies =
+      dependencies_out || edgeData_out || numDependencies_out;
+  if ((!wants_dependencies ||
+       (conn && lupine_current_context && last.conn == conn &&
+        last.stream == stream && last.context == lupine_current_context &&
+        last.request == rpc_last_request_id(conn))) &&
+      lupine_stream_capture_cache().find(stream, cached) &&
+      cached.epoch == epoch) {
+    set_outputs(CU_STREAM_CAPTURE_STATUS_ACTIVE, cached.id, cached.graph);
     return CUDA_SUCCESS;
   }
+  last = {};
   size_t dependency_count = 0;
   bool has_edge_data = false;
-  conn_t *conn = lupine_route_remote_conn(route);
+  int request;
   CUresult return_value;
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, LUPINE_RPC_cuStreamGetCaptureInfo_v3,
@@ -6356,30 +6387,11 @@ static CUresult lupine_cuStreamGetCaptureInfo(
     }
   }
   if (rpc_read(conn, &return_value, sizeof(return_value)) < 0 ||
-      rpc_read_end(conn) < 0) {
+      (request = rpc_read_end(conn)) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
 
-  if (captureStatus_out != nullptr) {
-    *captureStatus_out = status;
-  }
-  if (id_out != nullptr) {
-    *id_out = id;
-  }
-  if (graph_out != nullptr) {
-    *graph_out = graph;
-  }
-  if (dependencies_out != nullptr) {
-    *dependencies_out =
-        capture_dependencies.empty() ? nullptr : capture_dependencies.data();
-  }
-  if (edgeData_out != nullptr) {
-    *edgeData_out =
-        capture_edge_data.empty() ? nullptr : capture_edge_data.data();
-  }
-  if (numDependencies_out != nullptr) {
-    *numDependencies_out = dependency_count;
-  }
+  set_outputs(status, id, graph);
   if (return_value == CUDA_SUCCESS) {
     lupine_note_graph_owner_route(graph, route);
     for (CUgraphNode dependency : capture_dependencies) {
@@ -6387,6 +6399,7 @@ static CUresult lupine_cuStreamGetCaptureInfo(
     }
     if (status == CU_STREAM_CAPTURE_STATUS_ACTIVE && stream != nullptr &&
         stream != CU_STREAM_LEGACY && stream != CU_STREAM_PER_THREAD) {
+      last = {conn, stream, lupine_current_context, request};
       lupine_stream_capture_cache().insert_or_assign(
           stream, lupine_stream_capture_entry{epoch, id, graph});
     }
