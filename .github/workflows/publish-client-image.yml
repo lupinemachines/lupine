@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda:
+        cuda: &cuda_versions
           - version: 13.3.1
             ubuntu: "24.04"
           - version: 12.9.1
@@ -103,25 +103,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        cuda:
-          - version: 13.3.1
-            ubuntu: "24.04"
-          - version: 13.0.2
-            ubuntu: "24.04"
-          - version: 12.9.1
-            ubuntu: "24.04"
-          - version: 12.8.1
-            ubuntu: "24.04"
-          - version: 12.6.2
-            ubuntu: "24.04"
-          - version: 12.5.1
-            ubuntu: "22.04"
-          - version: 12.4.1
-            ubuntu: "22.04"
-          - version: 11.8.0
-            ubuntu: "22.04"
-          - version: 11.7.1
-            ubuntu: "22.04"
+        cuda: *cuda_versions
 
     steps:
       - name: Set up Docker Buildx
