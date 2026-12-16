@@ -48,6 +48,9 @@ static int bounce(cudaStream_t stream, unsigned int *host, size_t count,
   spin<<<1, 1, 0, stream>>>(spin_cycles);
   CHECK(cudaGetLastError());
   CHECK(cudaMemcpyAsync(host, a, bytes, cudaMemcpyDeviceToHost, stream));
+  // A pageable upload does not prove the earlier download has landed.
+  unsigned int zero = 0;
+  CHECK(cudaMemcpyAsync(b, &zero, sizeof(zero), cudaMemcpyHostToDevice, stream));
   CHECK(cudaMemcpyAsync(b, host, bytes, cudaMemcpyHostToDevice, stream));
   CHECK(cudaMemcpyAsync(got.data(), b, bytes, cudaMemcpyDeviceToHost, stream));
   CHECK(cudaStreamSynchronize(stream));
