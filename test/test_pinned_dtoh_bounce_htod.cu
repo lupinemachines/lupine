@@ -110,6 +110,36 @@ static int bounce_graph(cudaStream_t stream, unsigned int *host, size_t count,
   return 0;
 }
 
+// Separate uploads after a sync can use the source immediately. A write
+// queued between uploads must still be observed by the next one.
+static int scattered(cudaStream_t stream, unsigned int *host) {
+  constexpr unsigned int n = 256;
+  unsigned int *device = nullptr;
+  CHECK(cudaMalloc(&device, n * sizeof(*device)));
+  CHECK(cudaStreamSynchronize(stream));
+  for (unsigned int i = 0; i < n; ++i) {
+    host[2 * i] = i + 1;
+    CHECK(cudaMemcpyAsync(device + i, host + 2 * i, sizeof(*host),
+                          cudaMemcpyHostToDevice, stream));
+  }
+  CHECK(cudaMemcpyAsync(host, device + n - 1, sizeof(*host),
+                        cudaMemcpyDeviceToHost, stream));
+  CHECK(cudaMemcpyAsync(device, host, sizeof(*host), cudaMemcpyHostToDevice,
+                        stream));
+  CHECK(cudaStreamSynchronize(stream));
+  std::vector<unsigned int> got(n);
+  CHECK(cudaMemcpy(got.data(), device, n * sizeof(*device),
+                   cudaMemcpyDeviceToHost));
+  CHECK(cudaFree(device));
+  for (unsigned int i = 0; i < n; ++i) {
+    if (got[i] != (i == 0 ? n : i + 1)) {
+      std::fprintf(stderr, "wrong scattered upload at word %u\n", i);
+      return 1;
+    }
+  }
+  return 0;
+}
+
 int main() {
   CHECK(cudaSetDevice(0));
   cudaStream_t stream;
@@ -122,6 +152,9 @@ int main() {
   unsigned int *pinned = nullptr;
   CHECK(cudaMallocHost(&pinned, (kWords + 16) * sizeof(unsigned int)));
 
+  if (scattered(stream, pinned) != 0) {
+    return 1;
+  }
   for (unsigned int round = 1; round <= 20; ++round) {
     // A single word, then a span past the first page of the allocation and
     // large enough to cross several HtoD staging fragments.

@@ -5517,8 +5517,11 @@ struct lupine_settled_stream {
   int request_id = 0;
 };
 static thread_local lupine_settled_stream lupine_settled;
+// Unlike lupine_settled, this advances past consecutive device uploads.
+// Those still need to be synchronized before reporting the stream idle.
+static thread_local lupine_settled_stream lupine_upload_chain;
 
-bool lupine_stream_settled(conn_t *conn, CUstream stream) {
+static bool lupine_stream_settled(conn_t *conn, CUstream stream) {
   CUcontext context = nullptr;
   return conn && lupine_settled.conn == conn &&
          lupine_settled.stream == stream &&
@@ -5541,13 +5544,31 @@ static CUresult lupine_wait_copy_stream(conn_t *conn, CUstream stream,
       (sync_id = rpc_read_end(conn)) < 0) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
+  if (result == CUDA_SUCCESS) {
+    lupine_upload_chain = {conn, stream, lupine_current_context_hint(), sync_id};
+  }
   return result;
 }
 
-static CUresult lupine_finish_dtoh(conn_t *conn, CUstream stream) {
+static CUresult lupine_sync_remote_stream(conn_t *conn, CUstream stream) {
   int id;
   CUresult result = lupine_wait_copy_stream(conn, stream, id);
   return result == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host() : result;
+}
+
+extern "C" CUresult cuStreamSynchronize(CUstream stream) {
+  auto route =
+      stream ? lupine_route_for_stream(stream) : lupine_route_for_default();
+  if (lupine_route_is_local(route)) {
+    CUresult result = lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuStreamSynchronize"), stream);
+    return result == CUDA_SUCCESS ? lupine_sync_mapped_device_to_host()
+                                  : result;
+  }
+  conn_t *conn = lupine_route_remote_conn(route);
+  if (lupine_stream_settled(conn, stream))
+    return lupine_sync_mapped_device_to_host();
+  return lupine_sync_remote_stream(conn, stream);
 }
 
 static CUresult lupine_send_dtoh_rpc(conn_t *conn, void *client_dst,
@@ -5732,7 +5753,8 @@ extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
   if (lupine_host_range_is_shared(conn, dstHost, ByteCount)) {
     CUresult result =
         cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, nullptr);
-    return result == CUDA_SUCCESS ? lupine_finish_dtoh(conn, nullptr) : result;
+    return result == CUDA_SUCCESS ? lupine_sync_remote_stream(conn, nullptr)
+                                  : result;
   }
   return lupine_copy_dtoh_pageable(conn, dstHost, srcDevice, ByteCount,
                                    CU_STREAM_LEGACY);
@@ -5771,6 +5793,7 @@ struct lupine_htod_host_info {
   CUdeviceptr server_source = 0;
   bool is_server_authoritative = false;
   bool source_registered = false;
+  bool plain_pinned = false;
   bool dst_tracked_host = false;
 };
 
@@ -5808,6 +5831,16 @@ lupine_query_htod_host_state(CUdeviceptr destination, const void *source,
   if (!info.is_server_authoritative && src_reg_candidate) {
     info.source_registered =
         lupine_host_range_registered_locked(src_addr, bytes);
+    if (info.source_registered && bytes <= LUPINE_INLINE_HTOD_BYTES) {
+      auto it = lupine_find_host_allocation_locked(const_cast<void *>(source));
+      if (it != lupine_mutable_host_allocations_locked().end()) {
+        const auto &a = it->second;
+        info.plain_pinned =
+            a.owned_mmap && !a.vmm_mapping && !a.device_pointer_exposed &&
+            !a.managed && !a.shared && !a.tracking_enabled &&
+            lupine_allocation_covers_user_range(a, src_addr, bytes);
+      }
+    }
   }
   return info;
 }
@@ -5887,6 +5920,7 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
 struct lupine_htod_wire_state {
   lupine_htod_host_info host;
   bool is_server_authoritative = false;
+  bool device_destination = false;
   const void *wire_source = nullptr;
   uint64_t pushed_bytes = 0;
 };
@@ -5898,6 +5932,8 @@ lupine_prepare_htod_wire_state(const lupine_htod_routing_info &routing,
   lupine_htod_wire_state state;
   state.host = lupine_query_htod_host_state(
       dstDevice, srcHost, ByteCount, lupine_route_identity(routing.dst_route));
+  state.device_destination =
+      routing.dst_allocation_covers && !state.host.dst_tracked_host;
   state.is_server_authoritative = state.host.is_server_authoritative;
   state.wire_source =
       state.is_server_authoritative
@@ -5927,10 +5963,25 @@ static bool lupine_send_htod_rpc(conn_t *conn, int rpc_op, CUdeviceptr &dst,
                                  const CUstream *stream,
                                  lupine_htod_wire_state &state,
                                  bool fire_and_forget, CUresult *out) {
-  return lupine_prepare_rpc(conn) >= 0 &&
-         lupine_rpc_start_on_stream(
-             conn, rpc_op, stream != nullptr ? *stream : nullptr) >= 0 &&
-         rpc_write(conn, &state.is_server_authoritative,
+  if (lupine_prepare_rpc(conn) < 0 ||
+      lupine_rpc_start_on_stream(conn, rpc_op, stream ? *stream : nullptr) <
+          0) {
+    return false;
+  }
+  // After a successful sync, consecutive uploads to device memory cannot
+  // change the next pinned source. Client request IDs advance by two. Check
+  // under the builder lock so any intervening request breaks the chain.
+  if (state.device_destination && (fire_and_forget || state.pushed_bytes) &&
+      stream && lupine_upload_chain.conn == conn &&
+      lupine_upload_chain.stream == *stream && lupine_upload_chain.context &&
+      lupine_upload_chain.context == lupine_current_context_hint() &&
+      conn->write_id - 2 == lupine_upload_chain.request_id) {
+    if (state.host.plain_pinned) {
+      state.pushed_bytes = bytes;
+    }
+    lupine_upload_chain.request_id = conn->write_id;
+  }
+  return rpc_write(conn, &state.is_server_authoritative,
                    sizeof(state.is_server_authoritative)) >= 0 &&
          rpc_write(conn, &dst, sizeof(dst)) >= 0 &&
          rpc_write(conn, &bytes, sizeof(bytes)) >= 0 &&
@@ -5965,8 +6016,7 @@ static bool lupine_staged_htod(conn_t *conn, int rpc_op, CUdeviceptr dstDevice,
   }
   state.is_server_authoritative = true;
   state.pushed_bytes = 0;
-  bool fire_and_forget =
-      routing.dst_allocation_covers && !state.host.dst_tracked_host;
+  bool fire_and_forget = state.device_destination;
   size_t offset = 0;
   *out = lupine_shared_staging_room_locked(*staging, bytes, &offset);
   if (*out != CUDA_SUCCESS) {
@@ -6056,7 +6106,7 @@ extern "C" CUresult cuMemcpyHtoD_v2(CUdeviceptr dstDevice, const void *srcHost,
   bool unanswered =
       state.pushed_bytes == ByteCount && ByteCount != 0 &&
       lupine_active_stream_captures.load(std::memory_order_relaxed) == 0 &&
-      routing.dst_allocation_covers && !state.host.dst_tracked_host;
+      state.device_destination;
   bool fire_and_forget = lanes == nullptr && unanswered;
   if (lanes != nullptr) {
     return_value =
@@ -6133,8 +6183,7 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
                  : lupine_bulk_push(
                        conn, lanes, dstDevice, srcHost, ByteCount, false,
                        hStream != nullptr ? hStream : CU_STREAM_LEGACY,
-                       routing.dst_allocation_covers &&
-                           !state.host.dst_tracked_host);
+                       state.device_destination);
     }
   }
   bool inline_pageable =
@@ -6144,7 +6193,7 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
       (state.is_server_authoritative || inline_pageable ||
        state.host.source_registered) &&
       lupine_active_stream_captures.load(std::memory_order_relaxed) == 0 &&
-      routing.dst_allocation_covers && !state.host.dst_tracked_host;
+      state.device_destination;
   CUresult return_value = CUDA_SUCCESS;
   return lupine_send_htod_rpc(lupine_route_remote_conn(route),
                               RPC_cuMemcpyHtoDAsync_v2, dstDevice, srcHost,
@@ -6551,7 +6600,7 @@ static CUresult lupine_memcpy3d(CUDA_MEMCPY3D copy, CUstream hStream,
         rpc_write_end(conn) < 0) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
     }
-    return blocks ? lupine_finish_dtoh(conn, hStream) : CUDA_SUCCESS;
+    return blocks ? lupine_sync_remote_stream(conn, hStream) : CUDA_SUCCESS;
   }
   if (lupine_prepare_rpc(conn) < 0 ||
       lupine_rpc_start_on_stream(conn, api.op, hStream) < 0 ||

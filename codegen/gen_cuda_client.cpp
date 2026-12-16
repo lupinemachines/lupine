@@ -4085,35 +4085,6 @@ CUresult cuStreamQuery(CUstream hStream) {
   return return_value;
 }
 
-CUresult cuStreamSynchronize(CUstream hStream) {
-  lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
-                                           : lupine_route_for_default());
-  // A staged copy just synchronized it, and nothing was sent since.
-  if (!lupine_route_is_local(route) &&
-      lupine_stream_settled(lupine_route_remote_conn(route), hStream))
-    return lupine_sync_mapped_device_to_host();
-  CUresult return_value;
-  if (lupine_route_is_local(route)) {
-    return_value = lupine_call_real_cuda_fn(
-        LUPINE_REAL_CUDA_SYMBOL("cuStreamSynchronize"), hStream);
-    if (return_value == CUDA_SUCCESS)
-      return_value = lupine_sync_mapped_device_to_host();
-    return return_value;
-  }
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuStreamSynchronize, hStream) < 0 ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 || lupine_read_dtoh_watermark(conn) < 0 ||
-      lupine_read_captured_stdout(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  if (return_value == CUDA_SUCCESS)
-    return_value = lupine_sync_mapped_device_to_host();
-  return return_value;
-}
-
 CUresult cuStreamDestroy_v2(CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());

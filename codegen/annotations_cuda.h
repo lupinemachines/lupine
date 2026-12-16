@@ -2161,18 +2161,12 @@ CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
  */
 CUresult cuStreamQuery(CUstream hStream);
 /**
+ * @disabled client - share the copy path's stream sync and request id
  * @synchronize STDOUT
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
  */
-CUresult cuStreamSynchronize(CUstream hStream) {
-  // A staged copy just synchronized it, and nothing was sent since.
-  if (!lupine_route_is_local(route) &&
-      lupine_stream_settled(lupine_route_remote_conn(route), hStream))
-    return lupine_sync_mapped_device_to_host();
-  CUresult return_value = LUPINE_GENERATED_CALL();
-  return return_value;
-}
+CUresult cuStreamSynchronize(CUstream hStream);
 /**
  * @routingkey STREAM hStream
  * @param hStream SEND_ONLY
