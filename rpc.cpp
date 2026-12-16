@@ -847,7 +847,12 @@ struct lupine_rpc_stat {
   uint64_t count = 0;
   uint64_t wait_ns = 0;
 };
-static std::unordered_map<int, lupine_rpc_stat> lupine_rpc_stats;
+// CUDA runtime destructors can unload libraries and issue RPCs even after
+// the atexit dump. Keep the counters alive until process exit.
+static auto &lupine_rpc_stats() {
+  static auto *stats = new std::unordered_map<int, lupine_rpc_stat>;
+  return *stats;
+}
 static pthread_mutex_t lupine_rpc_stats_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 static const char *lupine_rpc_stats_path() {
@@ -861,7 +866,7 @@ static void lupine_rpc_stats_dump() {
     return;
   }
   pthread_mutex_lock(&lupine_rpc_stats_mutex);
-  for (const auto &entry : lupine_rpc_stats) {
+  for (const auto &entry : lupine_rpc_stats()) {
     fprintf(f, "%d\t%llu\t%llu\n", entry.first,
             (unsigned long long)entry.second.count,
             (unsigned long long)entry.second.wait_ns);
@@ -878,7 +883,7 @@ static void lupine_rpc_stats_record(int op, uint64_t count_inc,
     registered = true;
     atexit(lupine_rpc_stats_dump);
   }
-  lupine_rpc_stat &stat = lupine_rpc_stats[op];
+  lupine_rpc_stat &stat = lupine_rpc_stats()[op];
   stat.count += count_inc;
   stat.wait_ns += wait_ns;
   pthread_mutex_unlock(&lupine_rpc_stats_mutex);
