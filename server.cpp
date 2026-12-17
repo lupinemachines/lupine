@@ -53,6 +53,7 @@
 // Empty where bulk connections are unsupported, so no token is handed out.
 static std::string lupine_child_bulk_token;
 static std::string lupine_bulk_tunnel;
+static int lupine_shared_listener = -1;
 
 #ifndef _WIN32
 static volatile sig_atomic_t lupine_parent_termination_requested = 0;
@@ -351,7 +352,10 @@ int client_handler(lupine_socket_t connfd) {
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   // A checkpoint would not capture pages the client maps too.
   if (!lupine_server_checkpoint_provider_loaded()) {
-    shared_host = lupine_shared_host_listen(lupine_child_bulk_token);
+    shared_host = lupine_shared_listener >= 0
+                      ? lupine_shared_host_adopt(lupine_shared_listener,
+                                                 lupine_bulk_tunnel)
+                      : lupine_shared_host_listen(lupine_child_bulk_token);
   }
 #endif
   const rpc_http2_server_metadata metadata = {
@@ -498,8 +502,9 @@ int lupine_server_serve_connection_v1(int fd) {
         getsockopt(static_cast<int>(broker), SOL_SOCKET, SO_TYPE, &type,
                    &size) == 0 &&
         type == SOCK_SEQPACKET &&
-        lupine_ipc::receive_message(static_cast<int>(broker), token, nullptr,
-                                    MSG_DONTWAIT) &&
+        lupine_ipc::receive_message(static_cast<int>(broker), token,
+                                    &lupine_shared_listener,
+                                    MSG_DONTWAIT | MSG_CMSG_CLOEXEC) &&
         std::all_of(token, token + sizeof(token),
                     [](unsigned char c) { return std::isxdigit(c); })) {
       lupine_child_bulk_fd = static_cast<int>(broker);

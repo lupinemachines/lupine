@@ -660,8 +660,15 @@ void reset_connection(conn_t *conn) {
 void attach_shm_lanes(client_transport_state &state, unsigned int index,
                       conn_t *conn) {
 #ifdef __linux__
-  int channel = lupine_shared_host_connect(rpc_http2_peer_shared_host(conn),
-                                           rpc_http2_peer_bulk_token(conn));
+  const char *name = rpc_http2_peer_shared_host(conn);
+  if (!name)
+    return;
+  const auto tunnel = rpc_http2_peer_bulk_tunnel(conn);
+  int channel =
+      tunnel.empty()
+          ? lupine_shared_host_connect(name, rpc_http2_peer_bulk_token(conn))
+          : lupine_shared_host_connect(name, tunnel.c_str(),
+                                       "/var/lib/lupine-shm");
   if (channel < 0) {
     return;
   }

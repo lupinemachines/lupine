@@ -1,4 +1,6 @@
 #include "ipc.h"
+#include "shared_host.h"
+#include <sys/un.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -606,6 +608,44 @@ bool test_broker_bounds_parked_fds_with_lru_eviction() {
   return true;
 }
 
+bool test_shared_listener() {
+  char dir[] = "/tmp/lupine-shm-XXXXXX";
+  if (!mkdtemp(dir))
+    return false;
+  const std::string name = "shm-0123456789abcdef0123456789abcdef";
+  std::string path = std::string(dir) + "/" + name;
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  memcpy(address.sun_path, path.c_str(), path.size() + 1);
+  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  const std::string token(32, 'a');
+  if (listener < 0 ||
+      bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)) ||
+      listen(listener, 1) || lupine_shared_host_adopt(listener, token) != name)
+    return false;
+  if (lupine_shared_host_connect(name.c_str(), token.c_str(), "/dev/null") >=
+          0 ||
+      lupine_shared_host_connect(name.c_str(), std::string(32, 'b').c_str(),
+                                 dir) >= 0 ||
+      lupine_shared_host_active())
+    return false;
+  int channel = lupine_shared_host_connect(name.c_str(), token.c_str(), dir);
+  unlink(path.c_str());
+  rmdir(dir);
+  if (channel < 0 || !lupine_shared_host_active())
+    return false;
+  lupine_shared_host_publish(123, 3, memfd_with_content("abc"));
+  int fd = lupine_shared_host_fetch(channel, 123, 3);
+  lupine_shared_host_forget(123);
+  close(channel);
+  char data[3];
+  bool ok =
+      fd >= 0 && pread(fd, data, 3, 0) == 3 && memcmp(data, "abc", 3) == 0;
+  if (fd >= 0)
+    close(fd);
+  return ok;
+}
+
 } // namespace
 
 int main() {
@@ -617,7 +657,8 @@ int main() {
       !test_broker_without_fd_fails_fast() ||
       !test_parent_handle_reports_hangup() ||
       !test_broker_get_closes_unexpected_fd() ||
-      !test_broker_bounds_parked_fds_with_lru_eviction()) {
+      !test_broker_bounds_parked_fds_with_lru_eviction() ||
+      !test_shared_listener()) {
     return 1;
   }
   std::cout << "ipc broker tests passed\n";

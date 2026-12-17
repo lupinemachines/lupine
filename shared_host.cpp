@@ -3,11 +3,14 @@
 #if !defined(__linux__)
 
 std::string lupine_shared_host_listen(const std::string &) { return {}; }
+std::string lupine_shared_host_adopt(int, const std::string &) { return {}; }
 bool lupine_shared_host_active() { return false; }
 int lupine_shared_host_create(size_t) { return -1; }
 void lupine_shared_host_publish(uintptr_t, size_t, int) {}
 void lupine_shared_host_forget(uintptr_t) {}
-int lupine_shared_host_connect(const char *, const char *) { return -1; }
+int lupine_shared_host_connect(const char *, const char *, const char *) {
+  return -1;
+}
 int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
 
 #else
@@ -133,7 +136,40 @@ void serve(int listener, std::string token) {
   close(listener);
 }
 
+// Never let a remote peer supply an arbitrary local socket path.
+bool socket_name(const char *name) {
+  return name && strncmp(name, "shm-", 4) == 0 && strlen(name) == 36 &&
+         strspn(name + 4, "0123456789abcdef") == 32;
+}
+
+std::string start_listener(int listener, const std::string &token,
+                           const std::string &name) {
+  try {
+    std::thread(serve, listener, token).detach();
+  } catch (...) {
+    close(listener);
+    return {};
+  }
+  return name;
+}
+
 } // namespace
+
+std::string lupine_shared_host_adopt(int listener, const std::string &token) {
+  sockaddr_un address{};
+  socklen_t size = sizeof(address);
+  if (token.size() == kTokenBytes &&
+      getsockname(listener, reinterpret_cast<sockaddr *>(&address), &size) ==
+          0 &&
+      address.sun_family == AF_UNIX && size <= sizeof(address) &&
+      address.sun_path[0] == '/') {
+    const char *slash = strrchr(address.sun_path, '/');
+    if (socket_name(slash + 1))
+      return start_listener(listener, token, slash + 1);
+  }
+  close(listener);
+  return {};
+}
 
 std::string lupine_shared_host_listen(const std::string &bulk_token) {
   if (bulk_token.size() != kTokenBytes) {
@@ -162,13 +198,7 @@ std::string lupine_shared_host_listen(const std::string &bulk_token) {
     close(listener);
     return {};
   }
-  try {
-    std::thread(serve, listener, bulk_token).detach();
-  } catch (...) {
-    close(listener);
-    return {};
-  }
-  return name;
+  return start_listener(listener, bulk_token, name);
 }
 
 bool lupine_shared_host_active() {
@@ -207,12 +237,26 @@ void lupine_shared_host_forget(uintptr_t address) {
   }
 }
 
-int lupine_shared_host_connect(const char *name, const char *bulk_token) {
+int lupine_shared_host_connect(const char *name, const char *bulk_token,
+                               const char *directory) {
   if (bulk_token == nullptr || strlen(bulk_token) != kTokenBytes) {
     return -1;
   }
   sockaddr_un address;
-  socklen_t length = abstract_address(name, &address);
+  socklen_t length;
+  if (directory) {
+    if (!socket_name(name))
+      return -1;
+    std::string path = std::string(directory) + "/" + name;
+    if (path.size() >= sizeof(address.sun_path))
+      return -1;
+    address = {};
+    address.sun_family = AF_UNIX;
+    memcpy(address.sun_path, path.c_str(), path.size() + 1);
+    length = sizeof(address);
+  } else {
+    length = abstract_address(name, &address);
+  }
   if (length == 0) {
     return -1;
   }
