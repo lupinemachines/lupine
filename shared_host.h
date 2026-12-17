@@ -6,10 +6,12 @@
 #include <string>
 
 // Page-locked memory a client and server on one host map from the same memfd,
-// fetched over an abstract unix socket that only reaches the same host.
+// fetched over a local Unix socket.
 
 // Server: the socket's name, or empty when memory is not shared.
 std::string lupine_shared_host_listen(const std::string &bulk_token);
+// Embedded server: takes ownership of a supervisor-provided listener.
+std::string lupine_shared_host_adopt(int listener, const std::string &token);
 // Server: a client on this host holds the channel.
 bool lupine_shared_host_active();
 // Server: a memfd of `bytes` to back an allocation, or -1.
@@ -20,7 +22,9 @@ void lupine_shared_host_publish(uintptr_t address, size_t bytes, int fd);
 void lupine_shared_host_forget(uintptr_t address);
 
 // Client: the channel after proving the session with its token, or -1.
-int lupine_shared_host_connect(const char *name, const char *bulk_token);
+// Embedded sessions accept only a socket basename in the local mount.
+int lupine_shared_host_connect(const char *name, const char *token,
+                               const char *directory = nullptr);
 // Client: the allocation's memfd; -1 when not shared, -2 when the channel
 // failed.
 int lupine_shared_host_fetch(int channel, uintptr_t address, size_t bytes);
