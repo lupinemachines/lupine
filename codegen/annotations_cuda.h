@@ -3878,22 +3878,59 @@ CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
                                              CUgraphicsResource resource,
                                              unsigned int arrayIndex,
                                              unsigned int mipLevel) {
-  return graphics::SubResourceGetMappedArray(pArray, resource, arrayIndex,
-                                             mipLevel);
+  if (pArray == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  graphics::locked_mapping staged(resource);
+  if (auto status = staged.status(); status != CUDA_SUCCESS)
+    return status;
+  if (staged->layers.empty())
+    return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
+  if (arrayIndex >= staged->layers.size() || mipLevel >= staged->mip_levels)
+    return CUDA_ERROR_INVALID_VALUE;
+  return cuMipmappedArrayGetLevel(pArray, staged->layers[arrayIndex], mipLevel);
 }
 CUresult
 cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray,
                                           CUgraphicsResource resource) {
-  return graphics::ResourceGetMappedMipmappedArray(pMipmappedArray, resource);
+  if (pMipmappedArray == nullptr)
+    return CUDA_ERROR_INVALID_VALUE;
+  graphics::locked_mapping staged(resource);
+  if (auto status = staged.status(); status != CUDA_SUCCESS)
+    return status;
+  if (staged->layers.empty())
+    return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
+  // Cube maps and array textures are staged a face or layer at a time, which
+  // no single mipmapped array describes.
+  if (staged->layered)
+    return CUDA_ERROR_NOT_SUPPORTED;
+  *pMipmappedArray = staged->layers[0];
+  return CUDA_SUCCESS;
 }
 CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
                                                size_t *pSize,
                                                CUgraphicsResource resource) {
-  return graphics::ResourceGetMappedPointer(pDevPtr, pSize, resource);
+  graphics::locked_mapping staged(resource);
+  if (auto status = staged.status(); status != CUDA_SUCCESS)
+    return status;
+  if (!staged->layers.empty())
+    return CUDA_ERROR_NOT_MAPPED_AS_POINTER;
+  if (pDevPtr != nullptr)
+    *pDevPtr = staged->device;
+  if (pSize != nullptr)
+    *pSize = staged->size;
+  return CUDA_SUCCESS;
 }
 CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
                                           unsigned int flags) {
-  return graphics::ResourceSetMapFlags(resource, flags);
+  graphics::locked_mapping staged(resource);
+  if (!staged)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (flags > CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (staged->mapped)
+    return CUDA_ERROR_ALREADY_MAPPED;
+  staged->map_flags = flags;
+  return CUDA_SUCCESS;
 }
 CUresult cuGraphicsMapResources(unsigned int count,
                                 CUgraphicsResource *resources,
@@ -3907,18 +3944,36 @@ CUresult cuGraphicsUnmapResources(unsigned int count,
 }
 CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
                                     GLuint buffer, unsigned int Flags) {
-  return graphics::GLRegisterBuffer(pCudaResource, buffer, Flags);
+  return graphics::Register(pCudaResource, buffer, std::nullopt, Flags);
 }
 CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
                                    GLuint image, GLenum target,
                                    unsigned int Flags) {
-  return graphics::GLRegisterImage(pCudaResource, image, target, Flags);
+  return graphics::Register(pCudaResource, image, target, Flags);
 }
 CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
                            CUdevice *pCudaDevices, unsigned int cudaDeviceCount,
                            CUGLDeviceList deviceList) {
-  return graphics::GLGetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
-                                deviceList);
+  if (deviceList < CU_GL_DEVICE_LIST_ALL ||
+      deviceList > CU_GL_DEVICE_LIST_NEXT_FRAME)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!graphics::has_context())
+    return CUDA_ERROR_INVALID_GRAPHICS_CONTEXT;
+  // Staging serves any device, so every device can share the GL context.
+  int count = 0;
+  CUresult result = cuDeviceGetCount(&count);
+  if (result != CUDA_SUCCESS)
+    return result;
+  if (pCudaDeviceCount != nullptr)
+    *pCudaDeviceCount = static_cast<unsigned int>(count);
+  for (unsigned int i = 0; pCudaDevices != nullptr && i < cudaDeviceCount &&
+                           i < static_cast<unsigned int>(count);
+       ++i) {
+    result = cuDeviceGet(&pCudaDevices[i], static_cast<int>(i));
+    if (result != CUDA_SUCCESS)
+      return result;
+  }
+  return CUDA_SUCCESS;
 }
 /**
  * @guard CUDA_VERSION >= 12090

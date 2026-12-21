@@ -17,6 +17,7 @@ import re
 import subprocess
 import textwrap
 import zlib
+from gl import write_gl_bindings
 from client_templates import collect_client_call_templates
 from emit import (
     REQUEST_ORDER,
@@ -2051,6 +2052,7 @@ def main():
     for backend, target, functions, remappings in forwarding_backends:
         write_forwarding_backend(backend, target, functions, remappings)
 
+    write_gl_bindings(find_header_file("GL/glcorearb.h"))
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 
     write_cuda_server(
@@ -2127,6 +2129,7 @@ def main():
             "clang-format",
             "-i",
             "gen_cuda_client.cpp",
+            "gen_gl.inc",
             "gen_nvml_client.inc",
             "gen_nvml_server.h",
             "gen_nvml_server.inc",
