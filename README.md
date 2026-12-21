@@ -123,13 +123,12 @@ RPCs (which would break CUDA semantics):
 RPC request and response bodies are compressed with `content-encoding: zstd`
 by default, at level -1, using one streaming Zstd frame per HTTP/2 body and a
 512 KiB history window. RPC boundaries flush the stream without resetting its
-history. Zstd -1 runs at roughly 1.5 GB/s per core, so on links faster than
-that it caps a connection's throughput; set `LUPINE_COMPRESSION=none` in the
-client to send identity bodies (no `content-encoding`) with
-`accept-encoding: identity`, which the server honors for its responses. Peers
-sending any other encoding, such as older LZ4-only builds, are rejected.
-Servers that predate identity support reject `LUPINE_COMPRESSION=none`
-clients; upgrade the server first.
+history. On Linux the authenticated shared-memory handshake also checks
+whether the client and worker share a network namespace. When they do,
+subsequent HTTP/2 lanes and auxiliary connections use identity in both
+directions. The initial dispatch stream keeps zstd. Shared-memory lanes
+bypass HTTP/2 entirely, even across namespaces. If the mapping or namespace
+information is unavailable, including with older workers, HTTP/2 keeps zstd.
 
 - **TCP keepalive** is enabled on every connection (client *and* server) with a
   60s idle interval, 15s between probes, and 3 unanswered probes before giving

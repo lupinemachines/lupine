@@ -180,8 +180,9 @@ void test_response_completed_hook(conn_t *conn, int32_t stream_id) {
 void init_pair_sockets(h2_pair *pair);
 void exchange_settings(h2_pair *pair);
 
-void init_pair(h2_pair *pair) {
+void init_pair(h2_pair *pair, bool hairpin = false) {
   init_pair_sockets(pair);
+  pair->client.hairpin = hairpin;
   require(rpc_http2_client_init(&pair->client) == 0, "client h2 init failed");
   rpc_http2_client_start_heartbeat(&pair->client);
   require(rpc_http2_server_init_with_metadata(&pair->server, nullptr) == 0,
@@ -669,13 +670,12 @@ void test_server_rejects_unsupported_request_encoding() {
   check_rejected_request_encoding({"lz4", "zstd"});
 }
 
-// LUPINE_COMPRESSION=none sends an identity body and asks for one back.
+// A bulk connection inherits locality before opening its first stream.
 void test_client_identity_encoding_headers() {
   h2_pair pair;
   init_pair_sockets(&pair);
-  lupine_test_setenv("LUPINE_COMPRESSION", "none");
+  pair.client.hairpin = true;
   require(rpc_http2_client_init(&pair.client) == 0, "client init");
-  lupine_test_unsetenv("LUPINE_COMPRESSION");
   raw_h2_peer server(pair.server.connfd, true, nullptr);
   server.receive_headers(1);
   require(rpc_http2_lane_stream(&pair.client, 1) > 0, "lane open");
@@ -1833,13 +1833,9 @@ void test_reset_wakes_flow_controlled_writer() {
 
 // The transport encodes the complete HTTP/2 body, including small RPC fields
 // and large transfer data spread across several caller-owned cursors.
-void check_lane_round_trip(const char *compression) {
+void check_lane_round_trip(bool hairpin) {
   h2_pair pair;
-  if (compression != nullptr) {
-    lupine_test_setenv("LUPINE_COMPRESSION", compression);
-  }
-  init_pair(&pair);
-  lupine_test_unsetenv("LUPINE_COMPRESSION");
+  init_pair(&pair, hairpin);
   require(rpc_http2_client_await_ready(&pair.client) == 0,
           "zstd handshake failed");
   int32_t stream = rpc_http2_lane_stream(&pair.client, 919);
@@ -1887,17 +1883,15 @@ void check_lane_round_trip(const char *compression) {
           "zstd response terminator missing");
 }
 
-void test_zstd_lane_round_trip() { check_lane_round_trip(nullptr); }
+void test_zstd_lane_round_trip() { check_lane_round_trip(false); }
 
-void test_identity_lane_round_trip() { check_lane_round_trip("none"); }
+void test_identity_lane_round_trip() { check_lane_round_trip(true); }
 
 // Ending an identity stream after its buffered bytes have already flushed (or
 // with no payload at all) still has to emit an empty END_STREAM DATA frame.
 void test_identity_end_stream_after_flush() {
   h2_pair pair;
-  lupine_test_setenv("LUPINE_COMPRESSION", "none");
-  init_pair(&pair);
-  lupine_test_unsetenv("LUPINE_COMPRESSION");
+  init_pair(&pair, true);
   require(rpc_http2_client_await_ready(&pair.client) == 0,
           "identity handshake failed");
 
@@ -1931,13 +1925,9 @@ void test_identity_end_stream_after_flush() {
           "empty identity END_STREAM missing");
 }
 
-void check_content_encoding_round_trip(const char *compression) {
+void check_content_encoding_round_trip(bool hairpin) {
   h2_pair pair;
-  if (compression != nullptr) {
-    lupine_test_setenv("LUPINE_COMPRESSION", compression);
-  }
-  init_pair(&pair);
-  lupine_test_unsetenv("LUPINE_COMPRESSION");
+  init_pair(&pair, hairpin);
   exchange_settings(&pair);
 
   std::string prefix = "head";
@@ -1974,12 +1964,12 @@ void check_content_encoding_round_trip(const char *compression) {
 }
 
 void test_zstd_content_encoding_round_trip() {
-  check_content_encoding_round_trip(nullptr);
+  check_content_encoding_round_trip(false);
 }
 
 // Short identity writes wait for the write thread's flush.
 void test_identity_content_encoding_round_trip() {
-  check_content_encoding_round_trip("none");
+  check_content_encoding_round_trip(true);
 }
 
 struct refill_chunks {
@@ -2901,6 +2891,64 @@ void init_shm_pair(h2_pair *pair) {
   lupine_shm_lanes_serve(&pair->server);
 }
 
+void test_hairpin_encoding() {
+  // The shared-host response arrives on a stream already committed to zstd.
+  // The host-writes lane always uses HTTP/2, even with shared rings attached.
+  h2_pair pair;
+  init_pair_sockets(&pair);
+  require(rpc_http2_client_init(&pair.client) == 0, "client init");
+  raw_h2_peer server(pair.server.connfd, true);
+  server.receive_headers(1);
+  require(rpc_http2_client_await_ready(&pair.client) == 0, "handshake");
+  int fd = lupine_shm_lanes_server_create(&pair.server);
+  require(fd >= 0 && lupine_shm_lanes_client_attach(
+                         &pair.client, fd, lupine_shm_lanes_region_bytes()),
+          "shared-memory lanes did not attach");
+  close(fd);
+  require(pair.client.hairpin, "shared namespace was not detected");
+  require(rpc_http2_lane_stream(&pair.client, ~uint64_t{0}) > 0, "lane open");
+  server.receive_headers(2);
+  require(server.encodings == std::vector<std::string>({"zstd"}) &&
+              server.accepted == std::vector<std::string>({"zstd", "identity"}),
+          "unexpected dispatch or hairpin lane encoding");
+}
+
+void test_shm_without_hairpin() {
+  // Simulate an older worker's zero padding and a different namespace.
+  for (uint64_t inode : {uint64_t{0}, UINT64_MAX}) {
+    h2_pair pair;
+    init_pair_sockets(&pair);
+    int fd = lupine_shm_lanes_server_create(&pair.server);
+    constexpr off_t netns_offset = 24;
+    require(fd >= 0 && pwrite(fd, &inode, sizeof(inode), netns_offset) ==
+                           sizeof(inode),
+            "set test namespace");
+    require(lupine_shm_lanes_client_attach(&pair.client, fd,
+                                           lupine_shm_lanes_region_bytes()),
+            "namespace mismatch should not disable shared memory");
+    close(fd);
+    require(!pair.client.hairpin, "unexpected hairpin");
+  }
+}
+
+void test_mixed_lane_encoders() {
+  h2_pair pair;
+  init_shm_pair(&pair);
+  int32_t lane = rpc_http2_lane_stream(&pair.client, ~uint64_t{0});
+  require(lane > 0 && rpc_http2_accept_stream(&pair.server) == lane,
+          "missing HTTP/2 lane");
+  // Start both dispatch encoders only after the identity headers arrive.
+  exchange_settings(&pair);
+  char byte = 0;
+  require(write_stream_bytes(&pair.client, lane, "a", 1) == 0 &&
+              rpc_http2_read_stream(&pair.server, lane, &byte, 1) == 0 &&
+              byte == 'a' &&
+              write_stream_bytes(&pair.server, lane, "b", 1) == 0 &&
+              rpc_http2_read_stream(&pair.client, lane, &byte, 1) == 0 &&
+              byte == 'b',
+          "identity lane exchange");
+}
+
 template <typename T>
 void read_value(conn_t *conn, int32_t lane, T expected, const char *message) {
   T value{};
@@ -3103,6 +3151,9 @@ int main() {
   RUN_CASE(test_async_prefix_end_completes_only_claimed_ticket());
   RUN_CASE(test_async_prefix_connection_wide_marker());
 #ifdef __linux__
+  RUN_CASE(test_hairpin_encoding());
+  RUN_CASE(test_shm_without_hairpin());
+  RUN_CASE(test_mixed_lane_encoders());
   RUN_CASE(test_shm_lane_keeps_large_requests_in_order());
   RUN_CASE(test_shm_lane_wraps_and_waits_for_room());
   RUN_CASE(test_shm_lane_end_and_reuse());

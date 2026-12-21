@@ -252,6 +252,9 @@ struct conn_t : rpc_write_builder {
   void *http2;
   // Lanes carried in memory shared with a peer on the same host, if any.
   void *shm_lanes;
+  // The shared-memory handshake confirmed a common network namespace.
+  // Auxiliary connections inherit the main session's result.
+  bool hairpin;
   // Copies can outlive the session that owns the shared mapping.
   std::shared_ptr<struct lupine_shared_staging> shared_staging;
   void *tls_session; // SSL* for https:// client connections; otherwise null.

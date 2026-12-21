@@ -19,6 +19,7 @@
 #include <linux/futex.h>
 #include <sched.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
@@ -67,7 +68,17 @@ struct alignas(64) region_header {
   uint64_t ring_bytes;
   std::atomic<uint32_t> doorbell;
   std::atomic<uint32_t> closed;
+  // Previously zero-filled memfd padding. Old peers keep HTTP/2 on zstd.
+  uint64_t netns_inode;
 };
+static_assert(sizeof(region_header) == 64, "preserve shared slot offsets");
+
+#ifdef __linux__
+uint64_t network_namespace_inode() {
+  struct stat ns{};
+  return stat("/proc/thread-self/ns/net", &ns) == 0 ? ns.st_ino : 0;
+}
+#endif
 
 constexpr size_t kControlBytes =
     (sizeof(region_header) + sizeof(slot_ctl) * kSlots + 4095) & ~size_t{4095};
@@ -603,6 +614,7 @@ int lupine_shm_lanes_server_create(conn_t *conn) {
   l->header()->magic = kMagic;
   l->header()->slots = kSlots;
   l->header()->ring_bytes = kRingBytes;
+  l->header()->netns_inode = network_namespace_inode();
   __atomic_store_n(&conn->shm_lanes, l, __ATOMIC_RELEASE);
   return fd;
 #else
@@ -643,6 +655,10 @@ bool lupine_shm_lanes_client_attach(conn_t *conn, int fd, size_t bytes) {
   auto *l = new lanes();
   l->base = static_cast<unsigned char *>(base);
   l->conn = conn;
+  // The authenticated descriptor transfer already establishes a common host.
+  // A mounted Unix socket, unlike an abstract one, can cross net namespaces.
+  const uint64_t peer = header->netns_inode;
+  conn->hairpin = peer != 0 && peer == network_namespace_inode();
   __atomic_store_n(&conn->shm_lanes, l, __ATOMIC_RELEASE);
   return true;
 #else
