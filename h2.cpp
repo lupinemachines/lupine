@@ -92,6 +92,9 @@ struct h2_stream {
   bool remote_end = false;
   bool response_received = false;
   bool response_sent = false;
+  // Dispatch headers precede local attachment. Later lanes can use identity
+  // without changing the coding already promised on another stream.
+  h2_encoding send_encoding = h2_encoding::zstd;
   h2_encoding recv_encoding = h2_encoding::identity;
   bool encoder_started = false;
   bool encoder_finished = false;
@@ -129,7 +132,6 @@ struct h2_transport {
   lupine_socket_t netfd = LUPINE_INVALID_SOCKET;
   void *tls = nullptr; // Borrowed SSL* (owned by conn_t).
   bool server = false;
-  h2_encoding send_encoding = h2_encoding::zstd;
   bool request_received = false;
   bool request_handled = false;
   int request_status = 0;
@@ -603,7 +605,7 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   std::array<nghttp2_nv, 11> headers;
   size_t count = 0;
   headers[count++] = h2_nv(":status", status_text);
-  if (!end_stream && transport->send_encoding == h2_encoding::zstd) {
+  if (!end_stream && stream.send_encoding == h2_encoding::zstd) {
     headers[count++] = h2_nv(kContentEncodingHeader, kZstdEncoding);
   }
   if (!transport->server_version.empty()) {
@@ -849,9 +851,9 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
       return 0;
     }
     if (header == kAcceptEncodingHeader) {
-      transport->send_encoding = text.find(kZstdEncoding) != text.npos
-                                     ? h2_encoding::zstd
-                                     : h2_encoding::identity;
+      stream.send_encoding = text.find(kZstdEncoding) != text.npos
+                                 ? h2_encoding::zstd
+                                 : h2_encoding::identity;
       return 0;
     }
     h2_store_header(header, text,
@@ -919,8 +921,8 @@ unsigned char *h2_reserve_encoded(h2_stream &stream, size_t capacity) {
   return stream.encoded.get() + stream.encoded_size;
 }
 
-int h2_start_encoder_locked(h2_transport *transport, h2_stream &stream) {
-  if (transport->send_encoding == h2_encoding::identity) {
+int h2_start_encoder_locked(h2_stream &stream) {
+  if (stream.send_encoding == h2_encoding::identity) {
     stream.encoder_started = true;
     return 0;
   }
@@ -1034,8 +1036,7 @@ int h2_write_stream_locked(h2_transport *transport, int32_t stream_id,
                            rpc_write_cursor *cursors, size_t count) {
   h2_stream &stream = h2_get_stream(transport, stream_id);
   if (stream.closed || stream.encoder_finished ||
-      (!stream.encoder_started &&
-       h2_start_encoder_locked(transport, stream) < 0)) {
+      (!stream.encoder_started && h2_start_encoder_locked(stream) < 0)) {
     return -1;
   }
   size_t consumed = 0;
@@ -1453,6 +1454,10 @@ void *h2_read_main(void *arg) {
   }
 }
 
+h2_encoding h2_client_encoding(const conn_t *conn) {
+  return conn->hairpin ? h2_encoding::identity : h2_encoding::zstd;
+}
+
 // Request headers for a client body in `encoding`, asking for responses in the
 // same coding.
 size_t h2_encoding_headers(h2_encoding encoding, nghttp2_nv *headers) {
@@ -1483,8 +1488,9 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   headers[count++] = h2_nv(":scheme", h2_request_scheme(conn));
   headers[count++] = h2_nv(":path", "/");
   headers[count++] = h2_nv(":authority", "lupine");
+  const auto encoding = h2_client_encoding(conn);
   if (!probe) {
-    count += h2_encoding_headers(transport->send_encoding, &headers[count]);
+    count += h2_encoding_headers(encoding, &headers[count]);
     if (!conn->bulk_tunnel.empty()) {
       headers[count++] =
           h2_nv(kLupineBulkTunnelHeader, conn->bulk_tunnel.c_str());
@@ -1507,7 +1513,7 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
       transport->session, flags, -1, nullptr, headers.data(), count, nullptr);
   if (stream_id >= 0) {
     transport->dispatch_stream_id = stream_id;
-    h2_get_stream(transport, stream_id);
+    h2_get_stream(transport, stream_id).send_encoding = encoding;
   }
   return stream_id;
 }
@@ -1537,10 +1543,6 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   transport->conn = conn;
   transport->tls = conn->tls_session;
   transport->server = server;
-  const char *compression = getenv("LUPINE_COMPRESSION");
-  if (!server && compression != nullptr && strcmp(compression, "none") == 0) {
-    transport->send_encoding = h2_encoding::identity;
-  }
   if (metadata != nullptr && metadata->backend_version != nullptr) {
     transport->server_version = metadata->backend_version;
   }
@@ -1855,12 +1857,13 @@ int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id) {
       h2_nv(":path", "/"),
       h2_nv(":authority", "lupine"),
   };
-  size_t count = 4 + h2_encoding_headers(transport->send_encoding, &headers[4]);
+  const auto encoding = h2_client_encoding(conn);
+  size_t count = 4 + h2_encoding_headers(encoding, &headers[4]);
   int32_t stream_id =
       nghttp2_submit_headers(transport->session, NGHTTP2_FLAG_NONE, -1, nullptr,
                              headers.data(), count, nullptr);
   if (stream_id >= 0) {
-    h2_get_stream(transport, stream_id);
+    h2_get_stream(transport, stream_id).send_encoding = encoding;
     transport->local_lanes.emplace(lane_id, stream_id);
     if (h2_flush_session_locked(transport) < 0) {
       stream_id = -1;
@@ -1876,8 +1879,7 @@ namespace {
 int h2_end_stream_locked(h2_transport *transport, int32_t stream_id) {
   h2_stream &stream = h2_get_stream(transport, stream_id);
   if (stream.closed || stream.encoder_finished ||
-      (!stream.encoder_started &&
-       h2_start_encoder_locked(transport, stream) < 0) ||
+      (!stream.encoder_started && h2_start_encoder_locked(stream) < 0) ||
       h2_encode_staged_locked(transport, stream) < 0 ||
       h2_encode_terminal_locked(stream, true) < 0) {
     return -1;

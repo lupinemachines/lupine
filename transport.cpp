@@ -678,8 +678,11 @@ void attach_shm_lanes(client_transport_state &state, unsigned int index,
   int fd = shared.fetch(LUPINE_SHM_LANES_ADDRESS, bytes);
   if (fd >= 0) {
     if (lupine_shm_lanes_client_attach(conn, fd, bytes)) {
-      LUPINE_TRACE_LOG("LUPINE RPC lanes to " << state.endpoints[index].label
-                                              << " run in shared memory");
+      LUPINE_TRACE_LOG("LUPINE RPC lanes to "
+                       << state.endpoints[index].label
+                       << " run in shared memory"
+                       << (conn->hairpin ? " (HTTP/2 lanes use identity)"
+                                         : " (HTTP/2 lanes use zstd)"));
     }
     close(fd);
   }
@@ -828,7 +831,7 @@ int connect_endpoint(client_transport_state &state,
 // server never originates requests here and nothing waits for a response.
 bool dial_bulk_connection(const lupine_client_endpoint &endpoint,
                           const std::string &preamble, unsigned int index,
-                          conn_t **out, int32_t *stream) {
+                          bool hairpin, conn_t **out, int32_t *stream) {
   conn_t dialed = {};
   if (endpoint.connect_headers) {
     if (!open_connection(&dialed, endpoint, 0, nullptr))
@@ -841,6 +844,7 @@ bool dial_bulk_connection(const lupine_client_endpoint &endpoint,
   auto *conn = new conn_t();
   rpc_conn_init(conn, dialed.connfd, 0);
   conn->tls_session = dialed.tls_session;
+  conn->hairpin = hairpin;
   if (endpoint.connect_headers) {
     conn->workload_id = endpoint.workload_id;
     conn->bulk_tunnel = preamble;
@@ -948,7 +952,7 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
         lane.fd = dial_bulk_socket(state.endpoints[index], preamble);
       } else {
         dial_bulk_connection(state.endpoints[index], preamble, index,
-                             &lane.conn, &lane.stream);
+                             conn->hairpin, &lane.conn, &lane.stream);
       }
     });
   }
