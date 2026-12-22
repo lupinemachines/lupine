@@ -3097,6 +3097,7 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     if (found) {
       *phStream = pooled;
       lupine_note_stream_owner_route(pooled, route);
+      lupine_note_stream_context(pooled);
       lupine_note_stream_blocking(pooled,
                                   (flags & CU_STREAM_NON_BLOCKING) == 0);
       return CUDA_SUCCESS;
@@ -3117,6 +3118,7 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (return_value == CUDA_SUCCESS && phStream != nullptr) {
     lupine_note_stream_owner_route(*phStream, route);
+    lupine_note_stream_context(*phStream);
     lupine_note_stream_blocking(*phStream,
                                 (flags & CU_STREAM_NON_BLOCKING) == 0);
   }

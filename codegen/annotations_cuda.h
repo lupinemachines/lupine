@@ -398,6 +398,8 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
  */
 CUresult cuCtxDetach(CUcontext ctx) {
   lupine_invalidate_current_context_cache();
+  if (!lupine_route_is_local(route))
+    lupine_drop_relays(lupine_route_remote_conn(route), ctx);
   CUresult return_value = LUPINE_GENERATED_CALL();
   lupine_invalidate_current_context_cache();
   return return_value;

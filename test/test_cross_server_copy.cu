@@ -114,6 +114,36 @@ static void test_source_stream_order(gpu (&gpus)[2]) {
   expect_on(gpus[1], 0, expected.data(), kBytes, "copy behind source stream");
 }
 
+// Copies queued behind a destination stream that is held up, among copies on
+// enough other streams that they come to share its relay.
+static void test_destination_streams(gpu (&gpus)[2]) {
+  constexpr size_t kStreams = 10;
+  constexpr size_t kPart = size_t{1} << 20;
+  std::vector<unsigned char> bytes(kBytes);
+  fill(bytes, 50);
+  upload(gpus[0], bytes);
+  CHECK(cuCtxSetCurrent(gpus[1].context));
+  CUstream streams[kStreams];
+  for (size_t i = 0; i < kStreams; ++i) {
+    CHECK(cuStreamCreate(&streams[i], CU_STREAM_NON_BLOCKING));
+  }
+  CHECK(cuLaunchHostFunc(
+      streams[0],
+      [](void *) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(200));
+      },
+      nullptr));
+  for (size_t i = 0; i < kStreams; ++i) {
+    CHECK(cuMemcpyDtoDAsync(gpus[1].data + i * kPart, gpus[0].data + i * kPart,
+                            kPart, streams[i]));
+  }
+  for (CUstream stream : streams) {
+    CHECK(cuStreamSynchronize(stream));
+    CHECK(cuStreamDestroy(stream));
+  }
+  expect_on(gpus[1], 0, bytes.data(), kStreams * kPart, "destination streams");
+}
+
 // More threads than relays, in both directions at once.
 static void test_threads(gpu (&gpus)[2]) {
   constexpr size_t kThreads = 12;
@@ -173,6 +203,7 @@ static void test_context_teardown(gpu (&gpus)[2]) {
         cuMemcpyDtoDAsync(gpus[1].data, gpus[0].data, kBytes, gpus[0].stream));
   }
   churn.join();
+  CHECK(cuStreamSynchronize(gpus[0].stream));
   expect_on(gpus[1], 0, bytes.data(), kBytes, "copy during context teardown");
 }
 
@@ -229,6 +260,7 @@ int main(int argc, char **argv) {
   open_gpu(gpus[1], 1);
   test_sizes(gpus);
   test_source_stream_order(gpus);
+  test_destination_streams(gpus);
   test_threads(gpus);
   test_context_teardown(gpus);
   test_pinned(gpus);

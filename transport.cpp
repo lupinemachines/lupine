@@ -1140,19 +1140,13 @@ int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
   return shared ? shared->fetch(address, bytes) : -1;
 }
 
-bool lupine_client_transport_relay_peer(conn_t *conn, std::string *name,
-                                        std::string *token) {
+bool lupine_client_transport_relay_name(conn_t *conn, std::string *name) {
   const char *host = rpc_http2_peer_shared_host(conn);
   if (host == nullptr || !rpc_http2_peer_relays(conn)) {
     return false;
   }
-  const char *bulk = rpc_http2_peer_bulk_token(conn);
   *name = host;
-  *token = rpc_http2_peer_bulk_tunnel(conn);
-  if (token->empty() && bulk != nullptr) {
-    *token = bulk;
-  }
-  return !token->empty();
+  return true;
 }
 
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {

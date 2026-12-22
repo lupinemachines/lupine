@@ -12,10 +12,9 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstdint>
 #include <memory>
-#include <mutex>
+#include <string>
 #include <thread>
 
 #include <cerrno>
@@ -38,7 +37,7 @@ constexpr size_t kBytes = kRingBytes + 4096;
 enum counter : size_t { opened, landed, drained, probe };
 
 // What servers tell each other over the lifeline.
-constexpr char kJoined = 'j', kFailed = 'f', kTold = 't';
+constexpr char kFailed = 'f', kTold = 't';
 
 size_t counter_offset(counter which) { return kRingBytes + which * 64; }
 
@@ -50,23 +49,18 @@ struct relay {
   bool registered = false;
   CUstream stream = nullptr;
   CUevent tail = nullptr;
+  // What the peer joins with, and then the connection to it.
+  std::string token;
   int lifeline = -1;
   std::thread watcher;
   std::atomic<uint32_t> pieces{0};
-  std::atomic<bool> is_source{false};
+  bool source = false;
   std::atomic<bool> lost{false};
   std::atomic<bool> told{false};
   std::atomic<bool> closing{false};
 
-  uintptr_t address() const { return reinterpret_cast<uintptr_t>(base); }
-
   uint32_t *value(counter which) const {
     return reinterpret_cast<uint32_t *>(base + counter_offset(which));
-  }
-
-  void withdraw() const {
-    lupine_shared_host_forget(address());
-    lupine_shared_host_forget(address() + 1);
   }
 
   CUresult write(CUstream on, counter which, uint32_t count) const {
@@ -109,9 +103,7 @@ struct relay {
       if (got < 0) {
         continue;
       }
-      if (message == kJoined) {
-        withdraw();
-      } else if (message == kFailed) {
+      if (message == kFailed) {
         lupine_keep_async_error(conn, CUDA_ERROR_UNKNOWN);
         (void)say(kTold);
       } else {
@@ -125,7 +117,7 @@ struct relay {
          std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
       uint32_t end = pieces;
       auto behind = [&](counter which) { return !reached(which, end); };
-      if (is_source ? behind(opened) || behind(drained) : behind(landed)) {
+      if (source ? behind(opened) || behind(drained) : behind(landed)) {
         lupine_keep_async_error(conn, CUDA_ERROR_DEVICE_UNAVAILABLE);
         for (counter which : {opened, landed, drained}) {
           __atomic_store_n(value(which), end + (1u << 29), __ATOMIC_RELEASE);
@@ -160,47 +152,44 @@ struct relay {
     return result == CUDA_SUCCESS ? write(stream, probe, 0) : result;
   }
 
+  void attach(int peer) {
+    lifeline = peer;
+    watcher = std::thread(&relay::watch, this);
+  }
+
   CUresult create() {
     int memory = lupine_shared_host_create(kBytes);
     if (memory < 0) {
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
     CUresult result = map(memory);
-    int ends[2];
-    if (result != CUDA_SUCCESS ||
-        socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, ends) != 0) {
+    if (result != CUDA_SUCCESS) {
       close(memory);
-      return result != CUDA_SUCCESS ? result : CUDA_ERROR_OPERATING_SYSTEM;
+      return result;
     }
-    lifeline = ends[0];
-    lupine_shared_host_publish(address(), kBytes, memory);
-    lupine_shared_host_publish(address() + 1, 1, ends[1]);
-    return CUDA_SUCCESS;
+    token =
+        lupine_shared_host_offer(memory, [this](int peer) { attach(peer); });
+    return token.empty() ? CUDA_ERROR_OPERATING_SYSTEM : CUDA_SUCCESS;
   }
 
-  CUresult join(const char *name, const char *token, uint64_t peer) {
-    int channel = lupine_shared_host_join(name, token);
-    if (channel < 0) {
-      return CUDA_ERROR_NOT_SUPPORTED;
-    }
-    int memory = lupine_shared_host_fetch(channel, peer, kBytes);
-    lifeline = lupine_shared_host_fetch(channel, peer + 1, 1);
-    close(channel);
-    CUresult result =
-        memory >= 0 && lifeline >= 0 ? map(memory) : CUDA_ERROR_NOT_SUPPORTED;
+  CUresult join(const char *name, const char *offered) {
+    int memory = -1;
+    int peer = lupine_shared_host_join(name, offered, &memory);
+    CUresult result = memory >= 0 ? map(memory) : CUDA_ERROR_NOT_SUPPORTED;
     if (memory >= 0) {
       close(memory);
     }
-    if (result == CUDA_SUCCESS && !say(kJoined)) {
-      result = CUDA_ERROR_NOT_SUPPORTED;
+    if (result == CUDA_SUCCESS) {
+      attach(peer);
+    } else if (peer >= 0) {
+      close(peer);
     }
     return result;
   }
 
   // Queues this server's half of a copy. Both halves cut it the same way. The
   // source leads when the caller's stream is its own.
-  CUresult copy(bool source, bool leads, CUdeviceptr pointer, size_t bytes,
-                CUstream on) {
+  CUresult copy(bool leads, CUdeviceptr pointer, size_t bytes, CUstream on) {
     if (lost) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
     }
@@ -212,14 +201,12 @@ struct relay {
     const uint32_t first = pieces;
     const uint32_t end =
         first + static_cast<uint32_t>((bytes + piece - 1) / piece);
-    is_source = source;
     pieces = end;
-    // The copy before may have run on other streams. Unless the source leads,
+    // The copy before may have run on another stream. Unless the source leads,
     // it is not read before the destination's stream gets here.
-    CUresult result =
-        source ? wait(on, drained, first) : write(on, opened, end);
-    if (result == CUDA_SUCCESS && source && !leads) {
-      result = wait(on, opened, end);
+    CUresult result = cuStreamWaitEvent(on, tail, 0);
+    if (result == CUDA_SUCCESS && !leads) {
+      result = source ? wait(on, opened, end) : write(on, opened, end);
     }
     CUresult copied = CUDA_SUCCESS;
     for (uint32_t i = first; i != end && result == CUDA_SUCCESS; ++i) {
@@ -259,6 +246,7 @@ struct relay {
       (void)cuEventDestroy(tail);
     }
     closing = true;
+    lupine_shared_host_withdraw(token);
     if (lifeline >= 0) {
       (void)shutdown(lifeline, SHUT_RDWR);
     }
@@ -272,7 +260,6 @@ struct relay {
       (void)cuStreamDestroy(stream);
     }
     if (base != nullptr) {
-      withdraw();
       if (registered) {
         (void)cuMemHostUnregister(base);
       }
@@ -293,85 +280,52 @@ template <typename Run> CUresult with_context(CUcontext context, Run run) {
 
 } // namespace
 
-// Creates a ring, or joins the one `peer` names on the server at `name`.
+// Creates a ring and offers it, or joins the one the client names.
 int handle_lupineRelayOpen(conn_t *conn) {
-  CUcontext context = nullptr;
-  char name[LUPINE_SHARED_HOST_NAME_BYTES] = {};
-  char token[LUPINE_SHARED_HOST_TOKEN_BYTES + 1] = {};
-  uint64_t peer = 0;
+  lupine_relay_open_request request = {};
   int request_id = -1;
-  if (rpc_read(conn, &context, sizeof(context)) < 0 ||
-      rpc_read(conn, name, sizeof(name)) < 0 ||
-      rpc_read(conn, token, sizeof(token)) < 0 ||
-      rpc_read(conn, &peer, sizeof(peer)) < 0 ||
+  if (rpc_read(conn, &request, sizeof(request)) < 0 ||
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  name[sizeof(name) - 1] = token[sizeof(token) - 1] = '\0';
-  uint64_t handle = 0;
-  uint64_t address = 0;
-  CUresult result = with_context(context, [&] {
-    auto opened = std::make_unique<relay>();
-    opened->conn = conn;
-    opened->context = context;
+  request.name[sizeof(request.name) - 1] = '\0';
+  request.token[sizeof(request.token) - 1] = '\0';
+  auto context = static_cast<CUcontext>(request.context);
+  lupine_relay_open_response response = {};
+  response.result = with_context(context, [&] {
+    auto ring = std::make_unique<relay>();
+    ring->conn = conn;
+    ring->context = context;
+    ring->source = request.token[0] == '\0';
     CUresult status =
-        peer == 0 ? opened->create() : opened->join(name, token, peer);
+        ring->source ? ring->create() : ring->join(request.name, request.token);
     if (status == CUDA_SUCCESS) {
-      opened->watcher = std::thread(&relay::watch, opened.get());
-      address = opened->address();
-      handle = reinterpret_cast<uintptr_t>(opened.release());
+      ring->token.copy(response.token, sizeof(response.token) - 1);
+      response.handle = reinterpret_cast<uintptr_t>(ring.release());
     }
     return status;
   });
   return rpc_write_start_response(conn, request_id) < 0 ||
-                 rpc_write(conn, &handle, sizeof(handle)) < 0 ||
-                 rpc_write(conn, &address, sizeof(address)) < 0 ||
-                 rpc_write(conn, &result, sizeof(result)) < 0 ||
+                 rpc_write(conn, &response, sizeof(response)) < 0 ||
                  rpc_write_end(conn) < 0
              ? -1
              : 0;
 }
 
 int handle_lupineRelayCopy(conn_t *conn) {
-  uint64_t handle = 0;
-  uint64_t order = 0;
-  uint8_t source = 0;
-  uint8_t leads = 0;
-  CUdeviceptr pointer = 0;
-  uint64_t bytes = 0;
-  CUstream stream = nullptr;
-  if (rpc_read(conn, &handle, sizeof(handle)) < 0 ||
-      rpc_read(conn, &order, sizeof(order)) < 0 ||
-      rpc_read(conn, &source, sizeof(source)) < 0 ||
-      rpc_read(conn, &leads, sizeof(leads)) < 0 ||
-      rpc_read(conn, &pointer, sizeof(pointer)) < 0 ||
-      rpc_read(conn, &bytes, sizeof(bytes)) < 0 ||
-      rpc_read(conn, &stream, sizeof(stream)) < 0 || rpc_read_end(conn) < 0) {
+  lupine_relay_copy_request request = {};
+  if (rpc_read(conn, &request, sizeof(request)) < 0 || rpc_read_end(conn) < 0) {
     return -1;
   }
-  CUresult result;
-  // Streams share hardware queues, so two GPUs that queued waiting copies in
-  // different orders could each hold up the copy the other waits for.
-  static std::mutex mutex;
-  static std::condition_variable turn;
-  static uint64_t next = 0;
-  std::unique_lock<std::mutex> lock(mutex);
-  while (next != order) {
-    if (conn->closed) {
-      return -1;
-    }
-    turn.wait_for(lock, std::chrono::milliseconds(100));
-  }
-  auto *ring = reinterpret_cast<relay *>(handle);
-  result = with_context(ring->context, [&] {
-    return ring->copy(source != 0, leads != 0, pointer, bytes, stream);
+  auto *ring = reinterpret_cast<relay *>(request.handle);
+  CUresult result = with_context(ring->context, [&] {
+    return ring->copy(request.source_leads != 0, request.pointer, request.bytes,
+                      static_cast<CUstream>(request.stream));
   });
   if (result != CUDA_SUCCESS) {
     // The other half is waiting for this one.
     (void)shutdown(ring->lifeline, SHUT_RDWR);
   }
-  ++next;
-  turn.notify_all();
   lupine_keep_async_error(conn, result);
   return 0;
 }

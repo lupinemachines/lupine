@@ -57,6 +57,10 @@ extern "C" lupine_route lupine_route_for_deviceptr(CUdeviceptr ptr);
 // the next synchronize refreshes the client's view of it.
 extern "C" void lupine_note_device_write(CUdeviceptr ptr);
 extern "C" CUcontext lupine_context_for_deviceptr(CUdeviceptr ptr);
+// The context a stream was created in: null for green contexts, whose streams
+// belong to another than the current one.
+extern "C" void lupine_note_stream_context(CUstream stream);
+extern "C" CUcontext lupine_context_for_stream(CUstream stream);
 
 extern "C" conn_t *lupine_rpc_conn_for_device(CUdevice *device);
 extern "C" conn_t *lupine_rpc_conn_for_current_context();
@@ -77,6 +81,8 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+extern "C" bool lupine_deviceptr_range_is_tracked(CUdeviceptr ptr,
+                                                  size_t bytes);
 extern "C" bool
 lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
                                               lupine_route route);
