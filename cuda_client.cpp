@@ -3323,7 +3323,6 @@ extern "C" void lupine_forget_destroyed_context(CUcontext ctx) {
   // cached against it go too.
   lupine_invalidate_function_caches();
   lupine_invalidate_current_context_cache();
-  lupine_drop_relays(lupine_route_remote_conn(lupine_route_for_context(ctx)));
   lupine_event_pool_discard(
       lupine_route_identity(lupine_route_for_context(ctx)), -1, ctx);
   lupine_forget_context_owner(ctx);
