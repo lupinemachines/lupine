@@ -202,8 +202,9 @@ struct relay {
     const uint32_t end =
         first + static_cast<uint32_t>((bytes + piece - 1) / piece);
     pieces = end;
-    // The copy before may have run on another stream. Unless the source leads,
-    // it is not read before the destination's stream gets here.
+    // The copy before may have run on a stream since destroyed, or on another
+    // thread's default one. Unless the source leads, it is not read before the
+    // destination's stream gets here.
     CUresult result = cuStreamWaitEvent(on, tail, 0);
     if (result == CUDA_SUCCESS && !leads) {
       result = source ? wait(on, opened, end) : write(on, opened, end);

@@ -114,8 +114,8 @@ static void test_source_stream_order(gpu (&gpus)[2]) {
   expect_on(gpus[1], 0, expected.data(), kBytes, "copy behind source stream");
 }
 
-// Copies queued behind a destination stream that is held up, among copies on
-// enough other streams that they come to share its relay.
+// Copies on many destination streams, the first held up and destroyed with its
+// copy still queued.
 static void test_destination_streams(gpu (&gpus)[2]) {
   constexpr size_t kStreams = 10;
   constexpr size_t kPart = size_t{1} << 20;
@@ -126,25 +126,28 @@ static void test_destination_streams(gpu (&gpus)[2]) {
   CUstream streams[kStreams];
   for (size_t i = 0; i < kStreams; ++i) {
     CHECK(cuStreamCreate(&streams[i], CU_STREAM_NON_BLOCKING));
-  }
-  CHECK(cuLaunchHostFunc(
-      streams[0],
-      [](void *) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      },
-      nullptr));
-  for (size_t i = 0; i < kStreams; ++i) {
+    if (i == 0) {
+      CHECK(cuLaunchHostFunc(
+          streams[0],
+          [](void *) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(200));
+          },
+          nullptr));
+    }
     CHECK(cuMemcpyDtoDAsync(gpus[1].data + i * kPart, gpus[0].data + i * kPart,
                             kPart, streams[i]));
+    if (i == 0) {
+      CHECK(cuStreamDestroy(streams[0]));
+    }
   }
-  for (CUstream stream : streams) {
-    CHECK(cuStreamSynchronize(stream));
-    CHECK(cuStreamDestroy(stream));
+  CHECK(cuCtxSynchronize());
+  for (size_t i = 1; i < kStreams; ++i) {
+    CHECK(cuStreamDestroy(streams[i]));
   }
   expect_on(gpus[1], 0, bytes.data(), kStreams * kPart, "destination streams");
 }
 
-// More threads than relays, in both directions at once.
+// Many threads, in both directions at once.
 static void test_threads(gpu (&gpus)[2]) {
   constexpr size_t kThreads = 12;
   constexpr size_t kPart = size_t{2} << 20;

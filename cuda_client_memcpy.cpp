@@ -5276,7 +5276,10 @@ struct lupine_relay {
   };
   half source;
   half destination;
+  // The caller's stream it serves, null for synchronous copies.
   CUstream stream = nullptr;
+  // The stream is gone, so another can have the ring.
+  bool idle = false;
 
   bool touches(const conn_t *conn) const {
     return source.conn == conn || destination.conn == conn;
@@ -5288,7 +5291,6 @@ struct lupine_relay_state {
   // copies it shares with others in one order: streams share hardware queues,
   // where two GPUs could otherwise each hold up what the other waits for.
   std::mutex mutex;
-  // Least recently used first.
   std::vector<lupine_relay> relays;
   // Servers that could not share memory.
   std::vector<std::pair<conn_t *, conn_t *>> refused;
@@ -5366,6 +5368,13 @@ extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
   if (!conn || !stream || stream == CU_STREAM_LEGACY ||
       stream == CU_STREAM_PER_THREAD) {
     return;
+  }
+  {
+    auto &state = lupine_relays();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    for (lupine_relay &relay : state.relays) {
+      relay.idle |= relay.stream == stream;
+    }
   }
   auto staging = std::atomic_load(&conn->shared_staging);
   if (!staging) {
@@ -6325,55 +6334,46 @@ static bool lupine_device_copy_uses_remote_callback(CUdeviceptr destination,
          !lupine_routes_share_server(destination_route, source_route);
 }
 
-// The stream's relay, a new one, or failing that the one idle longest. A copy
-// on a relay runs after the copies before it there.
+// The stream's relay: its own, so that streams do not wait for each other.
 static lupine_relay *lupine_take_relay_locked(lupine_relay_state &state,
                                               lupine_relay wanted) {
-  static constexpr size_t kMaxRelays = 4;
-  size_t count = 0;
-  auto oldest = state.relays.end();
-  auto found = state.relays.end();
-  for (auto it = state.relays.begin(); it != state.relays.end(); ++it) {
-    if (it->source.context != wanted.source.context ||
-        it->destination.context != wanted.destination.context ||
-        it->source.conn != wanted.source.conn ||
-        it->destination.conn != wanted.destination.conn) {
+  lupine_relay *idle = nullptr;
+  for (lupine_relay &relay : state.relays) {
+    if (relay.source.context != wanted.source.context ||
+        relay.destination.context != wanted.destination.context ||
+        relay.source.conn != wanted.source.conn ||
+        relay.destination.conn != wanted.destination.conn) {
       continue;
     }
-    ++count;
-    if (oldest == state.relays.end()) {
-      oldest = it;
+    if (relay.idle) {
+      idle = &relay;
+    } else if (relay.stream == wanted.stream) {
+      return &relay;
     }
-    if (it->stream == wanted.stream) {
-      found = it;
-    }
+  }
+  if (idle != nullptr) {
+    idle->stream = wanted.stream;
+    idle->idle = false;
+    return idle;
   }
   std::pair<conn_t *, conn_t *> pair{wanted.source.conn,
                                      wanted.destination.conn};
-  if (found == state.relays.end() && count < kMaxRelays &&
-      std::find(state.refused.begin(), state.refused.end(), pair) ==
-          state.refused.end()) {
-    std::string name, token;
-    if (lupine_client_transport_relay_name(wanted.destination.conn, &name) &&
-        lupine_client_transport_relay_name(wanted.source.conn, &name) &&
-        lupine_relay_open(wanted.source, name, token)) {
-      if (lupine_relay_open(wanted.destination, name, token)) {
-        state.relays.push_back(wanted);
-        return &state.relays.back();
-      }
-      lupine_relay_close(wanted.source);
-    }
-    state.refused.push_back(pair);
-  }
-  if (found == state.relays.end()) {
-    found = oldest;
-  }
-  if (found == state.relays.end()) {
+  if (std::find(state.refused.begin(), state.refused.end(), pair) !=
+      state.refused.end()) {
     return nullptr;
   }
-  found->stream = wanted.stream;
-  std::rotate(found, found + 1, state.relays.end());
-  return &state.relays.back();
+  std::string name, token;
+  if (lupine_client_transport_relay_name(wanted.destination.conn, &name) &&
+      lupine_client_transport_relay_name(wanted.source.conn, &name) &&
+      lupine_relay_open(wanted.source, name, token)) {
+    if (lupine_relay_open(wanted.destination, name, token)) {
+      state.relays.push_back(wanted);
+      return &state.relays.back();
+    }
+    lupine_relay_close(wanted.source);
+  }
+  state.refused.push_back(pair);
+  return nullptr;
 }
 
 static bool lupine_send_relay_copy(conn_t *conn,
