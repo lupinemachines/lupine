@@ -25,8 +25,10 @@
 
 namespace {
 
-constexpr uint32_t kSlots = 8;
-constexpr size_t kSlotBytes = size_t{2} << 20;
+constexpr uint32_t kSlots = 4;
+constexpr size_t kSlotBytes = size_t{4} << 20;
+// More pieces overlap the two GPUs more, but each costs them a wait.
+constexpr size_t kPieces = 8;
 constexpr size_t kMinPiece = size_t{256} << 10;
 constexpr size_t kRingBytes = kSlots * kSlotBytes;
 constexpr size_t kBytes = kRingBytes + 4096;
@@ -71,9 +73,17 @@ struct relay {
     return cuStreamWriteValue32(on, device + counter_offset(which), count, 0);
   }
 
+  bool reached(counter which, uint32_t count) const {
+    return static_cast<int32_t>(
+               __atomic_load_n(value(which), __ATOMIC_ACQUIRE) - count) >= 0;
+  }
+
+  // Counters only rise, so what has been reached need not cost the GPU a wait.
   CUresult wait(CUstream on, counter which, uint32_t count) const {
-    return cuStreamWaitValue32(on, device + counter_offset(which), count,
-                               CU_STREAM_WAIT_VALUE_GEQ);
+    return reached(which, count)
+               ? CUDA_SUCCESS
+               : cuStreamWaitValue32(on, device + counter_offset(which), count,
+                                     CU_STREAM_WAIT_VALUE_GEQ);
   }
 
   bool say(char message) const {
@@ -114,10 +124,7 @@ struct relay {
     for (; !closing;
          std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
       uint32_t end = pieces;
-      auto behind = [&](counter which) {
-        return static_cast<int32_t>(
-                   __atomic_load_n(value(which), __ATOMIC_ACQUIRE) - end) < 0;
-      };
+      auto behind = [&](counter which) { return !reached(which, end); };
       if (is_source ? behind(opened) || behind(drained) : behind(landed)) {
         lupine_keep_async_error(conn, CUDA_ERROR_DEVICE_UNAVAILABLE);
         for (counter which : {opened, landed, drained}) {
@@ -190,26 +197,28 @@ struct relay {
     return result;
   }
 
-  // Queues this server's half of a copy. Both halves cut it the same way.
-  CUresult copy(bool source, CUdeviceptr pointer, size_t bytes, CUstream on) {
+  // Queues this server's half of a copy. Both halves cut it the same way. The
+  // source leads when the caller's stream is its own.
+  CUresult copy(bool source, bool leads, CUdeviceptr pointer, size_t bytes,
+                CUstream on) {
     if (lost) {
       return CUDA_ERROR_DEVICE_UNAVAILABLE;
     }
     if (on == nullptr) {
       on = stream;
     }
-    const size_t piece = std::clamp((bytes / kSlots + 65535) & ~size_t{65535},
+    const size_t piece = std::clamp((bytes / kPieces + 65535) & ~size_t{65535},
                                     kMinPiece, kSlotBytes);
     const uint32_t first = pieces;
     const uint32_t end =
         first + static_cast<uint32_t>((bytes + piece - 1) / piece);
     is_source = source;
     pieces = end;
-    // The copy before may have run on other streams. The destination opens its
-    // copy, so the source is not read before the caller's stream gets here.
+    // The copy before may have run on other streams. Unless the source leads,
+    // it is not read before the destination's stream gets here.
     CUresult result =
         source ? wait(on, drained, first) : write(on, opened, end);
-    if (result == CUDA_SUCCESS && source) {
+    if (result == CUDA_SUCCESS && source && !leads) {
       result = wait(on, opened, end);
     }
     CUresult copied = CUDA_SUCCESS;
@@ -217,8 +226,11 @@ struct relay {
       const size_t offset = (i - first) * piece;
       const size_t count = std::min(piece, bytes - offset);
       unsigned char *slot = base + (i % kSlots) * kSlotBytes;
-      result =
-          source ? wait(on, drained, i + 1 - kSlots) : wait(on, landed, i + 1);
+      if (!source) {
+        result = wait(on, landed, i + 1);
+      } else if (i - first >= kSlots) {
+        result = wait(on, drained, i + 1 - kSlots);
+      }
       if (result == CUDA_SUCCESS && copied == CUDA_SUCCESS) {
         copied = source ? cuMemcpyDtoHAsync(slot, pointer + offset, count, on)
                         : cuMemcpyHtoDAsync(pointer + offset, slot, count, on);
@@ -324,12 +336,14 @@ int handle_lupineRelayCopy(conn_t *conn) {
   uint64_t handle = 0;
   uint64_t order = 0;
   uint8_t source = 0;
+  uint8_t leads = 0;
   CUdeviceptr pointer = 0;
   uint64_t bytes = 0;
   CUstream stream = nullptr;
   if (rpc_read(conn, &handle, sizeof(handle)) < 0 ||
       rpc_read(conn, &order, sizeof(order)) < 0 ||
       rpc_read(conn, &source, sizeof(source)) < 0 ||
+      rpc_read(conn, &leads, sizeof(leads)) < 0 ||
       rpc_read(conn, &pointer, sizeof(pointer)) < 0 ||
       rpc_read(conn, &bytes, sizeof(bytes)) < 0 ||
       rpc_read(conn, &stream, sizeof(stream)) < 0 || rpc_read_end(conn) < 0) {
@@ -350,7 +364,7 @@ int handle_lupineRelayCopy(conn_t *conn) {
   }
   auto *ring = reinterpret_cast<relay *>(handle);
   result = with_context(ring->context, [&] {
-    return ring->copy(source != 0, pointer, bytes, stream);
+    return ring->copy(source != 0, leads != 0, pointer, bytes, stream);
   });
   if (result != CUDA_SUCCESS) {
     // The other half is waiting for this one.

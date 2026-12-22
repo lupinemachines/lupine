@@ -6398,9 +6398,10 @@ static lupine_relay *lupine_take_relay_locked(lupine_relay_state &state,
 // A null stream is the relay's own on that server.
 static bool lupine_send_relay_copy(const lupine_relay::half &half,
                                    uint64_t order, bool is_source,
-                                   CUdeviceptr pointer, uint64_t bytes,
-                                   CUstream stream) {
+                                   bool source_leads, CUdeviceptr pointer,
+                                   uint64_t bytes, CUstream stream) {
   uint8_t source = is_source;
+  uint8_t leads = source_leads;
   return (stream != nullptr
               ? lupine_rpc_start_on_stream(half.conn,
                                            LUPINE_RPC_lupineRelayCopy, stream)
@@ -6410,6 +6411,7 @@ static bool lupine_send_relay_copy(const lupine_relay::half &half,
          rpc_write(half.conn, &half.handle, sizeof(half.handle)) >= 0 &&
          rpc_write(half.conn, &order, sizeof(order)) >= 0 &&
          rpc_write(half.conn, &source, sizeof(source)) >= 0 &&
+         rpc_write(half.conn, &leads, sizeof(leads)) >= 0 &&
          rpc_write(half.conn, &pointer, sizeof(pointer)) >= 0 &&
          rpc_write(half.conn, &bytes, sizeof(bytes)) >= 0 &&
          rpc_write(half.conn, &stream, sizeof(stream)) >= 0 &&
@@ -6451,6 +6453,7 @@ static bool lupine_relay_dtod(CUdeviceptr dst, CUdeviceptr src, size_t bytes,
   }
   CUstream src_stream = CU_STREAM_LEGACY;
   CUstream dst_stream = CU_STREAM_LEGACY;
+  bool source_leads = false;
   if (async) {
     bool named = stream != nullptr && stream != CU_STREAM_LEGACY &&
                  stream != CU_STREAM_PER_THREAD;
@@ -6467,6 +6470,7 @@ static bool lupine_relay_dtod(CUdeviceptr dst, CUdeviceptr src, size_t bytes,
     if (!on_source && !lupine_routes_share_server(on, dst_route)) {
       return false;
     }
+    source_leads = on_source;
     src_stream = on_source ? stream : nullptr;
     dst_stream = on_source ? nullptr : stream;
     wanted.stream = stream;
@@ -6486,10 +6490,10 @@ static bool lupine_relay_dtod(CUdeviceptr dst, CUdeviceptr src, size_t bytes,
       return false;
     }
     lupine_note_device_write(dst);
-    if (!lupine_send_relay_copy(relay->source, state.sent[source]++, true, src,
-                                bytes, src_stream) ||
+    if (!lupine_send_relay_copy(relay->source, state.sent[source]++, true,
+                                source_leads, src, bytes, src_stream) ||
         !lupine_send_relay_copy(relay->destination, state.sent[destination]++,
-                                false, dst, bytes, dst_stream)) {
+                                false, source_leads, dst, bytes, dst_stream)) {
       *result = CUDA_ERROR_DEVICE_UNAVAILABLE;
       return true;
     }
