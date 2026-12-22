@@ -8,10 +8,12 @@ bool lupine_shared_host_active() { return false; }
 int lupine_shared_host_create(size_t) { return -1; }
 void lupine_shared_host_publish(uintptr_t, size_t, int) {}
 void lupine_shared_host_forget(uintptr_t) {}
+int lupine_shared_host_take_offer(uintptr_t, size_t) { return -1; }
 int lupine_shared_host_connect(const char *, const char *, const char *) {
   return -1;
 }
 int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
+int lupine_shared_host_offer(int, uintptr_t, size_t, int) { return -1; }
 
 #else
 
@@ -26,6 +28,7 @@ int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
 
 #include <sys/random.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -57,6 +60,7 @@ struct published {
 
 std::mutex published_mutex;
 std::unordered_map<uintptr_t, published> published_fds;
+std::unordered_map<uintptr_t, published> offered_fds;
 std::atomic<bool> channel_active{false};
 
 socklen_t abstract_address(const char *name, sockaddr_un *address) {
@@ -87,8 +91,27 @@ bool tokens_equal(const char *a, const char *b) {
 void serve_channel(int channel) {
   for (;;) {
     request asked = {};
-    if (!lupine_ipc::receive_message(channel, asked)) {
+    int offered = -1;
+    if (!lupine_ipc::receive_message(channel, asked, &offered,
+                                     MSG_CMSG_CLOEXEC)) {
       break;
+    }
+    // A request that carries a descriptor is an offer. Servers without offers
+    // close it and answer that they published nothing at the address.
+    if (offered >= 0) {
+      {
+        std::lock_guard<std::mutex> lock(published_mutex);
+        auto &slot = offered_fds.try_emplace(asked.address, published{0, -1})
+                         .first->second;
+        if (slot.fd >= 0) {
+          close(slot.fd);
+        }
+        slot = {static_cast<size_t>(asked.bytes), offered};
+      }
+      if (!lupine_ipc::send_message(channel, reply{0})) {
+        break;
+      }
+      continue;
     }
     // Held while sending, so a free cannot close the fd mid-send.
     std::lock_guard<std::mutex> lock(published_mutex);
@@ -237,6 +260,23 @@ void lupine_shared_host_forget(uintptr_t address) {
   }
 }
 
+int lupine_shared_host_take_offer(uintptr_t address, size_t bytes) {
+  std::lock_guard<std::mutex> lock(published_mutex);
+  auto it = offered_fds.find(address);
+  if (it == offered_fds.end()) {
+    return -1;
+  }
+  published offer = it->second;
+  offered_fds.erase(it);
+  struct stat info = {};
+  if (offer.bytes != bytes || fstat(offer.fd, &info) != 0 ||
+      static_cast<size_t>(info.st_size) < bytes) {
+    close(offer.fd);
+    return -2;
+  }
+  return offer.fd;
+}
+
 int lupine_shared_host_connect(const char *name, const char *bulk_token,
                                const char *directory) {
   if (bulk_token == nullptr || strlen(bulk_token) != kTokenBytes) {
@@ -298,6 +338,18 @@ int lupine_shared_host_fetch(int channel, uintptr_t address, size_t bytes) {
     return -1;
   }
   return fd;
+}
+
+int lupine_shared_host_offer(int channel, uintptr_t address, size_t bytes,
+                             int fd) {
+  request offer = {static_cast<uint64_t>(address),
+                   static_cast<uint64_t>(bytes)};
+  reply answer = {-1};
+  if (!lupine_ipc::send_message(channel, offer, fd) ||
+      !lupine_ipc::receive_message(channel, answer)) {
+    return -2;
+  }
+  return answer.status == 0 ? 0 : -1;
 }
 
 #endif

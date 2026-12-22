@@ -102,6 +102,12 @@ lupine_client_transport_shared_host(conn_t *conn);
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
                                        size_t bytes);
+// Offers `to` the memfd behind `from`'s page-locked allocation at `address`,
+// so allocating there on `to` maps the same pages. False when either server is
+// not on this host or `to` does not take offers.
+LUPINE_TRANSPORT_INTERNAL bool
+lupine_client_transport_share_allocation(conn_t *from, conn_t *to,
+                                         uintptr_t address, size_t bytes);
 
 #undef LUPINE_TRANSPORT_INTERNAL
 

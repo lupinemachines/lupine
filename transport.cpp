@@ -160,11 +160,23 @@ struct shared_channel {
   }
 
   int fetch(uintptr_t address, size_t bytes) {
+    return exchange(
+        [&] { return lupine_shared_host_fetch(fd, address, bytes); });
+  }
+
+  bool offer(uintptr_t address, size_t bytes, int memory) {
+    return exchange([&] {
+             return lupine_shared_host_offer(fd, address, bytes, memory);
+           }) == 0;
+  }
+
+private:
+  template <typename Exchange> int exchange(Exchange run) {
     std::lock_guard<std::mutex> lock(mutex);
     if (fd < 0) {
       return -1;
     }
-    int result = lupine_shared_host_fetch(fd, address, bytes);
+    int result = run();
     if (result == -2) {
       // A failed exchange leaves requests and answers out of step.
       lupine_socket_close(fd);
@@ -1138,6 +1150,21 @@ int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
                                            size_t bytes) {
   auto *shared = shared_for(conn);
   return shared ? shared->fetch(address, bytes) : -1;
+}
+
+bool lupine_client_transport_share_allocation(conn_t *from, conn_t *to,
+                                              uintptr_t address, size_t bytes) {
+  auto *target = shared_for(to);
+  if (from == to || !target || !lupine_client_transport_shared_host(to)) {
+    return false;
+  }
+  int memory = lupine_client_transport_shared_host_fd(from, address, bytes);
+  if (memory < 0) {
+    return false;
+  }
+  bool taken = target->offer(address, bytes, memory);
+  lupine_socket_close(memory);
+  return taken;
 }
 
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {

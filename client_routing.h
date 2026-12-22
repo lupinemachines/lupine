@@ -155,6 +155,7 @@ extern "C" void lupine_retire_stale_fetch_stream(CUstream stream);
 extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
                                                             CUstream stream);
 extern "C" void lupine_shared_staging_forget_conn(conn_t *conn);
+extern "C" void lupine_drop_relays(conn_t *conn);
 extern "C" void lupine_forget_event_owner(CUevent event);
 
 extern "C" void lupine_note_context_owner_route(CUcontext ctx,

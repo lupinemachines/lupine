@@ -1912,6 +1912,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
   lupine_invalidate_primary_ctx_state(dev);
   lupine_invalidate_current_context_cache();
   lupine_forget_context_local_storage(context);
+  lupine_drop_relays(lupine_route_remote_conn(route));
   CUresult result = lupine_remote_primary_ctx_release(
       lupine_route_remote_conn(route), remote_dev);
   // After the server teardown: a batch requested before it is discarded too.
@@ -1942,6 +1943,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   std::lock_guard<std::mutex> lock(lupine_primary_ctx_retain_mutex());
+  lupine_drop_relays(conn);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxReset_v2) < 0 ||
       rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
@@ -3321,6 +3323,7 @@ extern "C" void lupine_forget_destroyed_context(CUcontext ctx) {
   // cached against it go too.
   lupine_invalidate_function_caches();
   lupine_invalidate_current_context_cache();
+  lupine_drop_relays(lupine_route_remote_conn(lupine_route_for_context(ctx)));
   lupine_event_pool_discard(
       lupine_route_identity(lupine_route_for_context(ctx)), -1, ctx);
   lupine_forget_context_owner(ctx);
