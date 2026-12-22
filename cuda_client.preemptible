@@ -1,0 +1,8 @@
+/* Called as libc's when the client loads after libc; every other function the
+   client exports is bound to its own definition. */
+{
+  dlsym;
+  open; open64; openat; openat64;
+  __open_2; __open64_2; __openat_2; __openat64_2;
+  ioctl; close; dup; dup2; dup3; fcntl; fcntl64; mmap; mmap64;
+};
