@@ -206,7 +206,6 @@ MANUAL_REMAPPINGS = [
     ("cuLaunchKernelEx_ptsz", "cuLaunchKernelEx"),
     ("cuLaunchHostFunc_ptsz", "cuLaunchHostFunc"),
     ("cuGLGetDevices", "cuGLGetDevices_v2"),
-    ("cuGraphicsResourceGetMappedPointer", "cuGraphicsResourceGetMappedPointer_v2"),
     ("cuGraphicsResourceSetMapFlags", "cuGraphicsResourceSetMapFlags_v2"),
     ("cuGraphicsMapResources_ptsz", "cuGraphicsMapResources"),
     ("cuGraphicsUnmapResources_ptsz", "cuGraphicsUnmapResources"),

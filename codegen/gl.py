@@ -59,7 +59,9 @@ def write_gl_bindings(header):
             "GetTexImage", "GetTexLevelParameteriv", "IsBuffer", "IsTexture",
             "PixelStorei", "TexSubImage2D", "TexSubImage3D",
         )
-        for name in functions:
+        optional = ("GetStringi", "GetBufferParameteri64v", "MemoryBarrier", "GenBuffers", "DeleteBuffers",
+                    "BufferData", "CopyBufferSubData")
+        for name in functions + optional:
             result, args = prototypes[name]
             out.write(f'{result} (*{name})({args}) = reinterpret_cast<decltype({name})>(gl_symbol("gl{name}"));\n')
         out.write("bool available = " + " && ".join(functions) + ";\n};\n")

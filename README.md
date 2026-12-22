@@ -86,6 +86,15 @@ newer glibc distributions, including Ubuntu 22.04, without requiring host copies
 of libstdc++, nghttp2, or OpenSSL. Linux clients require glibc 2.28 or newer;
 CentOS/RHEL 7 and Ubuntu 18.04 are no longer supported.
 
+### CUDA and OpenGL interop
+
+On Linux, mapping a registered OpenGL buffer or texture copies its contents
+to the remote CUDA device. Unmapping copies changes back. Write-discard skips
+the upload and read-only skips the download. Use the same current GL context
+throughout and unregister the object before changing its storage. Check any
+pending GL errors first, since the client consumes them when it checks its own
+GL calls. Local CUDA devices use the native driver.
+
 ## Graceful Server Checkpoints
 
 On Linux, `SIGTERM` stops the server from accepting connections, asks every

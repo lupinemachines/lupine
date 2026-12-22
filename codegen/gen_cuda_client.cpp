@@ -9112,16 +9112,7 @@ CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsSubResourceGetMappedArray"), pArray,
         resource, arrayIndex, mipLevel);
-  if (pArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  graphics::locked_mapping staged(resource);
-  if (auto status = staged.status(); status != CUDA_SUCCESS)
-    return status;
-  if (staged->layers.empty())
-    return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
-  if (arrayIndex >= staged->layers.size() || mipLevel >= staged->mip_levels)
-    return CUDA_ERROR_INVALID_VALUE;
-  return cuMipmappedArrayGetLevel(pArray, staged->layers[arrayIndex], mipLevel);
+  return graphics::MappedArray(resource, pArray, arrayIndex, mipLevel);
 }
 
 CUresult
@@ -9132,19 +9123,7 @@ cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedMipmappedArray"),
         pMipmappedArray, resource);
-  if (pMipmappedArray == nullptr)
-    return CUDA_ERROR_INVALID_VALUE;
-  graphics::locked_mapping staged(resource);
-  if (auto status = staged.status(); status != CUDA_SUCCESS)
-    return status;
-  if (staged->layers.empty())
-    return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
-  // Cube maps and array textures are staged a face or layer at a time, which
-  // no single mipmapped array describes.
-  if (staged->layered)
-    return CUDA_ERROR_NOT_SUPPORTED;
-  *pMipmappedArray = staged->layers[0];
-  return CUDA_SUCCESS;
+  return graphics::MappedMipmappedArray(resource, pMipmappedArray);
 }
 
 CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
@@ -9155,16 +9134,7 @@ CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedPointer_v2"),
         pDevPtr, pSize, resource);
-  graphics::locked_mapping staged(resource);
-  if (auto status = staged.status(); status != CUDA_SUCCESS)
-    return status;
-  if (!staged->layers.empty())
-    return CUDA_ERROR_NOT_MAPPED_AS_POINTER;
-  if (pDevPtr != nullptr)
-    *pDevPtr = staged->device;
-  if (pSize != nullptr)
-    *pSize = staged->size;
-  return CUDA_SUCCESS;
+  return graphics::MappedPointer(resource, pDevPtr, pSize);
 }
 
 CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
@@ -9174,15 +9144,7 @@ CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceSetMapFlags_v2"), resource,
         flags);
-  graphics::locked_mapping staged(resource);
-  if (!staged)
-    return CUDA_ERROR_INVALID_HANDLE;
-  if (flags > CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (staged->mapped)
-    return CUDA_ERROR_ALREADY_MAPPED;
-  staged->map_flags = flags;
-  return CUDA_SUCCESS;
+  return graphics::SetMapFlags(resource, flags);
 }
 
 CUresult cuGraphicsMapResources(unsigned int count,
@@ -10856,15 +10818,6 @@ extern "C" CUresult cuGLGetDevices(unsigned int *pCudaDeviceCount,
                            deviceList);
 }
 
-#ifdef cuGraphicsResourceGetMappedPointer
-#undef cuGraphicsResourceGetMappedPointer
-#endif
-extern "C" CUresult
-cuGraphicsResourceGetMappedPointer(CUdeviceptr *pDevPtr, size_t *pSize,
-                                   CUgraphicsResource resource) {
-  return cuGraphicsResourceGetMappedPointer_v2(pDevPtr, pSize, resource);
-}
-
 #ifdef cuGraphicsResourceSetMapFlags
 #undef cuGraphicsResourceSetMapFlags
 #endif
@@ -11291,8 +11244,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphicsMapResources_ptsz", (void *)cuGraphicsMapResources},
     {"cuGraphicsResourceGetMappedMipmappedArray",
      (void *)cuGraphicsResourceGetMappedMipmappedArray},
-    {"cuGraphicsResourceGetMappedPointer",
-     (void *)cuGraphicsResourceGetMappedPointer_v2},
     {"cuGraphicsResourceGetMappedPointer_v2",
      (void *)cuGraphicsResourceGetMappedPointer_v2},
     {"cuGraphicsResourceSetMapFlags", (void *)cuGraphicsResourceSetMapFlags_v2},

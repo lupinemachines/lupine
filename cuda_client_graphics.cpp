@@ -2,34 +2,37 @@
 #include "gl_context.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <unordered_map>
+#include <vector>
 
 namespace graphics {
 namespace {
 std::mutex staged_mutex;
 
 struct level_extent {
-  size_t width;
-  size_t height;
-  // Slices in one GL transfer: the depth of a 3D texture, the layers of an
-  // array texture, the six faces of a cube map, and 1 otherwise.
-  size_t slices;
-  // Whether GL has storage at this level. The driver maps the whole mip
-  // chain, but only levels GL defines have contents to move.
-  bool defined;
+  unsigned int index;
+  size_t width, height, slices;
+  size_t offset, slice_bytes;
 };
 
-struct staged_resource : mapping {
+struct staged_resource {
   GLuint name;
   GLenum target;
+  unsigned int map_flags;
+  bool mapped = false;
+  bool transferring = false;
+  bool copy_only = false;
+  CUdeviceptr device = 0;
+  size_t size = 0;
   const texture_format *format = nullptr;
+  unsigned int mip_levels = 0;
+  std::vector<CUmipmappedArray> layers;
+  // Only levels with GL storage occupy space in the flat host buffer.
   std::vector<level_extent> levels;
-
-  size_t slice_bytes(const level_extent &level) const {
-    return level.width * level.height * format->pixel_bytes;
-  }
 };
 
 std::unordered_map<CUgraphicsResource, std::unique_ptr<staged_resource>>
@@ -55,63 +58,43 @@ GLenum layer_target(const staged_resource &staged, size_t layer) {
              : staged.target;
 }
 
-// The copy between one array level and its slice of a host level image.
-CUDA_MEMCPY3D array_copy(const staged_resource &staged,
-                         const level_extent &level, size_t layer, CUarray array,
-                         unsigned char *host, bool to_array) {
-  bool volume = staged.target == GL_TEXTURE_3D;
-  size_t row = level.width * staged.format->pixel_bytes;
-  CUDA_MEMCPY3D copy = {};
-  void *slice = host + (volume ? 0 : layer * staged.slice_bytes(level));
-  if (to_array) {
-    copy.srcMemoryType = CU_MEMORYTYPE_HOST;
-    copy.srcHost = slice;
-    copy.srcPitch = row;
-    copy.srcHeight = level.height;
-    copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
-    copy.dstArray = array;
-  } else {
-    copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
-    copy.srcArray = array;
-    copy.dstMemoryType = CU_MEMORYTYPE_HOST;
-    copy.dstHost = slice;
-    copy.dstPitch = row;
-    copy.dstHeight = level.height;
-  }
-  copy.WidthInBytes = row;
-  copy.Height = level.height;
-  copy.Depth = volume ? level.slices : 1;
-  return copy;
-}
-
-// One host buffer per mip level, or a single buffer for a GL buffer object.
-using host_storage = std::vector<std::vector<unsigned char>>;
-
 CUresult transfer_gl(const gl_api &gl, const staged_resource &r,
-                     host_storage &hosts, bool read) {
+                     unsigned char *host, bool read) {
   gl_scope scope(gl, r.target, r.name);
   if (!r.format) {
     if (read)
-      gl.GetBufferSubData(GL_ARRAY_BUFFER, 0, r.size, hosts.front().data());
+      gl.GetBufferSubData(GL_ARRAY_BUFFER, 0, r.size, host);
+    else if (r.copy_only)
+      copy_to_buffer(gl, r.size, host);
     else
-      gl.BufferSubData(GL_ARRAY_BUFFER, 0, r.size, hosts.front().data());
+      gl.BufferSubData(GL_ARRAY_BUFFER, 0, r.size, host);
     return scope.ok() ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
   }
 
+  pixel_transfer pixels(gl, read);
+  if (!scope.ok())
+    return CUDA_ERROR_UNKNOWN;
   const auto format = r.format->transfer_format;
   const auto type = r.format->transfer_type;
-  for (size_t level = 0; level < r.levels.size(); ++level) {
-    const auto &extent = r.levels[level];
-    if (!extent.defined)
-      continue;
+  for (const auto &extent : r.levels) {
+    const auto level = extent.index;
     // GL transfers array and volume slices together, cube faces separately.
     const size_t faces = r.target == GL_TEXTURE_CUBE_MAP ? 6 : 1;
     for (size_t face = 0; face < faces; ++face) {
       auto target = layer_target(r, face);
-      auto *data = hosts[level].data() + face * r.slice_bytes(extent);
-      if (read)
+      auto *data = host + extent.offset + face * extent.slice_bytes;
+      if (read) {
+        // glGetTexImage has no size argument. A redefined level or a
+        // mismatched cube face must never overflow the registered extent.
+        GLint w = 0, h = 0, d = 0;
+        gl.GetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w);
+        gl.GetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h);
+        gl.GetTexLevelParameteriv(target, level, GL_TEXTURE_DEPTH, &d);
+        if (!scope.ok() || size_t(w) != extent.width ||
+            size_t(h) != extent.height || size_t(d) != extent.slices / faces)
+          return CUDA_ERROR_INVALID_VALUE;
         gl.GetTexImage(target, level, format, type, data);
-      else if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY)
+      } else if (target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY)
         gl.TexSubImage3D(target, level, 0, 0, 0, extent.width, extent.height,
                          extent.slices, format, type, data);
       else
@@ -122,25 +105,34 @@ CUresult transfer_gl(const gl_api &gl, const staged_resource &r,
   return scope.ok() ? CUDA_SUCCESS : CUDA_ERROR_UNKNOWN;
 }
 
-CUresult transfer_cuda(const staged_resource &r, host_storage &hosts,
+CUresult transfer_cuda(const staged_resource &r, unsigned char *host,
                        CUstream stream, bool upload) {
   if (!r.format) {
-    auto *data = hosts.front().data();
-    return upload ? cuMemcpyHtoDAsync(r.device, data, r.size, stream)
-                  : cuMemcpyDtoHAsync(data, r.device, r.size, stream);
+    return upload ? cuMemcpyHtoDAsync(r.device, host, r.size, stream)
+                  : cuMemcpyDtoHAsync(host, r.device, r.size, stream);
   }
-  for (size_t level = 0; level < r.levels.size(); ++level) {
-    const auto &extent = r.levels[level];
-    if (!extent.defined)
-      continue;
+  for (const auto &extent : r.levels) {
+    const auto level = extent.index;
     for (size_t layer = 0; layer < r.layers.size(); ++layer) {
       CUarray array = nullptr;
       CUresult result =
           cuMipmappedArrayGetLevel(&array, r.layers[layer], level);
       if (result != CUDA_SUCCESS)
         return result;
-      auto copy =
-          array_copy(r, extent, layer, array, hosts[level].data(), upload);
+      auto *data = host + extent.offset + layer * extent.slice_bytes;
+      CUDA_MEMCPY3D copy = {};
+      copy.WidthInBytes = extent.width * r.format->pixel_bytes;
+      copy.Height = extent.height;
+      copy.Depth = r.target == GL_TEXTURE_3D ? extent.slices : 1;
+      copy.srcMemoryType = upload ? CU_MEMORYTYPE_HOST : CU_MEMORYTYPE_ARRAY;
+      copy.dstMemoryType = upload ? CU_MEMORYTYPE_ARRAY : CU_MEMORYTYPE_HOST;
+      (upload ? copy.dstArray : copy.srcArray) = array;
+      (upload ? copy.srcPitch : copy.dstPitch) = copy.WidthInBytes;
+      (upload ? copy.srcHeight : copy.dstHeight) = copy.Height;
+      if (upload)
+        copy.srcHost = data;
+      else
+        copy.dstHost = data;
       result = cuMemcpy3DAsync(&copy, stream);
       if (result != CUDA_SUCCESS)
         return result;
@@ -153,9 +145,25 @@ CUresult allocate_buffer(const gl_api &gl, staged_resource &r) {
   if (!gl.IsBuffer(r.name))
     return CUDA_ERROR_INVALID_HANDLE;
   gl_scope scope(gl, GL_ARRAY_BUFFER, r.name);
-  GLint size = 0;
-  gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
-  if (!scope.ok() || size < 0)
+  GLint64 size = 0;
+  if (gl.GetBufferParameteri64v && supports(gl, 3, 2))
+    gl.GetBufferParameteri64v(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &size);
+  else {
+    GLint small = 0;
+    gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_SIZE, &small);
+    size = small;
+  }
+  if (supports(gl, 4, 4, "GL_ARB_buffer_storage")) {
+    GLint immutable = 0, flags = 0;
+    gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_IMMUTABLE_STORAGE,
+                            &immutable);
+    gl.GetBufferParameteriv(GL_ARRAY_BUFFER, GL_BUFFER_STORAGE_FLAGS, &flags);
+    r.copy_only = immutable && !(flags & GL_DYNAMIC_STORAGE_BIT);
+    if (r.copy_only && !(gl.GenBuffers && gl.DeleteBuffers && gl.BufferData &&
+                         gl.CopyBufferSubData))
+      return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  if (!scope.ok() || size < 0 || size > PTRDIFF_MAX)
     return CUDA_ERROR_INVALID_VALUE;
   if (!size)
     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -169,7 +177,8 @@ CUresult validate_resources(unsigned int count, CUgraphicsResource *resources,
     return CUDA_ERROR_INVALID_VALUE;
   for (unsigned int i = 0; i < count; ++i) {
     staged_resource *staged = find_staged(resources[i]);
-    if (staged == nullptr)
+    if (!staged || staged->transferring ||
+        std::find(out.begin(), out.end(), staged) != out.end())
       return CUDA_ERROR_INVALID_HANDLE;
     if (staged->mapped != mapped)
       return mapped ? CUDA_ERROR_NOT_MAPPED : CUDA_ERROR_ALREADY_MAPPED;
@@ -197,7 +206,6 @@ CUresult allocate_image(const gl_api &gl, staged_resource &r,
     return CUDA_ERROR_INVALID_HANDLE;
 
   const bool volume = target == GL_TEXTURE_3D;
-  r.layered = target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_2D_ARRAY;
   {
     gl_scope scope(gl, target, r.name);
     auto query = [&](GLint level, GLenum key) {
@@ -218,14 +226,24 @@ CUresult allocate_image(const gl_api &gl, staged_resource &r,
       return CUDA_ERROR_NOT_SUPPORTED;
 
     // CUDA exposes the full mip chain. Only transfer levels GL defines.
-    for (int level = 0;; ++level) {
+    for (unsigned int level = 0;; ++level) {
+      ++r.mip_levels;
       bool defined =
           level == 0 || (query(level, GL_TEXTURE_WIDTH) == width &&
                          query(level, GL_TEXTURE_HEIGHT) == height &&
                          (!(volume || target == GL_TEXTURE_2D_ARRAY) ||
                           query(level, GL_TEXTURE_DEPTH) == depth));
-      size_t slices = target == GL_TEXTURE_CUBE_MAP ? 6 : depth;
-      r.levels.push_back({size_t(width), size_t(height), slices, defined});
+      if (defined) {
+        size_t slices = target == GL_TEXTURE_CUBE_MAP ? 6 : depth;
+        if (SIZE_MAX / width / height < r.format->pixel_bytes)
+          return CUDA_ERROR_OUT_OF_MEMORY;
+        size_t stride = size_t(width) * height * r.format->pixel_bytes;
+        if ((SIZE_MAX - r.size) / slices < stride)
+          return CUDA_ERROR_OUT_OF_MEMORY;
+        r.levels.push_back(
+            {level, size_t(width), size_t(height), slices, r.size, stride});
+        r.size += stride * slices;
+      }
       if (target == GL_TEXTURE_RECTANGLE ||
           (width == 1 && height == 1 && (!volume || depth == 1)))
         break;
@@ -237,7 +255,6 @@ CUresult allocate_image(const gl_api &gl, staged_resource &r,
     if (!scope.ok())
       return CUDA_ERROR_INVALID_VALUE;
   }
-  r.mip_levels = r.levels.size();
   const level_extent &base = r.levels[0];
   CUDA_ARRAY3D_DESCRIPTOR descriptor = {};
   descriptor.Width = base.width;
@@ -261,15 +278,76 @@ CUresult allocate_image(const gl_api &gl, staged_resource &r,
   }
   return CUDA_SUCCESS;
 }
+template <typename F>
+CUresult with_mapped(CUgraphicsResource resource, F query) {
+  std::lock_guard<std::mutex> lock(staged_mutex);
+  auto *r = find_staged(resource);
+  if (!r)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (!r->mapped || r->transferring)
+    return CUDA_ERROR_NOT_MAPPED;
+  return query(*r);
+}
 } // namespace
 
-locked_mapping::locked_mapping(CUgraphicsResource resource)
-    : lock(staged_mutex), value(find_staged(resource)) {}
+CUresult MappedArray(CUgraphicsResource resource, CUarray *array,
+                     unsigned int layer, unsigned int level) {
+  if (!array)
+    return CUDA_ERROR_INVALID_VALUE;
+  return with_mapped(resource, [&](const staged_resource &r) {
+    if (!r.format)
+      return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
+    if (layer >= r.layers.size() || level >= r.mip_levels)
+      return CUDA_ERROR_INVALID_VALUE;
+    return cuMipmappedArrayGetLevel(array, r.layers[layer], level);
+  });
+}
+
+CUresult MappedMipmappedArray(CUgraphicsResource resource,
+                              CUmipmappedArray *array) {
+  if (!array)
+    return CUDA_ERROR_INVALID_VALUE;
+  return with_mapped(resource, [&](const staged_resource &r) {
+    if (!r.format)
+      return CUDA_ERROR_NOT_MAPPED_AS_ARRAY;
+    if (r.target == GL_TEXTURE_CUBE_MAP || r.target == GL_TEXTURE_2D_ARRAY)
+      return CUDA_ERROR_NOT_SUPPORTED;
+    *array = r.layers.front();
+    return CUDA_SUCCESS;
+  });
+}
+
+CUresult MappedPointer(CUgraphicsResource resource, CUdeviceptr *ptr,
+                       size_t *size) {
+  return with_mapped(resource, [&](const staged_resource &r) {
+    if (r.format)
+      return CUDA_ERROR_NOT_MAPPED_AS_POINTER;
+    if (ptr)
+      *ptr = r.device;
+    if (size)
+      *size = r.size;
+    return CUDA_SUCCESS;
+  });
+}
+
+CUresult SetMapFlags(CUgraphicsResource resource, unsigned int flags) {
+  std::lock_guard<std::mutex> lock(staged_mutex);
+  auto *r = find_staged(resource);
+  if (!r)
+    return CUDA_ERROR_INVALID_HANDLE;
+  if (flags > CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (r->mapped || r->transferring)
+    return CUDA_ERROR_ALREADY_MAPPED;
+  r->map_flags = flags;
+  return CUDA_SUCCESS;
+}
+
 bool has_context() { return current_gl() != nullptr; }
 
 CUresult Register(CUgraphicsResource *out, GLuint name,
                   std::optional<GLenum> target, unsigned int flags) {
-  if (!out || (flags & ~kRegisterFlags))
+  if (!out || (flags & ~kRegisterFlags) || (flags & kMapFlags) == kMapFlags)
     return CUDA_ERROR_INVALID_VALUE;
   auto *gl = current_gl();
   if (!gl)
@@ -294,20 +372,22 @@ CUresult Register(CUgraphicsResource *out, GLuint name,
 }
 
 CUresult UnregisterResource(CUgraphicsResource resource) {
-  std::lock_guard<std::mutex> lock(staged_mutex);
-  staged_resource *staged = find_staged(resource);
-  if (staged == nullptr)
+  std::unique_lock<std::mutex> lock(staged_mutex);
+  auto it = staged_resources.find(resource);
+  if (it == staged_resources.end())
     return CUDA_ERROR_INVALID_HANDLE;
-  if (staged->mapped)
+  if (it->second->mapped || it->second->transferring)
     return CUDA_ERROR_ALREADY_MAPPED;
+  auto staged = std::move(it->second);
+  staged_resources.erase(it);
+  lock.unlock();
   release_storage(*staged);
-  staged_resources.erase(resource);
   return CUDA_SUCCESS;
 }
 
 CUresult TransferResources(unsigned int count, CUgraphicsResource *resources,
                            CUstream stream, bool map) {
-  std::lock_guard<std::mutex> lock(staged_mutex);
+  std::unique_lock<std::mutex> lock(staged_mutex);
   std::vector<staged_resource *> staged;
   CUresult result = validate_resources(count, resources, !map, staged);
   if (result != CUDA_SUCCESS)
@@ -318,44 +398,44 @@ CUresult TransferResources(unsigned int count, CUgraphicsResource *resources,
 
   const auto skip = map ? CU_GRAPHICS_MAP_RESOURCE_FLAGS_WRITE_DISCARD
                         : CU_GRAPHICS_MAP_RESOURCE_FLAGS_READ_ONLY;
-  std::vector<host_storage> hosts(count);
-  for (size_t i = 0; i < count; ++i) {
-    const auto &r = *staged[i];
-    if (r.map_flags & skip)
+  std::vector<std::unique_ptr<unsigned char[]>> hosts(count);
+  // Reserve the batch before dropping the registry lock. Stream callbacks
+  // can use unrelated resources while we wait for these copies.
+  for (auto *r : staged)
+    r->transferring = true;
+  lock.unlock();
+  if (map && count && gl->MemoryBarrier &&
+      supports(*gl, 4, 2, "GL_ARB_shader_image_load_store"))
+    gl->MemoryBarrier(GL_BUFFER_UPDATE_BARRIER_BIT |
+                      GL_TEXTURE_UPDATE_BARRIER_BIT);
+  for (size_t i = 0; i < count && result == CUDA_SUCCESS; ++i) {
+    if (staged[i]->map_flags & skip)
       continue;
-    if (r.format) {
-      for (const auto &level : r.levels)
-        hosts[i].emplace_back(
-            level.defined ? r.slice_bytes(level) * level.slices : 0);
-    } else {
-      hosts[i].emplace_back(r.size);
-    }
-    if (map) {
-      result = transfer_gl(*gl, r, hosts[i], true);
-      if (result != CUDA_SUCCESS)
-        break;
-    }
-    result = transfer_cuda(r, hosts[i], stream, map);
-    if (result != CUDA_SUCCESS)
+    hosts[i].reset(new (std::nothrow) unsigned char[staged[i]->size]);
+    if (!hosts[i]) {
+      result = CUDA_ERROR_OUT_OF_MEMORY;
       break;
+    }
+    if (map)
+      result = transfer_gl(*gl, *staged[i], hosts[i].get(), true);
+    if (result == CUDA_SUCCESS)
+      result = transfer_cuda(*staged[i], hosts[i].get(), stream, map);
   }
   // Even on error, queued copies must finish before host storage is freed.
   CUresult synchronized = cuStreamSynchronize(stream);
-  if (result != CUDA_SUCCESS)
-    return result;
-  if (synchronized != CUDA_SUCCESS)
-    return synchronized;
+  if (result == CUDA_SUCCESS)
+    result = synchronized;
   if (!map) {
-    for (size_t i = 0; i < count; ++i) {
-      if (hosts[i].empty())
-        continue;
-      result = transfer_gl(*gl, *staged[i], hosts[i], false);
-      if (result != CUDA_SUCCESS)
-        return result;
-    }
+    for (size_t i = 0; i < count && result == CUDA_SUCCESS; ++i)
+      if (hosts[i])
+        result = transfer_gl(*gl, *staged[i], hosts[i].get(), false);
   }
-  for (auto *resource : staged)
-    resource->mapped = map;
-  return CUDA_SUCCESS;
+  lock.lock();
+  for (auto *r : staged) {
+    r->transferring = false;
+    if (result == CUDA_SUCCESS)
+      r->mapped = map;
+  }
+  return result;
 }
 } // namespace graphics
