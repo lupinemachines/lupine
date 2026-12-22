@@ -232,7 +232,7 @@ docker run --rm --network host \
 ```
 
 Cross-server device-to-device and peer (`cuMemcpyDtoD` / `cuMemcpyPeer`) copies are
-supported. Two servers that run as one user in one network namespace share
+supported. Two servers in one network namespace share
 page-locked memory that the source GPU writes while the destination GPU reads: the
 client names each copy, but the bytes never reach it, wherever it runs. Servers in
 separate namespaces can meet in a common directory that `LUPINE_RELAY_DIR` names

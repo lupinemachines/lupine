@@ -301,12 +301,6 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
       lane->worker.join();
     }
   }
-#if defined(LUPINE_BUILD_CUDA_BACKEND) && defined(__linux__)
-  // One may have opened another meanwhile.
-  if (!bulk) {
-    lupine_abandon_relays();
-  }
-#endif
 }
 
 #ifndef _WIN32

@@ -8,7 +8,7 @@
 
 #define LUPINE_RELAY_NAME_BYTES 32
 
-// Taken in this order, which only works when the servers share a host.
+// Opening takes the first three in order, and works only on one host.
 enum lupine_relay_step : uint8_t {
   // The destination waits under the name,
   LUPINE_RELAY_LISTEN,
@@ -16,16 +16,26 @@ enum lupine_relay_step : uint8_t {
   LUPINE_RELAY_OFFER,
   // and the destination takes it, or stops waiting.
   LUPINE_RELAY_JOIN,
+  // Succeeds once the source has finished every copy.
+  LUPINE_RELAY_REUSE,
 };
 
 struct lupine_relay_open_request {
   void *context;
+  // The ring to reuse.
+  uint64_t handle;
+  // What the source's memory is known by on that host, for the destination to
+  // take nothing else.
+  uint64_t memory;
   // Random hex digits the client picks.
   char name[LUPINE_RELAY_NAME_BYTES + 1];
-  uint8_t step;
+  lupine_relay_step step;
+  // Whether callers' streams are the source's.
+  bool source_leads;
 };
 struct lupine_relay_open_response {
   uint64_t handle;
+  uint64_t memory;
   int32_t result;
 };
 struct lupine_relay_copy_request {
@@ -34,8 +44,6 @@ struct lupine_relay_copy_request {
   uint64_t bytes;
   // Null for the relay's own.
   void *stream;
-  // Whether the caller's stream is the source's.
-  uint8_t source_leads;
 };
 
 #endif

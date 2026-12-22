@@ -20,6 +20,17 @@ template <typename T, typename Tag> static T &lupine_leaked(Tag) {
   return *instance;
 }
 
+template <typename Fn>
+static bool lupine_with_pushed_context(CUcontext context, Fn &&fn) {
+  if (context == nullptr || cuCtxPushCurrent_v2(context) != CUDA_SUCCESS) {
+    return false;
+  }
+  fn();
+  CUcontext popped = nullptr;
+  (void)cuCtxPopCurrent_v2(&popped);
+  return true;
+}
+
 template <typename T, size_t N, size_t Align = alignof(T)>
 struct lupine_inline_buf {
   alignas(Align) T stack[N];

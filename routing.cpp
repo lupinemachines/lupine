@@ -834,6 +834,7 @@ extern "C" bool lupine_deviceptr_range_is_tracked(CUdeviceptr ptr,
   const lupine_deviceptr_allocation_record *first = nullptr, *last = nullptr;
   return bytes != 0 && ptr <= UINT64_MAX - (bytes - 1) &&
          lupine_lookup_deviceptr_route_locked(ptr, nullptr, &first) &&
+         first != nullptr &&
          lupine_lookup_deviceptr_route_locked(ptr + bytes - 1, nullptr,
                                               &last) &&
          first == last;

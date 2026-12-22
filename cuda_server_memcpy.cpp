@@ -46,17 +46,6 @@
 extern "C" CUresult CUDAAPI cuCtxCreate_v2(CUcontext *context,
                                            unsigned int flags, CUdevice device);
 
-template <typename Fn>
-static bool lupine_with_pushed_context(CUcontext context, Fn &&fn) {
-  if (context == nullptr || cuCtxPushCurrent_v2(context) != CUDA_SUCCESS) {
-    return false;
-  }
-  fn();
-  CUcontext popped = nullptr;
-  (void)cuCtxPopCurrent_v2(&popped);
-  return true;
-}
-
 class lupine_htod_side_effect_ring;
 
 struct lupine_fetch_stream {
