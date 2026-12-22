@@ -398,6 +398,8 @@ if(LUPINE_BUILD_CUDA)
         set_target_properties(lupine_cuda_client PROPERTIES OUTPUT_NAME cuda)
         if(NOT APPLE)
             target_link_options(lupine_cuda_client PRIVATE
+                # A preloaded hook must not replace the client's own functions.
+                "LINKER:-Bsymbolic-functions"
                 "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cuda_client.exports")
             set_target_properties(lupine_cuda_client PROPERTIES
                 VERSION 1
@@ -906,6 +908,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     endif()
 
     if(TARGET lupine_cuda_client)
+        add_executable(lupine_dlsym_hook_test test/test_dlsym_hook.cpp)
+        set_target_properties(lupine_dlsym_hook_test PROPERTIES ENABLE_EXPORTS ON)
+        target_link_libraries(lupine_dlsym_hook_test PRIVATE ${CMAKE_DL_LIBS})
+        add_test(NAME lupine_dlsym_hook_test
+            COMMAND lupine_dlsym_hook_test $<TARGET_FILE:lupine_cuda_client>)
         add_test(NAME self_local_libcuda_test COMMAND python3
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_self_local_libcuda.py
             $<TARGET_FILE:lupine_cuda_client>)
