@@ -1,6 +1,7 @@
 import ctypes
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -48,3 +49,20 @@ with tempfile.TemporaryDirectory() as tmpdir:
 
 # Loaded after libc, as when a preloaded NCCL shim pulls the client in.
 check(lib_path, f"libc.so.6:{lib_path}")
+
+# In the same order, the client's own close() calls have to reach libc's: a
+# dropped connection fails cuInit instead of crashing.
+with socket.create_server(("127.0.0.1", 0)) as listener:
+    listener.settimeout(5)
+    env = os.environ.copy()
+    env.pop("LUPINE_CONNECTION_LIBRARY", None)
+    env["LUPINE_SERVER"] = f"127.0.0.1:{listener.getsockname()[1]}"
+    env["LD_PRELOAD"] = f"libc.so.6:{lib_path}"
+    child = subprocess.Popen([sys.executable, __file__, "--child", lib_path], env=env)
+    try:
+        listener.accept()[0].close()
+        rc = child.wait(timeout=5)
+    finally:
+        child.kill()
+        child.wait()
+    assert rc == 2, f"cuInit did not fail cleanly: rc={rc}"

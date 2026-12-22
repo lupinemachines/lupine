@@ -400,6 +400,7 @@ if(LUPINE_BUILD_CUDA)
             target_link_options(lupine_cuda_client PRIVATE
                 # A preloaded hook must not replace the client's own functions.
                 "LINKER:-Bsymbolic-functions"
+                "LINKER:--dynamic-list=${CMAKE_CURRENT_SOURCE_DIR}/cuda_client.preemptible"
                 "LINKER:--version-script=${CMAKE_CURRENT_SOURCE_DIR}/cuda_client.exports")
             set_target_properties(lupine_cuda_client PROPERTIES
                 VERSION 1
