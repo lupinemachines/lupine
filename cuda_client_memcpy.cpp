@@ -5277,7 +5277,7 @@ struct lupine_relay {
   };
   half source;
   half destination;
-  // The scope of the caller's stream it serves, 0 for synchronous copies.
+  // The scope of the caller's stream it serves.
   uintptr_t stream = 0;
   // Whether that stream is the source's.
   bool source_leads = false;
@@ -6484,6 +6484,7 @@ static bool lupine_relay_dtod(CUdeviceptr dst, lupine_route dst_route,
       !lupine_deviceptr_range_is_tracked(dst, bytes)) {
     return false;
   }
+  wanted.stream = lupine_stream_scope(CU_STREAM_LEGACY);
   CUstream src_stream = CU_STREAM_LEGACY;
   CUstream dst_stream = CU_STREAM_LEGACY;
   if (async) {
@@ -6581,14 +6582,6 @@ lupine_cuMemcpyDtoD_via_client(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
                           &result)) {
       return result;
     }
-    // The source is read on its server's legacy stream, which a stream there
-    // does not order.
-    if (async && lupine_stream_crosses_route(hStream, dst_route)) {
-      result = cuStreamSynchronize(hStream);
-      if (result != CUDA_SUCCESS) {
-        return result;
-      }
-    }
     // This thread may not have used either server yet.
     for (auto [route, context] : {std::pair{src_route, src_context},
                                   std::pair{dst_route, dst_context}}) {
@@ -6597,6 +6590,18 @@ lupine_cuMemcpyDtoD_via_client(CUdeviceptr dstDevice, CUdeviceptr srcDevice,
         if (result != CUDA_SUCCESS) {
           return result;
         }
+      }
+    }
+    // The source is read in no stream's order, so what it follows has to be done.
+    bool named = async && hStream != nullptr && hStream != CU_STREAM_LEGACY &&
+                 hStream != CU_STREAM_PER_THREAD;
+    if (!named || lupine_stream_crosses_route(hStream, dst_route)) {
+      int id;
+      result = lupine_check_copy_stream(
+          lupine_route_remote_conn(src_route),
+          async && hStream != nullptr ? hStream : CU_STREAM_LEGACY, id);
+      if (result != CUDA_SUCCESS) {
+        return result;
       }
     }
     const void *source = reinterpret_cast<const void *>(srcDevice);

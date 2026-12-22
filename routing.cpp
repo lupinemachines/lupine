@@ -827,17 +827,14 @@ extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr) {
   return lupine_lookup_deviceptr_route_locked(ptr, nullptr);
 }
 
-// Whether the whole range is in what `ptr` belongs to.
+// Whether one allocation covers the range.
 extern "C" bool lupine_deviceptr_range_is_tracked(CUdeviceptr ptr,
                                                   size_t bytes) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-  const lupine_deviceptr_allocation_record *first = nullptr, *last = nullptr;
-  return bytes != 0 && ptr <= UINT64_MAX - (bytes - 1) &&
-         lupine_lookup_deviceptr_route_locked(ptr, nullptr, &first) &&
-         first != nullptr &&
-         lupine_lookup_deviceptr_route_locked(ptr + bytes - 1, nullptr,
-                                              &last) &&
-         first == last;
+  const auto *allocation = lupine_deviceptr_allocation_cache_lookup(ptr);
+  return allocation != nullptr && bytes != 0 &&
+         ptr <= UINT64_MAX - (bytes - 1) &&
+         allocation == lupine_deviceptr_allocation_cache_lookup(ptr + bytes - 1);
 }
 
 extern "C" bool

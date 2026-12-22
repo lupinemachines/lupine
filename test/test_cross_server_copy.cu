@@ -98,20 +98,29 @@ static void test_sizes(gpu (&gpus)[2]) {
 }
 
 static void test_source_stream_order(gpu (&gpus)[2]) {
-  std::vector<unsigned char> expected(kBytes, 7);
-  CHECK(cuCtxSetCurrent(gpus[0].context));
-  CHECK(cuMemsetD8(gpus[0].data, 1, kBytes));
-  CHECK(cuCtxSynchronize());
-  CHECK(cuLaunchHostFunc(
-      gpus[0].stream,
-      [](void *) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-      },
-      nullptr));
-  CHECK(cuMemsetD8Async(gpus[0].data, 7, kBytes, gpus[0].stream));
-  CHECK(cuMemcpyDtoDAsync(gpus[1].data, gpus[0].data, kBytes, gpus[0].stream));
-  CHECK(cuStreamSynchronize(gpus[0].stream));
-  expect_on(gpus[1], 0, expected.data(), kBytes, "copy behind source stream");
+  // The source's own stream, then its legacy one with and without waiting.
+  for (int kind = 0; kind < 3; ++kind) {
+    CUstream stream = kind == 0 ? gpus[0].stream : nullptr;
+    unsigned char value = static_cast<unsigned char>(7 + kind);
+    std::vector<unsigned char> expected(kBytes, value);
+    CHECK(cuCtxSetCurrent(gpus[0].context));
+    CHECK(cuMemsetD8(gpus[0].data, 1, kBytes));
+    CHECK(cuCtxSynchronize());
+    CHECK(cuLaunchHostFunc(
+        stream,
+        [](void *) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        },
+        nullptr));
+    CHECK(cuMemsetD8Async(gpus[0].data, value, kBytes, stream));
+    if (kind == 2) {
+      CHECK(cuMemcpyDtoD(gpus[1].data, gpus[0].data, kBytes));
+    } else {
+      CHECK(cuMemcpyDtoDAsync(gpus[1].data, gpus[0].data, kBytes, stream));
+      CHECK(cuStreamSynchronize(stream));
+    }
+    expect_on(gpus[1], 0, expected.data(), kBytes, "copy behind source stream");
+  }
 }
 
 // Copies on many destination streams, the first held up and destroyed with its

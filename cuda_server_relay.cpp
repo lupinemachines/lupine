@@ -83,21 +83,27 @@ struct relay {
                                      CU_STREAM_WAIT_VALUE_GEQ);
   }
 
-  void raise(flag which) const {
-    __atomic_store_n(value(which), 1, __ATOMIC_RELEASE);
+  void raise(flag which, uint32_t to) const {
+    __atomic_store_n(value(which), to, __ATOMIC_RELEASE);
+  }
+
+  bool gone() const {
+    return lost || __atomic_load_n(value(abandoned), __ATOMIC_ACQUIRE) != 0;
   }
 
   // Before the peer's GPU gets past what failed, so that whoever waits for the
   // copy there finds it.
   void fail(CUresult result) const {
     lupine_keep_async_error(conn, result);
-    raise(source ? source_failed : destination_failed);
+    raise(source ? source_failed : destination_failed, result);
   }
 
-  bool peer_failed() const {
+  CUresult peer_failure() const {
     uint32_t *word = value(source ? destination_failed : source_failed);
-    return __atomic_load_n(word, __ATOMIC_ACQUIRE) != 0 &&
-           __atomic_exchange_n(word, 0, __ATOMIC_ACQ_REL) != 0;
+    return static_cast<CUresult>(
+        __atomic_load_n(word, __ATOMIC_ACQUIRE) == 0
+            ? 0
+            : __atomic_exchange_n(word, 0, __ATOMIC_ACQ_REL));
   }
 
   // Fails what is queued on a ring no longer in use and frees both GPUs, either
@@ -136,15 +142,23 @@ struct relay {
                              CU_EVENT_DISABLE_TIMING | CU_EVENT_BLOCKING_SYNC);
     }
     // Stream memory operations need a driver option before CUDA 12.
-    return result == CUDA_SUCCESS ? write(stream, probe, 0) : result;
+    if (result == CUDA_SUCCESS) {
+      result = write(stream, probe, 0);
+    }
+    return result == CUDA_SUCCESS ? cuEventRecord(tail, stream) : result;
   }
 
   // Queues this server's half of a copy. Both halves cut it the same way. The
   // source leads when the caller's stream is its own.
   CUresult copy(CUdeviceptr pointer, size_t bytes, CUstream on) {
-    if (lost || __atomic_load_n(value(abandoned), __ATOMIC_ACQUIRE) != 0) {
-      return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
+    CUresult result =
+        gone() ? CUDA_ERROR_DEVICE_UNAVAILABLE : queue(pointer, bytes, on);
+    // The counters may have been let go before they were waited for.
+    return result == CUDA_SUCCESS && gone() ? CUDA_ERROR_DEVICE_UNAVAILABLE
+                                            : result;
+  }
+
+  CUresult queue(CUdeviceptr pointer, size_t bytes, CUstream on) {
     if (on == nullptr) {
       on = stream;
     }
@@ -320,7 +334,7 @@ struct relays {
     std::lock_guard<std::mutex> lock(mutex);
     auto it = open.find(handle);
     if (it != open.end()) {
-      it->second->raise(abandoned);
+      it->second->raise(abandoned, 1);
       it->second->lost = true;
       release_lost();
     }
@@ -344,9 +358,7 @@ void lupine_check_relays(conn_t *conn) {
   relays &all = all_relays();
   std::lock_guard<std::mutex> lock(all.mutex);
   for (auto &[handle, ring] : all.open) {
-    if (ring->peer_failed()) {
-      lupine_keep_async_error(conn, CUDA_ERROR_UNKNOWN);
-    }
+    lupine_keep_async_error(conn, ring->peer_failure());
   }
 }
 
