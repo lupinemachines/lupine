@@ -5305,12 +5305,13 @@ static lupine_relay_state &lupine_relays() {
   return lupine_leaked<lupine_relay_state>(tag{});
 }
 
-static bool lupine_relay_open(lupine_relay::half &half, const std::string &name,
-                              bool source) {
+static bool lupine_relay_open(lupine_relay::half &half,
+                              const std::string &name,
+                              lupine_relay_step step) {
   lupine_relay_open_request request = {};
   request.context = half.context;
   name.copy(request.name, LUPINE_RELAY_NAME_BYTES);
-  request.source = source;
+  request.step = step;
   lupine_relay_open_response response = {};
   if (lupine_prepare_rpc(half.conn) < 0 ||
       rpc_write_start_request(half.conn, LUPINE_RPC_lupineRelayOpen) < 0 ||
@@ -6405,13 +6406,22 @@ static lupine_relay *lupine_take_relay_locked(lupine_relay_state &state,
   }
   if (rpc_http2_peer_relays(wanted.source.conn) &&
       rpc_http2_peer_relays(wanted.destination.conn) &&
-      lupine_relay_open(wanted.source, name, true)) {
-    if (lupine_relay_open(wanted.destination, name, false)) {
+      lupine_relay_open(wanted.destination, name, LUPINE_RELAY_LISTEN)) {
+    bool offered = lupine_relay_open(wanted.source, name, LUPINE_RELAY_OFFER);
+    // Even with nothing to take, which stops the listening.
+    bool joined =
+        lupine_relay_open(wanted.destination, name, LUPINE_RELAY_JOIN);
+    if (offered && joined) {
       std::lock_guard<std::mutex> lock(state.list_mutex);
       state.relays.push_back(wanted);
       return &state.relays.back();
     }
-    lupine_relay_close(wanted.source);
+    if (offered) {
+      lupine_relay_close(wanted.source);
+    }
+    if (joined) {
+      lupine_relay_close(wanted.destination);
+    }
   }
   state.refused.push_back(pair);
   return nullptr;

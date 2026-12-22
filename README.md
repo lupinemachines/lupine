@@ -232,14 +232,14 @@ docker run --rm --network host \
 ```
 
 Cross-server device-to-device and peer (`cuMemcpyDtoD` / `cuMemcpyPeer`) copies are
-supported. Two servers that run as one user and see the same `/dev/shm`, or the
-directory `LUPINE_RELAY_DIR` names, share page-locked memory there that the source
-GPU writes while the destination GPU reads: the client names each copy, but the
-bytes never reach it, wherever it runs. In containers this takes `--ipc=host` or a
-common mount, with 16 MiB of room per stream and direction. Otherwise the client
-stages the data through itself (device->host on one server, then host->device on
-the other). Direct transfers between servers on different hosts,
-cross-server peer-access enablement, and `cuMemcpy3DPeer` are not implemented yet.
+supported. Two servers that run as one user in one network namespace share
+page-locked memory that the source GPU writes while the destination GPU reads: the
+client names each copy, but the bytes never reach it, wherever it runs. Servers in
+separate namespaces can meet in a common directory that `LUPINE_RELAY_DIR` names
+instead. Otherwise the client stages the data through itself (device->host on one
+server, then host->device on the other). Direct transfers between servers on
+different hosts, cross-server peer-access enablement, and `cuMemcpy3DPeer` are not
+implemented yet.
 Same-server operations route by handle ownership.
 
 Prefix an endpoint with `https://` when the Lupine server is behind a
