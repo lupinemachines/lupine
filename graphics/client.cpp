@@ -1,4 +1,4 @@
-#include "cuda_client_graphics.h"
+#include "client.h"
 #include "gl_context.h"
 
 #include <algorithm>
@@ -11,6 +11,17 @@
 
 namespace graphics {
 namespace {
+struct texture_format {
+  GLenum internal_format;
+  CUarray_format array_format;
+  unsigned int channels;
+  GLenum transfer_format;
+  GLenum transfer_type;
+  size_t pixel_bytes;
+};
+
+#include "gen_formats.inc"
+
 std::mutex staged_mutex;
 
 struct level_extent {
@@ -343,10 +354,32 @@ CUresult SetMapFlags(CUgraphicsResource resource, unsigned int flags) {
   return CUDA_SUCCESS;
 }
 
-bool has_context() { return current_gl() != nullptr; }
+CUresult GetDevices(unsigned int *pCudaDeviceCount, CUdevice *pCudaDevices,
+                    unsigned int cudaDeviceCount, unsigned int deviceList) {
+  // cudaGL.h's CUGLDeviceList uses 1, 2 and 3 for all, current and next.
+  if (deviceList < 1 || deviceList > 3)
+    return CUDA_ERROR_INVALID_VALUE;
+  if (!current_gl())
+    return CUDA_ERROR_INVALID_GRAPHICS_CONTEXT;
+  // Staging serves any device, so every device can share the GL context.
+  int count = 0;
+  CUresult result = cuDeviceGetCount(&count);
+  if (result != CUDA_SUCCESS)
+    return result;
+  if (pCudaDeviceCount != nullptr)
+    *pCudaDeviceCount = static_cast<unsigned int>(count);
+  for (unsigned int i = 0; pCudaDevices != nullptr && i < cudaDeviceCount &&
+                           i < static_cast<unsigned int>(count);
+       ++i) {
+    result = cuDeviceGet(&pCudaDevices[i], static_cast<int>(i));
+    if (result != CUDA_SUCCESS)
+      return result;
+  }
+  return CUDA_SUCCESS;
+}
 
-CUresult Register(CUgraphicsResource *out, GLuint name,
-                  std::optional<GLenum> target, unsigned int flags) {
+CUresult Register(CUgraphicsResource *out, unsigned int name,
+                  std::optional<unsigned int> target, unsigned int flags) {
   if (!out || (flags & ~kRegisterFlags) || (flags & kMapFlags) == kMapFlags)
     return CUDA_ERROR_INVALID_VALUE;
   auto *gl = current_gl();

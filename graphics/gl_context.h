@@ -2,9 +2,6 @@
 
 // OpenGL dispatch and state for the calling thread's current context.
 // No client build or runtime link dependency on OpenGL.
-#define LUPINE_CUDA_COMPAT_TYPES_ONLY
-#include "cuda_compat.h"
-#undef LUPINE_CUDA_COMPAT_TYPES_ONLY
 #include <cstddef>
 #include <cstring>
 #include <iterator>
@@ -13,6 +10,8 @@
 #endif
 
 namespace graphics {
+using GLenum = unsigned int;
+using GLuint = unsigned int;
 using GLbitfield = unsigned int;
 using GLint = int;
 using GLint64 = long long;
@@ -56,16 +55,7 @@ inline void *gl_symbol(const char *name) {
 inline void *gl_symbol(const char *) { return nullptr; }
 #endif
 
-struct texture_format {
-  GLenum internal_format;
-  CUarray_format array_format;
-  unsigned int channels;
-  GLenum transfer_format;
-  GLenum transfer_type;
-  size_t pixel_bytes;
-};
-
-#include "codegen/gen_gl.inc"
+#include "gen_gl.inc"
 
 inline const gl_api *current_gl() {
   static const gl_api gl;

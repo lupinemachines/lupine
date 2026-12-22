@@ -15,10 +15,10 @@
 
 #include "client_routing.h"
 #include "cuda_client.h"
-#include "cuda_client_graphics.h"
 #include "cuda_client_memcpy.h"
 #include "device_stdout.h"
 #include "events.h"
+#include "graphics/client.h"
 #include "rpc.h"
 
 extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot,
@@ -90,14 +90,14 @@ extern "C" CUresult CUDAAPI cuGraphExecUpdate(
 #undef cuGraphicsGLRegisterBuffer
 #endif
 extern "C" CUresult CUDAAPI cuGraphicsGLRegisterBuffer(
-    CUgraphicsResource *pCudaResource, GLuint buffer, unsigned int Flags);
+    CUgraphicsResource *pCudaResource, unsigned int buffer, unsigned int Flags);
 
 #ifdef cuGraphicsGLRegisterImage
 #undef cuGraphicsGLRegisterImage
 #endif
 extern "C" CUresult CUDAAPI
-cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource, GLuint image,
-                          GLenum target, unsigned int Flags);
+cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource, unsigned int image,
+                          unsigned int target, unsigned int Flags);
 
 #ifdef cuGLGetDevices_v2
 #undef cuGLGetDevices_v2
@@ -105,7 +105,7 @@ cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource, GLuint image,
 extern "C" CUresult CUDAAPI cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
                                               CUdevice *pCudaDevices,
                                               unsigned int cudaDeviceCount,
-                                              CUGLDeviceList deviceList);
+                                              unsigned int deviceList);
 
 CUresult cuDriverGetVersion(int *driverVersion) {
   lupine_route route = lupine_route_for_default();
@@ -9986,7 +9986,7 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
 }
 
 CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
-                                    GLuint buffer, unsigned int Flags) {
+                                    unsigned int buffer, unsigned int Flags) {
   lupine_route route = lupine_route_for_default();
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
@@ -9996,7 +9996,7 @@ CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
 }
 
 CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
-                                   GLuint image, GLenum target,
+                                   unsigned int image, unsigned int target,
                                    unsigned int Flags) {
   lupine_route route = lupine_route_for_default();
   if (lupine_route_is_local(route))
@@ -10008,32 +10008,14 @@ CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
 
 CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
                            CUdevice *pCudaDevices, unsigned int cudaDeviceCount,
-                           CUGLDeviceList deviceList) {
+                           unsigned int deviceList) {
   lupine_route route = lupine_route_for_default();
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGLGetDevices_v2"), pCudaDeviceCount,
         pCudaDevices, cudaDeviceCount, deviceList);
-  if (deviceList < CU_GL_DEVICE_LIST_ALL ||
-      deviceList > CU_GL_DEVICE_LIST_NEXT_FRAME)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (!graphics::has_context())
-    return CUDA_ERROR_INVALID_GRAPHICS_CONTEXT;
-  // Staging serves any device, so every device can share the GL context.
-  int count = 0;
-  CUresult result = cuDeviceGetCount(&count);
-  if (result != CUDA_SUCCESS)
-    return result;
-  if (pCudaDeviceCount != nullptr)
-    *pCudaDeviceCount = static_cast<unsigned int>(count);
-  for (unsigned int i = 0; pCudaDevices != nullptr && i < cudaDeviceCount &&
-                           i < static_cast<unsigned int>(count);
-       ++i) {
-    result = cuDeviceGet(&pCudaDevices[i], static_cast<int>(i));
-    if (result != CUDA_SUCCESS)
-      return result;
-  }
-  return CUDA_SUCCESS;
+  return graphics::GetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
+                              deviceList);
 }
 
 #ifdef cuDeviceTotalMem
@@ -10813,7 +10795,7 @@ extern "C" CUresult cuLaunchHostFunc_ptsz(CUstream hStream, CUhostFn fn,
 extern "C" CUresult cuGLGetDevices(unsigned int *pCudaDeviceCount,
                                    CUdevice *pCudaDevices,
                                    unsigned int cudaDeviceCount,
-                                   CUGLDeviceList deviceList) {
+                                   unsigned int deviceList) {
   return cuGLGetDevices_v2(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
                            deviceList);
 }

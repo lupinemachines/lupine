@@ -17,7 +17,7 @@ import re
 import subprocess
 import textwrap
 import zlib
-from gl import write_gl_bindings
+import gl
 from client_templates import collect_client_call_templates
 from emit import (
     REQUEST_ORDER,
@@ -57,12 +57,8 @@ from ops import (
     SynchronizeAnnotation,
 )
 
-# cuda.h omits legacy ABI entry points and the functions from cudaGL.h,
-# which would pull in GL/gl.h even on clients built without OpenGL headers.
-ANNOTATION_DECLARED_FUNCTIONS = {
-    "cuGLGetDevices_v2",
-    "cuGraphicsGLRegisterBuffer",
-    "cuGraphicsGLRegisterImage",
+# Legacy ABIs hidden by cuda.h macros and APIs declared in separate headers.
+ANNOTATION_DECLARED_FUNCTIONS = gl.CUDA_DECLARATIONS | {
     "cuGraphExecUpdate",
     "cuGraphInstantiate_v2",
     "cuMemAdvise",
@@ -205,10 +201,7 @@ MANUAL_REMAPPINGS = [
     ("cuLaunchKernel_ptsz", "cuLaunchKernel"),
     ("cuLaunchKernelEx_ptsz", "cuLaunchKernelEx"),
     ("cuLaunchHostFunc_ptsz", "cuLaunchHostFunc"),
-    ("cuGLGetDevices", "cuGLGetDevices_v2"),
-    ("cuGraphicsResourceSetMapFlags", "cuGraphicsResourceSetMapFlags_v2"),
-    ("cuGraphicsMapResources_ptsz", "cuGraphicsMapResources"),
-    ("cuGraphicsUnmapResources_ptsz", "cuGraphicsUnmapResources"),
+    *gl.CUDA_ALIASES,
     ("cuSignalExternalSemaphoresAsync_ptsz", "cuSignalExternalSemaphoresAsync"),
     ("cuWaitExternalSemaphoresAsync_ptsz", "cuWaitExternalSemaphoresAsync"),
     ("cuGraphInstantiateWithParams_ptsz", "cuGraphInstantiateWithParams"),
@@ -1470,7 +1463,7 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             '#include "gen_rpc_ids.h"\n\n'
             '#include "client_routing.h"\n'
             '#include "cuda_client.h"\n'
-            '#include "cuda_client_graphics.h"\n'
+            '#include "graphics/client.h"\n'
             '#include "cuda_client_memcpy.h"\n'
             '#include "device_stdout.h"\n'
             '#include "events.h"\n'
@@ -2051,7 +2044,7 @@ def main():
     for backend, target, functions, remappings in forwarding_backends:
         write_forwarding_backend(backend, target, functions, remappings)
 
-    write_gl_bindings(find_header_file("GL/glcorearb.h"))
+    gl.write_bindings(find_header_file(gl.HEADER))
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 
     write_cuda_server(
@@ -2128,7 +2121,7 @@ def main():
             "clang-format",
             "-i",
             "gen_cuda_client.cpp",
-            "gen_gl.inc",
+            *gl.OUTPUTS,
             "gen_nvml_client.inc",
             "gen_nvml_server.h",
             "gen_nvml_server.inc",

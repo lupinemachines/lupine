@@ -3905,37 +3905,19 @@ CUresult cuGraphicsUnmapResources(unsigned int count,
   return graphics::TransferResources(count, resources, hStream, false);
 }
 CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
-                                    GLuint buffer, unsigned int Flags) {
+                                    unsigned int buffer, unsigned int Flags) {
   return graphics::Register(pCudaResource, buffer, std::nullopt, Flags);
 }
 CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
-                                   GLuint image, GLenum target,
+                                   unsigned int image, unsigned int target,
                                    unsigned int Flags) {
   return graphics::Register(pCudaResource, image, target, Flags);
 }
 CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
                            CUdevice *pCudaDevices, unsigned int cudaDeviceCount,
-                           CUGLDeviceList deviceList) {
-  if (deviceList < CU_GL_DEVICE_LIST_ALL ||
-      deviceList > CU_GL_DEVICE_LIST_NEXT_FRAME)
-    return CUDA_ERROR_INVALID_VALUE;
-  if (!graphics::has_context())
-    return CUDA_ERROR_INVALID_GRAPHICS_CONTEXT;
-  // Staging serves any device, so every device can share the GL context.
-  int count = 0;
-  CUresult result = cuDeviceGetCount(&count);
-  if (result != CUDA_SUCCESS)
-    return result;
-  if (pCudaDeviceCount != nullptr)
-    *pCudaDeviceCount = static_cast<unsigned int>(count);
-  for (unsigned int i = 0; pCudaDevices != nullptr && i < cudaDeviceCount &&
-                           i < static_cast<unsigned int>(count);
-       ++i) {
-    result = cuDeviceGet(&pCudaDevices[i], static_cast<int>(i));
-    if (result != CUDA_SUCCESS)
-      return result;
-  }
-  return CUDA_SUCCESS;
+                           unsigned int deviceList) {
+  return graphics::GetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
+                              deviceList);
 }
 /**
  * @guard CUDA_VERSION >= 12090

@@ -23,4 +23,6 @@ jobs:
         run: ./codegen/run.sh
 
       - name: Verify generated files are current
-        run: git diff --exit-code -- codegen
+        run: |
+          git diff --exit-code -- codegen graphics
+          test -z "$(git ls-files --others --exclude-standard -- codegen graphics)"

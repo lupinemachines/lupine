@@ -156,10 +156,12 @@ CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource) {
 }
 ```
 
-For OpenGL interop, `gl.py` reads the Khronos `GL/glcorearb.h` header from
-the codegen image. It emits the constants used by the client, function pointers
-for runtime loading, and the CUDA texture format table in `gen_gl.inc`.
-Building the client requires no OpenGL headers or link libraries.
+For OpenGL interop, `gl.py` lists the CUDA aliases, GL constants, functions
+and supported texture formats. It reads the Khronos `GL/glcorearb.h` header
+in the codegen image and writes `graphics/gen_gl.inc` for runtime dispatch
+and `graphics/gen_formats.inc` for CUDA texture conversion. The generated
+CUDA wrappers include only `graphics/client.h` for interop. Building the
+client requires no OpenGL headers or link libraries.
 
 `CUdeviceptr` values go on the wire unchanged: identity VA arenas place every
 client-visible alias at its server address, so no per-parameter translation is

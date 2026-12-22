@@ -11,7 +11,8 @@ CUresult MappedMipmappedArray(CUgraphicsResource resource,
 CUresult MappedPointer(CUgraphicsResource resource, CUdeviceptr *ptr,
                        size_t *size);
 CUresult SetMapFlags(CUgraphicsResource resource, unsigned int flags);
-bool has_context();
+CUresult GetDevices(unsigned int *pCudaDeviceCount, CUdevice *pCudaDevices,
+                    unsigned int cudaDeviceCount, unsigned int deviceList);
 CUresult UnregisterResource(CUgraphicsResource resource);
 CUresult Register(CUgraphicsResource *out, unsigned int name,
                   std::optional<unsigned int> target, unsigned int flags);
