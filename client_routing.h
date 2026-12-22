@@ -57,6 +57,10 @@ extern "C" lupine_route lupine_route_for_deviceptr(CUdeviceptr ptr);
 // the next synchronize refreshes the client's view of it.
 extern "C" void lupine_note_device_write(CUdeviceptr ptr);
 extern "C" CUcontext lupine_context_for_deviceptr(CUdeviceptr ptr);
+// The context a stream was created in: null for green contexts, whose streams
+// belong to another than the current one.
+extern "C" void lupine_note_stream_context(CUstream stream);
+extern "C" CUcontext lupine_context_for_stream(CUstream stream);
 
 extern "C" conn_t *lupine_rpc_conn_for_device(CUdevice *device);
 extern "C" conn_t *lupine_rpc_conn_for_current_context();
@@ -77,6 +81,8 @@ lupine_connection_supports_concurrent_managed_access(conn_t *conn);
 extern "C" bool lupine_deviceptrs_share_route(CUdeviceptr first,
                                               CUdeviceptr second);
 extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr);
+extern "C" bool lupine_deviceptr_range_is_tracked(CUdeviceptr ptr,
+                                                  size_t bytes);
 extern "C" bool
 lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
                                               lupine_route route);
@@ -155,6 +161,9 @@ extern "C" void lupine_retire_stale_fetch_stream(CUstream stream);
 extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
                                                             CUstream stream);
 extern "C" void lupine_shared_staging_forget_conn(conn_t *conn);
+extern "C" void lupine_drop_relays(conn_t *conn, CUcontext context);
+extern "C" void lupine_abandon_relays(conn_t *conn);
+extern "C" void lupine_idle_relays(uintptr_t stream);
 extern "C" void lupine_forget_event_owner(CUevent event);
 
 extern "C" void lupine_note_context_owner_route(CUcontext ctx,

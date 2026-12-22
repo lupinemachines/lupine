@@ -369,6 +369,9 @@ bool lupine_unanswered(conn_t *conn, CUresult result) {
 }
 
 CUresult lupine_take_async_error(conn_t *conn, CUresult result) {
+#ifdef __linux__
+  lupine_check_relays(conn);
+#endif
   if (__atomic_load_n(&conn->first_async_error, __ATOMIC_RELAXED) == 0) {
     return result;
   }

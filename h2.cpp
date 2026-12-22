@@ -209,9 +209,11 @@ struct h2_transport {
   std::string peer_bulk_raw;
   std::string bulk_tunnel;
   std::string peer_shared_host;
+  std::string peer_relays;
   std::string server_version;
   std::string server_bulk_token;
   std::string server_shared_host;
+  bool server_relays = false;
   std::string workload_id;
   std::string peer_va_base;
   std::string peer_va_size;
@@ -559,6 +561,7 @@ constexpr char kLupineBulkTokenHeader[] = "x-lupine-bulk-token";
 constexpr char kLupineBulkTunnelHeader[] = "x-lupine-bulk-tunnel";
 constexpr char kLupineBulkRawHeader[] = "x-lupine-bulk-raw";
 constexpr char kLupineSharedHostHeader[] = "x-lupine-shared-host";
+constexpr char kLupineRelaysHeader[] = "x-lupine-relays";
 constexpr char kLupineVaWindowBaseHeader[] = "x-lupine-va-window-base";
 constexpr char kLupineVaWindowSizeHeader[] = "x-lupine-va-window-size";
 constexpr char kContentEncodingHeader[] = "content-encoding";
@@ -602,7 +605,7 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   } else if (status == 409) {
     status_text = "409";
   }
-  std::array<nghttp2_nv, 11> headers;
+  std::array<nghttp2_nv, 12> headers;
   size_t count = 0;
   headers[count++] = h2_nv(":status", status_text);
   if (!end_stream && stream.send_encoding == h2_encoding::zstd) {
@@ -624,6 +627,9 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (!transport->server_shared_host.empty()) {
     headers[count++] =
         h2_nv(kLupineSharedHostHeader, transport->server_shared_host.c_str());
+  }
+  if (transport->server_relays) {
+    headers[count++] = h2_nv(kLupineRelaysHeader, "1");
   }
   // State the window on every response, probe included: the client has to know
   // it before it reserves anything, and no single constant fits both platforms.
@@ -881,6 +887,7 @@ int h2_on_header_callback(nghttp2_session *, const nghttp2_frame *frame,
                    {kLupineBulkTunnelHeader, &transport->bulk_tunnel},
                    {kLupineBulkRawHeader, &transport->peer_bulk_raw},
                    {kLupineSharedHostHeader, &transport->peer_shared_host},
+                   {kLupineRelaysHeader, &transport->peer_relays},
                    {kLupineVaWindowBaseHeader, &transport->peer_window_base},
                    {kLupineVaWindowSizeHeader, &transport->peer_window_size},
                    {kLupineVaBaseHeader, &transport->peer_va_base},
@@ -1477,6 +1484,7 @@ int32_t h2_submit_client_handshake(h2_transport *transport, conn_t *conn,
   transport->peer_bulk_raw.clear();
   transport->bulk_tunnel.clear();
   transport->peer_shared_host.clear();
+  transport->peer_relays.clear();
   transport->peer_va_base.clear();
   transport->peer_va_size.clear();
   transport->peer_window_base.clear();
@@ -1555,6 +1563,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   if (metadata != nullptr && metadata->shared_host != nullptr) {
     transport->server_shared_host = metadata->shared_host;
   }
+  transport->server_relays = metadata != nullptr && metadata->relays;
 
   auto fail = [transport] {
     nghttp2_session_del(transport->session);
@@ -2162,6 +2171,17 @@ std::string rpc_http2_peer_bulk_tunnel(conn_t *conn) {
   auto token = transport->bulk_tunnel;
   pthread_mutex_unlock(&transport->session_mutex);
   return token;
+}
+
+bool rpc_http2_peer_relays(conn_t *conn) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return false;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  bool relays = transport->peer_relays == "1";
+  pthread_mutex_unlock(&transport->session_mutex);
+  return relays;
 }
 
 bool rpc_http2_peer_bulk_raw(conn_t *conn) {

@@ -20,6 +20,17 @@ template <typename T, typename Tag> static T &lupine_leaked(Tag) {
   return *instance;
 }
 
+template <typename Fn>
+static bool lupine_with_pushed_context(CUcontext context, Fn &&fn) {
+  if (context == nullptr || cuCtxPushCurrent_v2(context) != CUDA_SUCCESS) {
+    return false;
+  }
+  fn();
+  CUcontext popped = nullptr;
+  (void)cuCtxPopCurrent_v2(&popped);
+  return true;
+}
+
 template <typename T, size_t N, size_t Align = alignof(T)>
 struct lupine_inline_buf {
   alignas(Align) T stack[N];
@@ -61,6 +72,10 @@ bool lupine_unanswered(conn_t *conn, CUresult result);
 // an error, and invalidates the capture.
 bool lupine_stream_query_unsettled(conn_t *conn, CUstream stream);
 CUresult lupine_take_async_error(conn_t *conn, CUresult result);
+#ifdef __linux__
+// Keeps the error of a copy that another server failed.
+void lupine_check_relays(conn_t *conn);
+#endif
 lupine_capture_id lupine_begin_stream_capture_resources(CUstream stream);
 void lupine_discard_stream_capture_resources(lupine_capture_id capture_id);
 void lupine_finish_stream_capture_resources(CUstream stream, CUgraph graph,

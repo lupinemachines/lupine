@@ -506,6 +506,8 @@ struct rpc_http2_server_metadata {
   // The socket a client on this host fetches shared page-locked memory from.
   const char *shared_host = nullptr;
   const char *bulk_tunnel = nullptr;
+  // Whether it can copy to and from other servers on its host.
+  bool relays = false;
 };
 // The server routes extra TCP connections that open with the bulk preamble
 // into the session named by the token it handed out in its handshake response.
@@ -559,6 +561,8 @@ extern const char *rpc_http2_client_probe(conn_t *conn);
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
 // Whether the server accepts raw bulk connections.
 extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
+// Whether the server can copy to and from others on its host.
+extern bool rpc_http2_peer_relays(conn_t *conn);
 extern std::string rpc_http2_peer_bulk_tunnel(conn_t *conn);
 // The server's shared-host socket name, or nullptr. Valid until
 // rpc_http2_destroy().

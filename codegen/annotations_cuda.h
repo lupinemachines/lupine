@@ -237,6 +237,8 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
     cuCtxSetCurrent(nullptr);
   }
   lupine_invalidate_current_context_cache();
+  if (!lupine_route_is_local(route))
+    lupine_drop_relays(lupine_route_remote_conn(route), ctx);
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(ctx);
@@ -396,6 +398,8 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
  */
 CUresult cuCtxDetach(CUcontext ctx) {
   lupine_invalidate_current_context_cache();
+  if (!lupine_route_is_local(route))
+    lupine_drop_relays(lupine_route_remote_conn(route), ctx);
   CUresult return_value = LUPINE_GENERATED_CALL();
   lupine_invalidate_current_context_cache();
   return return_value;
@@ -2011,6 +2015,8 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
  */
 CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
   lupine_invalidate_current_context_cache();
+  if (!lupine_route_is_local(route))
+    lupine_drop_relays(lupine_route_remote_conn(route), nullptr);
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS)
     lupine_forget_destroyed_context(reinterpret_cast<CUcontext>(hCtx));

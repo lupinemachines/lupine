@@ -351,6 +351,10 @@ PRIVATE_RPC_FUNCTIONS = [
     "lupineDeviceOpen",
     "lupineDeviceClose",
     "lupineDeviceIoctl",
+    "lupineRelayOpen",
+    "lupineRelayCopy",
+    "lupineRelayAbandon",
+    "lupineRelayClose",
 ]
 
 REGISTRY_CPP_TEMPLATE = Template(
@@ -1907,7 +1911,15 @@ def main():
             if name in server_bindings and server_bindings[name] != binding:
                 raise RuntimeError(f"Conflicting @disabled for {name}")
             server_bindings[name] = binding
-    for name in ("lupineDeviceOpen", "lupineDeviceClose", "lupineDeviceIoctl"):
+    for name in (
+        "lupineDeviceOpen",
+        "lupineDeviceClose",
+        "lupineDeviceIoctl",
+        "lupineRelayOpen",
+        "lupineRelayCopy",
+        "lupineRelayAbandon",
+        "lupineRelayClose",
+    ):
         server_bindings[name] = ServerBinding(name, "CUDA", f"handle_{name}", "defined(__linux__)")
     functions = [
         function

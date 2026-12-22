@@ -1912,6 +1912,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
   lupine_invalidate_primary_ctx_state(dev);
   lupine_invalidate_current_context_cache();
   lupine_forget_context_local_storage(context);
+  lupine_drop_relays(lupine_route_remote_conn(route), context);
   CUresult result = lupine_remote_primary_ctx_release(
       lupine_route_remote_conn(route), remote_dev);
   // After the server teardown: a batch requested before it is discarded too.
@@ -1942,6 +1943,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
   }
   conn_t *conn = lupine_route_remote_conn(route);
   std::lock_guard<std::mutex> lock(lupine_primary_ctx_retain_mutex());
+  lupine_drop_relays(conn, nullptr);
   if (lupine_prepare_rpc(conn) < 0 ||
       rpc_write_start_request(conn, RPC_cuDevicePrimaryCtxReset_v2) < 0 ||
       rpc_write(conn, &remote_dev, sizeof(remote_dev)) < 0 ||
@@ -3095,6 +3097,7 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     if (found) {
       *phStream = pooled;
       lupine_note_stream_owner_route(pooled, route);
+      lupine_note_stream_context(pooled);
       lupine_note_stream_blocking(pooled,
                                   (flags & CU_STREAM_NON_BLOCKING) == 0);
       return CUDA_SUCCESS;
@@ -3115,6 +3118,7 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   if (return_value == CUDA_SUCCESS && phStream != nullptr) {
     lupine_note_stream_owner_route(*phStream, route);
+    lupine_note_stream_context(*phStream);
     lupine_note_stream_blocking(*phStream,
                                 (flags & CU_STREAM_NON_BLOCKING) == 0);
   }
@@ -7582,6 +7586,7 @@ void *rpc_client_dispatch_thread(void *arg) {
   }
 close_connection:
   rpc_close(conn);
+  lupine_abandon_relays(conn);
   lupine_client_transport_shutdown_bulk(conn);
   // The receiver's reads fail with the transport; the connection is not torn
   // down until this thread is joined.

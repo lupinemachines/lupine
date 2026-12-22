@@ -288,6 +288,12 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   // The push lane waits for deliveries, not for the transport.
   lupine_dtoh_wake(&conn);
+#ifdef __linux__
+  // A lane may be queueing work behind a copy that will not finish.
+  if (!bulk) {
+    lupine_abandon_relays();
+  }
+#endif
 #endif
   for (auto &entry : lanes) {
     auto &lane = entry.second;
@@ -349,6 +355,7 @@ static int lupine_client_handler_exit() {
 
 int client_handler(lupine_socket_t connfd) {
   std::string shared_host;
+  bool relays = false;
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   // A checkpoint would not capture pages the client maps too.
   if (!lupine_server_checkpoint_provider_loaded()) {
@@ -356,6 +363,9 @@ int client_handler(lupine_socket_t connfd) {
                       ? lupine_shared_host_adopt(lupine_shared_listener,
                                                  lupine_bulk_tunnel)
                       : lupine_shared_host_listen(lupine_child_bulk_token);
+#ifdef __linux__
+    relays = true;
+#endif
   }
 #endif
   const rpc_http2_server_metadata metadata = {
@@ -368,6 +378,7 @@ int client_handler(lupine_socket_t connfd) {
                                       : lupine_child_bulk_token.c_str(),
       shared_host.empty() ? nullptr : shared_host.c_str(),
       lupine_bulk_tunnel.empty() ? nullptr : lupine_bulk_tunnel.c_str(),
+      relays,
   };
 
   // Identify the protocol before any RPC state exists: HTTP/2 preface means

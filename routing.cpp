@@ -31,7 +31,7 @@ struct lupine_device_entry {
 struct lupine_owner_record {
   int route_id = -2;
   bool is_green_context = false;
-  CUcontext pointer_context = nullptr;
+  CUcontext context = nullptr;
 };
 
 static std::mutex &lupine_routing_mutex() {
@@ -401,7 +401,7 @@ lupine_note_deviceptr_allocation_owner_locked(CUdeviceptr ptr, size_t size,
   if (size == 0) {
     auto &owner = lupine_owners<CUdeviceptr>()[ptr];
     owner.route_id = route_id;
-    owner.pointer_context = context;
+    owner.context = context;
   } else {
     lupine_owners<CUdeviceptr>().erase(ptr);
   }
@@ -419,7 +419,7 @@ static void lupine_note_owner_route(Handle handle, lupine_route route) {
   auto &owner = lupine_owners<Handle>()[handle];
   owner.route_id = route_id;
   if constexpr (std::is_same_v<Handle, CUdeviceptr>) {
-    owner.pointer_context = lupine_current_context_hint();
+    owner.context = lupine_current_context_hint();
   }
 }
 
@@ -592,6 +592,7 @@ struct lupine_thread_stream {
   std::vector<conn_t *> conns; // connections this thread's stream was used on
   lupine_thread_stream() { lupine_set_stream_blocking(key(), true); }
   ~lupine_thread_stream() {
+    lupine_idle_relays(key());
     lupine_retire_blocking_stream(key(), conns.data(), conns.size());
   }
   // Unique per thread: a later thread can reuse this one's TLS address while
@@ -826,6 +827,16 @@ extern "C" bool lupine_deviceptr_is_tracked(CUdeviceptr ptr) {
   return lupine_lookup_deviceptr_route_locked(ptr, nullptr);
 }
 
+// Whether one allocation covers the range.
+extern "C" bool lupine_deviceptr_range_is_tracked(CUdeviceptr ptr,
+                                                  size_t bytes) {
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  const auto *allocation = lupine_deviceptr_allocation_cache_lookup(ptr);
+  return allocation != nullptr && bytes != 0 &&
+         ptr <= UINT64_MAX - (bytes - 1) &&
+         allocation == lupine_deviceptr_allocation_cache_lookup(ptr + bytes - 1);
+}
+
 extern "C" bool
 lupine_deviceptr_is_direct_in_current_context(CUdeviceptr ptr,
                                               lupine_route route) {
@@ -887,11 +898,23 @@ extern "C" CUcontext lupine_context_for_deviceptr(CUdeviceptr ptr) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   auto owner = lupine_owners<CUdeviceptr>().find(ptr);
   if (owner != lupine_owners<CUdeviceptr>().end() &&
-      owner->second.pointer_context != nullptr) {
-    return owner->second.pointer_context;
+      owner->second.context != nullptr) {
+    return owner->second.context;
   }
   const auto *allocation = lupine_deviceptr_allocation_cache_lookup(ptr);
   return allocation != nullptr ? allocation->context : nullptr;
+}
+
+extern "C" void lupine_note_stream_context(CUstream stream) {
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  lupine_owners<CUstream>()[stream].context = lupine_current_context_hint();
+}
+
+extern "C" CUcontext lupine_context_for_stream(CUstream stream) {
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto owner = lupine_owners<CUstream>().find(stream);
+  return owner != lupine_owners<CUstream>().end() ? owner->second.context
+                                                  : nullptr;
 }
 
 CUresult lupine_set_current_context_on_route(lupine_route route,
