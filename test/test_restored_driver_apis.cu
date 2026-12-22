@@ -66,6 +66,17 @@ int main() {
     return 1;
   }
 
+  // The legacy ABI writes two 32-bit outputs. A missing legacy function is
+  // safe, but handing its callers the 64-bit wrapper would overwrite memory.
+  const char *mapped = "cuGraphicsResourceGetMappedPointer";
+  void *modern = nullptr, *legacy = nullptr;
+  CHECK_DRIVER(cuGetProcAddress(mapped, &modern, 3020, 0));
+  if (!modern || (cuGetProcAddress(mapped, &legacy, 3000, 0) == CUDA_SUCCESS &&
+                  legacy == modern)) {
+    fprintf(stderr, "%s: unsafe ABI resolution\n", mapped);
+    return 1;
+  }
+
   using AtoHAsync = CUresult (*)(void *, CUarray, size_t, size_t, CUstream);
   using HandleForRange = CUresult (*)(void *, CUdeviceptr, size_t,
                                       CUmemRangeHandleType, unsigned long long);

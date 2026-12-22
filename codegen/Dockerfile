@@ -18,7 +18,7 @@ FROM ghcr.io/astral-sh/uv:0.9.18-python3.12-bookworm-slim@sha256:0b074d1ae15f5c3
 ARG DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends g++ \
+    && apt-get install -y --no-install-recommends g++ libgl-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=cuda-sdk /usr/local/cuda/include/ /usr/local/cuda/include/

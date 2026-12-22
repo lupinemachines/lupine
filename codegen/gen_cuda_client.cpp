@@ -18,6 +18,7 @@
 #include "cuda_client_memcpy.h"
 #include "device_stdout.h"
 #include "events.h"
+#include "graphics/client.h"
 #include "rpc.h"
 
 extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot,
@@ -84,6 +85,27 @@ extern "C" CUresult CUDAAPI cuGraphInstantiate_v2(CUgraphExec *phGraphExec,
 extern "C" CUresult CUDAAPI cuGraphExecUpdate(
     CUgraphExec hGraphExec, CUgraph hGraph, CUgraphNode *hErrorNode_out,
     CUgraphExecUpdateResult *updateResult_out);
+
+#ifdef cuGraphicsGLRegisterBuffer
+#undef cuGraphicsGLRegisterBuffer
+#endif
+extern "C" CUresult CUDAAPI cuGraphicsGLRegisterBuffer(
+    CUgraphicsResource *pCudaResource, unsigned int buffer, unsigned int Flags);
+
+#ifdef cuGraphicsGLRegisterImage
+#undef cuGraphicsGLRegisterImage
+#endif
+extern "C" CUresult CUDAAPI
+cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource, unsigned int image,
+                          unsigned int target, unsigned int Flags);
+
+#ifdef cuGLGetDevices_v2
+#undef cuGLGetDevices_v2
+#endif
+extern "C" CUresult CUDAAPI cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
+                                              CUdevice *pCudaDevices,
+                                              unsigned int cudaDeviceCount,
+                                              unsigned int deviceList);
 
 CUresult cuDriverGetVersion(int *driverVersion) {
   lupine_route route = lupine_route_for_default();
@@ -9075,19 +9097,10 @@ CUresult cuDeviceGetP2PAttribute(int *value, CUdevice_P2PAttribute attrib,
 
 CUresult cuGraphicsUnregisterResource(CUgraphicsResource resource) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsUnregisterResource"), resource);
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request(conn, RPC_cuGraphicsUnregisterResource) < 0 ||
-      rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::UnregisterResource(resource);
 }
 
 CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
@@ -9095,105 +9108,43 @@ CUresult cuGraphicsSubResourceGetMappedArray(CUarray *pArray,
                                              unsigned int arrayIndex,
                                              unsigned int mipLevel) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsSubResourceGetMappedArray"), pArray,
         resource, arrayIndex, mipLevel);
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint8_t pArray_present = pArray != nullptr;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request_on(conn, RPC_cuGraphicsSubResourceGetMappedArray,
-                                 RPC_SCOPE_NONE) < 0 ||
-      rpc_write(conn, &pArray_present, sizeof(uint8_t)) < 0 ||
-      (pArray_present && rpc_write(conn, pArray, sizeof(CUarray)) < 0) ||
-      rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
-      rpc_write(conn, &arrayIndex, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, &mipLevel, sizeof(unsigned int)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      (pArray_present && rpc_read(conn, pArray, sizeof(CUarray)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::MappedArray(resource, pArray, arrayIndex, mipLevel);
 }
 
 CUresult
 cuGraphicsResourceGetMappedMipmappedArray(CUmipmappedArray *pMipmappedArray,
                                           CUgraphicsResource resource) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedMipmappedArray"),
         pMipmappedArray, resource);
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint8_t pMipmappedArray_present = pMipmappedArray != nullptr;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request_on(conn,
-                                 RPC_cuGraphicsResourceGetMappedMipmappedArray,
-                                 RPC_SCOPE_NONE) < 0 ||
-      rpc_write(conn, &pMipmappedArray_present, sizeof(uint8_t)) < 0 ||
-      (pMipmappedArray_present &&
-       rpc_write(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
-      rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      (pMipmappedArray_present &&
-       rpc_read(conn, pMipmappedArray, sizeof(CUmipmappedArray)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::MappedMipmappedArray(resource, pMipmappedArray);
 }
 
 CUresult cuGraphicsResourceGetMappedPointer_v2(CUdeviceptr *pDevPtr,
                                                size_t *pSize,
                                                CUgraphicsResource resource) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceGetMappedPointer_v2"),
         pDevPtr, pSize, resource);
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint8_t pDevPtr_present = pDevPtr != nullptr;
-  uint8_t pSize_present = pSize != nullptr;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request_on(conn,
-                                 RPC_cuGraphicsResourceGetMappedPointer_v2,
-                                 RPC_SCOPE_NONE) < 0 ||
-      rpc_write(conn, &pDevPtr_present, sizeof(uint8_t)) < 0 ||
-      (pDevPtr_present && rpc_write(conn, pDevPtr, sizeof(CUdeviceptr)) < 0) ||
-      rpc_write(conn, &pSize_present, sizeof(uint8_t)) < 0 ||
-      (pSize_present && rpc_write(conn, pSize, sizeof(size_t)) < 0) ||
-      rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      (pDevPtr_present && rpc_read(conn, pDevPtr, sizeof(CUdeviceptr)) < 0) ||
-      (pSize_present && rpc_read(conn, pSize, sizeof(size_t)) < 0) ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::MappedPointer(resource, pDevPtr, pSize);
 }
 
 CUresult cuGraphicsResourceSetMapFlags_v2(CUgraphicsResource resource,
                                           unsigned int flags) {
   lupine_route route = lupine_route_for_default();
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsResourceSetMapFlags_v2"), resource,
         flags);
-  conn_t *conn = lupine_route_remote_conn(route);
-  if (lupine_prepare_rpc(conn) < 0 ||
-      rpc_write_start_request_on(conn, RPC_cuGraphicsResourceSetMapFlags_v2,
-                                 RPC_SCOPE_NONE) < 0 ||
-      rpc_write(conn, &resource, sizeof(CUgraphicsResource)) < 0 ||
-      rpc_write(conn, &flags, sizeof(unsigned int)) < 0 ||
-      rpc_write_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return_value = CUDA_SUCCESS;
-  return return_value;
+  return graphics::SetMapFlags(resource, flags);
 }
 
 CUresult cuGraphicsMapResources(unsigned int count,
@@ -9201,26 +9152,11 @@ CUresult cuGraphicsMapResources(unsigned int count,
                                 CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsMapResources"), count, resources,
         hStream);
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint8_t resources_null = resources == nullptr ? 1 : 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuGraphicsMapResources, hStream) <
-          0 ||
-      rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, &resources_null, sizeof(uint8_t)) < 0 ||
-      (!resources_null && count * sizeof(CUgraphicsResource) != 0 &&
-       rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0) ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::TransferResources(count, resources, hStream, true);
 }
 
 CUresult cuGraphicsUnmapResources(unsigned int count,
@@ -9228,26 +9164,11 @@ CUresult cuGraphicsUnmapResources(unsigned int count,
                                   CUstream hStream) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
-  CUresult return_value;
   if (lupine_route_is_local(route))
     return lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuGraphicsUnmapResources"), count, resources,
         hStream);
-  conn_t *conn = lupine_route_remote_conn(route);
-  uint8_t resources_null = resources == nullptr ? 1 : 0;
-  if (lupine_prepare_rpc(conn) < 0 ||
-      lupine_rpc_start_on_stream(conn, RPC_cuGraphicsUnmapResources, hStream) <
-          0 ||
-      rpc_write(conn, &count, sizeof(unsigned int)) < 0 ||
-      rpc_write(conn, &resources_null, sizeof(uint8_t)) < 0 ||
-      (!resources_null && count * sizeof(CUgraphicsResource) != 0 &&
-       rpc_write(conn, resources, count * sizeof(CUgraphicsResource)) < 0) ||
-      rpc_write(conn, &hStream, sizeof(CUstream)) < 0 ||
-      rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
-      rpc_read_end(conn) < 0)
-    return CUDA_ERROR_DEVICE_UNAVAILABLE;
-  return return_value;
+  return graphics::TransferResources(count, resources, hStream, false);
 }
 
 #if CUDA_VERSION >= 12010
@@ -10064,6 +9985,39 @@ CUresult cuGraphExecUpdate(CUgraphExec hGraphExec, CUgraph hGraph,
   return return_value;
 }
 
+CUresult cuGraphicsGLRegisterBuffer(CUgraphicsResource *pCudaResource,
+                                    unsigned int buffer, unsigned int Flags) {
+  lupine_route route = lupine_route_for_default();
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphicsGLRegisterBuffer"), pCudaResource,
+        buffer, Flags);
+  return graphics::Register(pCudaResource, buffer, std::nullopt, Flags);
+}
+
+CUresult cuGraphicsGLRegisterImage(CUgraphicsResource *pCudaResource,
+                                   unsigned int image, unsigned int target,
+                                   unsigned int Flags) {
+  lupine_route route = lupine_route_for_default();
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGraphicsGLRegisterImage"), pCudaResource,
+        image, target, Flags);
+  return graphics::Register(pCudaResource, image, target, Flags);
+}
+
+CUresult cuGLGetDevices_v2(unsigned int *pCudaDeviceCount,
+                           CUdevice *pCudaDevices, unsigned int cudaDeviceCount,
+                           unsigned int deviceList) {
+  lupine_route route = lupine_route_for_default();
+  if (lupine_route_is_local(route))
+    return lupine_call_real_cuda_fn(
+        LUPINE_REAL_CUDA_SYMBOL("cuGLGetDevices_v2"), pCudaDeviceCount,
+        pCudaDevices, cudaDeviceCount, deviceList);
+  return graphics::GetDevices(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
+                              deviceList);
+}
+
 #ifdef cuDeviceTotalMem
 #undef cuDeviceTotalMem
 #endif
@@ -10835,6 +10789,25 @@ extern "C" CUresult cuLaunchHostFunc_ptsz(CUstream hStream, CUhostFn fn,
   return cuLaunchHostFunc(hStream, fn, userData);
 }
 
+#ifdef cuGLGetDevices
+#undef cuGLGetDevices
+#endif
+extern "C" CUresult cuGLGetDevices(unsigned int *pCudaDeviceCount,
+                                   CUdevice *pCudaDevices,
+                                   unsigned int cudaDeviceCount,
+                                   unsigned int deviceList) {
+  return cuGLGetDevices_v2(pCudaDeviceCount, pCudaDevices, cudaDeviceCount,
+                           deviceList);
+}
+
+#ifdef cuGraphicsResourceSetMapFlags
+#undef cuGraphicsResourceSetMapFlags
+#endif
+extern "C" CUresult cuGraphicsResourceSetMapFlags(CUgraphicsResource resource,
+                                                  unsigned int flags) {
+  return cuGraphicsResourceSetMapFlags_v2(resource, flags);
+}
+
 #ifdef cuGraphicsMapResources_ptsz
 #undef cuGraphicsMapResources_ptsz
 #endif
@@ -11109,6 +11082,8 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuFuncSetCacheConfig", (void *)cuFuncSetCacheConfig},
     {"cuFuncSetSharedMemConfig", (void *)cuFuncSetSharedMemConfig},
     {"cuFuncSetSharedSize", (void *)cuFuncSetSharedSize},
+    {"cuGLGetDevices", (void *)cuGLGetDevices_v2},
+    {"cuGLGetDevices_v2", (void *)cuGLGetDevices_v2},
     {"cuGetErrorName", (void *)cuGetErrorName},
     {"cuGetErrorString", (void *)cuGetErrorString},
     {"cuGraphAddBatchMemOpNode", (void *)cuGraphAddBatchMemOpNode},
@@ -11245,12 +11220,15 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphRetainUserObject", (void *)cuGraphRetainUserObject},
     {"cuGraphUpload", (void *)cuGraphUpload},
     {"cuGraphUpload_ptsz", (void *)cuGraphUpload},
+    {"cuGraphicsGLRegisterBuffer", (void *)cuGraphicsGLRegisterBuffer},
+    {"cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage},
     {"cuGraphicsMapResources", (void *)cuGraphicsMapResources},
     {"cuGraphicsMapResources_ptsz", (void *)cuGraphicsMapResources},
     {"cuGraphicsResourceGetMappedMipmappedArray",
      (void *)cuGraphicsResourceGetMappedMipmappedArray},
     {"cuGraphicsResourceGetMappedPointer_v2",
      (void *)cuGraphicsResourceGetMappedPointer_v2},
+    {"cuGraphicsResourceSetMapFlags", (void *)cuGraphicsResourceSetMapFlags_v2},
     {"cuGraphicsResourceSetMapFlags_v2",
      (void *)cuGraphicsResourceSetMapFlags_v2},
     {"cuGraphicsSubResourceGetMappedArray",

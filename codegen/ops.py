@@ -1138,6 +1138,7 @@ class ClientCallTemplate:
     return_type: str
     before_call: str
     after_call: str
+    remote_body: Optional[str] = None
 
 
 @dataclass
@@ -1167,6 +1168,10 @@ class FunctionAnnotationMetadata:
     client_call_template: Optional[ClientCallTemplate] = None
     # @clearfields: members holding host addresses, cleared on both sides.
     clear_fields: list[tuple[str, tuple[str, ...]]] = field(default_factory=list)
+
+    @property
+    def remote_body(self) -> Optional[str]:
+        return self.client_call_template.remote_body if self.client_call_template else None
 
 
 def status_only(function, metadata: FunctionAnnotationMetadata,

@@ -81,11 +81,13 @@ if [[ "${CUDA_PYTHON_SETUP_ONLY:-0}" == "1" || ( "${LIST_TESTS:-0}" != "1" && "$
   case "$major" in
     11) package=cuda-python; spec="cuda-python==11.8.*" ;;
     12) package=cuda-bindings; spec="cuda-bindings==12.*" ;;
-    13) package=cuda-bindings; spec="cuda-bindings==13.*" ;;
+    # 13.5 split the test tree by major and skips GL registration on Mesa.
+    # Keep the examples and exercise interop on the headless remote client.
+    13) package=cuda-bindings; spec="cuda-bindings==13.4.4" ;;
     *) echo "cannot map CUDA toolkit major '$major' to a cuda-python release" >&2; exit 1 ;;
   esac
 
-  "$PYTHON_BIN" -m pip install --quiet "$spec" numpy pytest pytest-benchmark
+  "$PYTHON_BIN" -m pip install --quiet "$spec" numpy pytest pytest-benchmark "pyglet>=2.1,<3"
   installed="$("$PYTHON_BIN" -c "from importlib.metadata import version; print(version('$package'))")"
   if [[ -z "$CUDA_PYTHON_REF" ]]; then
     CUDA_PYTHON_REF="v$installed"

@@ -17,6 +17,7 @@ import re
 import subprocess
 import textwrap
 import zlib
+import gl
 from client_templates import collect_client_call_templates
 from emit import (
     REQUEST_ORDER,
@@ -56,9 +57,8 @@ from ops import (
     SynchronizeAnnotation,
 )
 
-# CUDA headers omit some legacy ABI entry points from their public declarations.
-# Keep the small set that still needs RPC wrappers explicit here.
-LEGACY_ABI_FUNCTIONS = {
+# Legacy ABIs hidden by cuda.h macros and APIs declared in separate headers.
+ANNOTATION_DECLARED_FUNCTIONS = gl.CUDA_DECLARATIONS | {
     "cuGraphExecUpdate",
     "cuGraphInstantiate_v2",
     "cuMemAdvise",
@@ -201,8 +201,7 @@ MANUAL_REMAPPINGS = [
     ("cuLaunchKernel_ptsz", "cuLaunchKernel"),
     ("cuLaunchKernelEx_ptsz", "cuLaunchKernelEx"),
     ("cuLaunchHostFunc_ptsz", "cuLaunchHostFunc"),
-    ("cuGraphicsMapResources_ptsz", "cuGraphicsMapResources"),
-    ("cuGraphicsUnmapResources_ptsz", "cuGraphicsUnmapResources"),
+    *gl.CUDA_ALIASES,
     ("cuSignalExternalSemaphoresAsync_ptsz", "cuSignalExternalSemaphoresAsync"),
     ("cuWaitExternalSemaphoresAsync_ptsz", "cuWaitExternalSemaphoresAsync"),
     ("cuGraphInstantiateWithParams_ptsz", "cuGraphInstantiateWithParams"),
@@ -1376,6 +1375,12 @@ def attach_client_call_template(
             f"{name}: client call template returns "
             f"{template.return_type}, but the API returns {return_type}"
         )
+    if template.remote_body is not None:
+        if metadata.operations or metadata.disabled_server or metadata.routing_kind == "ALL":
+            raise RuntimeError(
+                f"{name}: expected LUPINE_GENERATED_CALL() for an RPC or ALL routing"
+            )
+        metadata.disabled_server = True
     metadata.client_call_template = template
 
 
@@ -1410,13 +1415,18 @@ def write_rpc_ids(
                 line = f"#define {macro_name}".ljust(79) + f"\\\n  {value}"
             f.write(line + "\n")
 
+        no_rpc = {
+            function.name.format()
+            for function, _, _, metadata in functions_with_annotations
+            if metadata.remote_body is not None
+        }
         for function, _, _, _ in functions_with_annotations:
             name = function.name.format()
-            if name in PRIVATE_RPC_FUNCTIONS:
+            if name in PRIVATE_RPC_FUNCTIONS or name in no_rpc:
                 continue
             write_rpc_define(f"RPC_{name}", name)
         for name in annotated_names:
-            if name in PRIVATE_RPC_FUNCTIONS:
+            if name in PRIVATE_RPC_FUNCTIONS or name in no_rpc:
                 continue
             write_rpc_define(f"RPC_{name}", name)
         for name in NVML_RPC_FUNCTIONS:
@@ -1453,6 +1463,7 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             '#include "gen_rpc_ids.h"\n\n'
             '#include "client_routing.h"\n'
             '#include "cuda_client.h"\n'
+            '#include "graphics/client.h"\n'
             '#include "cuda_client_memcpy.h"\n'
             '#include "device_stdout.h"\n'
             '#include "events.h"\n'
@@ -1577,7 +1588,8 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
                 f.write(
                     textwrap.indent(metadata.client_call_template.before_call, "    ")
                 )
-            f.write(f"    {function.return_type.format()} return_value;\n")
+            if metadata.remote_body is None:
+                f.write(f"    {function.return_type.format()} return_value;\n")
             call_args = ", ".join(
                 param.name for param in function.parameters if param.name
             )
@@ -1594,6 +1606,12 @@ def write_cuda_client(functions_with_annotations, legacy_abi_functions):
             else:
                 f.write("    if (lupine_route_is_local(route))\n")
                 f.write(f"        return {local_call};\n")
+            if metadata.remote_body is not None:
+                f.write(textwrap.indent(metadata.remote_body, "    "))
+                f.write("}\n\n")
+                if metadata.guard is not None:
+                    f.write("#endif\n\n")
+                continue
             f.write("    conn_t *conn = lupine_route_remote_conn(route);\n")
 
             for operation in operations:
@@ -1725,7 +1743,9 @@ def write_cuda_server(
             '#include "device_stdout.h"\n'
             '#include "rpc.h"\n\n'
         )
-        for function, _, _, _ in legacy_abi_functions:
+        for function, _, _, metadata in legacy_abi_functions:
+            if metadata.remote_body is not None:
+                continue
             name = function.name.format()
             f.write(f"#ifdef {name}\n#undef {name}\n#endif\n")
             params = ", ".join(format_function_params(function))
@@ -1934,13 +1954,11 @@ def main():
             (function, annotation, metadata.operations, metadata)
         )
 
-    # Generate explicitly listed legacy ABI entry points that cuda.h hides
-    # behind macros. A legacy entry point may still use @disabled server when
-    # its server handler needs lifecycle management beyond ordinary marshalling.
+    # These entry points take their signatures from the annotations.
     legacy_abi_functions = []
     for annotation in cuda_annotations.namespace.functions:
         name = annotation.name.format()
-        if name not in LEGACY_ABI_FUNCTIONS or name in seen:
+        if name not in ANNOTATION_DECLARED_FUNCTIONS or name in seen:
             continue
         try:
             metadata = parse_annotation(
@@ -1953,7 +1971,7 @@ def main():
         attach_client_call_template(annotation, metadata, client_call_templates)
         if metadata.disabled_client:
             raise RuntimeError(
-                f"{name}: legacy ABI function cannot disable the client"
+                f"{name}: annotation-only function cannot disable the client"
             )
         legacy_abi_functions.append(
             (annotation, annotation, metadata.operations, metadata)
@@ -1978,11 +1996,11 @@ def main():
         function.name.format() for function, _, _, _ in legacy_abi_functions
     }
     missing_legacy_abi_functions = (
-        LEGACY_ABI_FUNCTIONS - found_legacy_abi_functions
+        ANNOTATION_DECLARED_FUNCTIONS - found_legacy_abi_functions
     )
     if missing_legacy_abi_functions:
         raise RuntimeError(
-            "Legacy ABI annotations not found: "
+            "Missing annotation declarations: "
             + ", ".join(sorted(missing_legacy_abi_functions))
         )
 
@@ -2026,6 +2044,7 @@ def main():
     for backend, target, functions, remappings in forwarding_backends:
         write_forwarding_backend(backend, target, functions, remappings)
 
+    gl.write_bindings(find_header_file(gl.HEADER))
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 
     write_cuda_server(
@@ -2102,6 +2121,7 @@ def main():
             "clang-format",
             "-i",
             "gen_cuda_client.cpp",
+            *gl.OUTPUTS,
             "gen_nvml_client.inc",
             "gen_nvml_server.h",
             "gen_nvml_server.inc",

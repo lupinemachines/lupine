@@ -7747,6 +7747,14 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
     return finish(reinterpret_cast<void *>(&cuCtxSynchronize_v2));
   }
 #endif
+  // Before CUDA 3.2 both output slots were 32-bit. Never hand a legacy
+  // caller the modern wrapper, which writes CUdeviceptr and size_t.
+  if (match("cuGraphicsResourceGetMappedPointer")) {
+    return finish(
+        cudaVersion >= 3020
+            ? get_function_pointer("cuGraphicsResourceGetMappedPointer_v2")
+            : nullptr);
+  }
   if (cudaVersion < 12000 && match("cuGraphInstantiate")) {
     return finish(get_function_pointer("cuGraphInstantiate_v2"));
   }

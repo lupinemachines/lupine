@@ -35,6 +35,11 @@ def collect_client_call_templates(
     templates = {}
     for name, return_type in definition_return_types.items():
         body = _definition_body(source, path, name, return_type)
+        if return_type == "CUresult" and GENERATED_CALL_MARKER not in body and body.strip():
+            templates[name] = ClientCallTemplate(
+                return_type, "", "", remote_body=_template_section(body)
+            )
+            continue
         marker = f"  {return_type} return_value = {GENERATED_CALL_MARKER}();"
         if body.count(marker) != 1:
             raise RuntimeError(

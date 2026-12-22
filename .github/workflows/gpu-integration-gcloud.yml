@@ -472,8 +472,11 @@ jobs:
                 freeglut3-dev \
                 git \
                 gzip \
+                libegl1 \
+                libegl-mesa0 \
                 libfreeimage-dev \
                 libgl-dev \
+                libgl1-mesa-dri \
                 libglu1-mesa-dev \
                 libnghttp2-dev \
                 libx11-dev \
