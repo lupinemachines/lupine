@@ -592,6 +592,7 @@ struct lupine_thread_stream {
   std::vector<conn_t *> conns; // connections this thread's stream was used on
   lupine_thread_stream() { lupine_set_stream_blocking(key(), true); }
   ~lupine_thread_stream() {
+    lupine_idle_relays(key());
     lupine_retire_blocking_stream(key(), conns.data(), conns.size());
   }
   // Unique per thread: a later thread can reuse this one's TLS address while

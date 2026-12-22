@@ -5276,8 +5276,8 @@ struct lupine_relay {
   };
   half source;
   half destination;
-  // The caller's stream it serves, null for synchronous copies.
-  CUstream stream = nullptr;
+  // The scope of the caller's stream it serves, 0 for synchronous copies.
+  uintptr_t stream = 0;
   // The stream is gone, so another can have the ring.
   bool idle = false;
 
@@ -5356,6 +5356,15 @@ extern "C" void lupine_drop_relays(conn_t *conn, CUcontext context) {
   state.relays.erase(kept, state.relays.end());
 }
 
+// Lets other streams have the relays of one that is gone.
+extern "C" void lupine_idle_relays(uintptr_t stream) {
+  auto &state = lupine_relays();
+  std::lock_guard<std::mutex> lock(state.mutex);
+  for (lupine_relay &relay : state.relays) {
+    relay.idle |= relay.stream == stream;
+  }
+}
+
 extern "C" void lupine_shared_staging_forget_conn(conn_t *conn) {
   std::atomic_store(&conn->shared_staging,
                     std::shared_ptr<lupine_shared_staging>{});
@@ -5369,13 +5378,7 @@ extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
       stream == CU_STREAM_PER_THREAD) {
     return;
   }
-  {
-    auto &state = lupine_relays();
-    std::lock_guard<std::mutex> lock(state.mutex);
-    for (lupine_relay &relay : state.relays) {
-      relay.idle |= relay.stream == stream;
-    }
-  }
+  lupine_idle_relays(reinterpret_cast<uintptr_t>(stream));
   auto staging = std::atomic_load(&conn->shared_staging);
   if (!staging) {
     return;
@@ -6451,7 +6454,7 @@ static bool lupine_relay_dtod(CUdeviceptr dst, CUdeviceptr src, size_t bytes,
     source_leads = on_source;
     src_stream = on_source ? stream : nullptr;
     dst_stream = on_source ? nullptr : stream;
-    wanted.stream = stream;
+    wanted.stream = lupine_stream_scope(stream);
   }
 
   conn_t *source = wanted.source.conn;
