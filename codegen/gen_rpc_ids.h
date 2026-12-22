@@ -848,4 +848,5 @@
 #define LUPINE_RPC_lupineDeviceIoctl 1717277260
 #define LUPINE_RPC_lupineRelayOpen 509748902
 #define LUPINE_RPC_lupineRelayCopy 2007506560
+#define LUPINE_RPC_lupineRelayAbandon 784751944
 #define LUPINE_RPC_lupineRelayClose 2109076045

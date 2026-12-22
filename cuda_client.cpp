@@ -7586,6 +7586,7 @@ void *rpc_client_dispatch_thread(void *arg) {
   }
 close_connection:
   rpc_close(conn);
+  lupine_abandon_relays(conn);
   lupine_client_transport_shutdown_bulk(conn);
   // The receiver's reads fail with the transport; the connection is not torn
   // down until this thread is joined.

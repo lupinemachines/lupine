@@ -213,6 +213,7 @@ struct h2_transport {
   std::string server_version;
   std::string server_bulk_token;
   std::string server_shared_host;
+  bool server_relays = false;
   std::string workload_id;
   std::string peer_va_base;
   std::string peer_va_size;
@@ -626,6 +627,8 @@ int h2_submit_server_response(h2_transport *transport, int32_t stream_id,
   if (!transport->server_shared_host.empty()) {
     headers[count++] =
         h2_nv(kLupineSharedHostHeader, transport->server_shared_host.c_str());
+  }
+  if (transport->server_relays) {
     headers[count++] = h2_nv(kLupineRelaysHeader, "1");
   }
   // State the window on every response, probe included: the client has to know
@@ -1560,6 +1563,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   if (metadata != nullptr && metadata->shared_host != nullptr) {
     transport->server_shared_host = metadata->shared_host;
   }
+  transport->server_relays = metadata != nullptr && metadata->relays;
 
   auto fail = [transport] {
     nghttp2_session_del(transport->session);

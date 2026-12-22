@@ -354,6 +354,7 @@ PRIVATE_RPC_FUNCTIONS = [
     "lupineDeviceIoctl",
     "lupineRelayOpen",
     "lupineRelayCopy",
+    "lupineRelayAbandon",
     "lupineRelayClose",
 ]
 
@@ -1896,6 +1897,7 @@ def main():
         "lupineDeviceIoctl",
         "lupineRelayOpen",
         "lupineRelayCopy",
+        "lupineRelayAbandon",
         "lupineRelayClose",
     ):
         server_bindings[name] = ServerBinding(name, "CUDA", f"handle_{name}", "defined(__linux__)")

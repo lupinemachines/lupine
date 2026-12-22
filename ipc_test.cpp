@@ -630,28 +630,11 @@ bool test_shared_listener() {
       lupine_shared_host_active())
     return false;
   int channel = lupine_shared_host_connect(name.c_str(), token.c_str(), dir);
-  lupine_shared_host_publish(123, 3, memfd_with_content("abc"));
-  int joined = -1, offered = -1;
-  std::string token_for_one = lupine_shared_host_offer(
-      memfd_with_content("ring"), [&](int fd) { joined = fd; });
-  // A server takes one offer, once, and may not name just any socket.
-  int peer = lupine_shared_host_connect(name.c_str(), token_for_one.c_str(),
-                                        dir, &offered);
-  int again =
-      lupine_shared_host_connect(name.c_str(), token_for_one.c_str(), dir);
   unlink(path.c_str());
   rmdir(dir);
   if (channel < 0 || !lupine_shared_host_active())
     return false;
-  int unused = -1;
-  bool relayed =
-      peer >= 0 && joined >= 0 && offered >= 0 && again < 0 &&
-      fd_has_content(offered, "ring") &&
-      lupine_shared_host_join("other-socket", token.c_str(), &unused) < 0;
-  for (int fd : {peer, joined, offered}) {
-    if (fd >= 0)
-      close(fd);
-  }
+  lupine_shared_host_publish(123, 3, memfd_with_content("abc"));
   int fd = lupine_shared_host_fetch(channel, 123, 3);
   lupine_shared_host_forget(123);
   close(channel);
@@ -660,7 +643,7 @@ bool test_shared_listener() {
       fd >= 0 && pread(fd, data, 3, 0) == 3 && memcmp(data, "abc", 3) == 0;
   if (fd >= 0)
     close(fd);
-  return ok && relayed;
+  return ok;
 }
 
 } // namespace

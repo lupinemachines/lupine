@@ -18,6 +18,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <random>
 #include <system_error>
 #include <thread>
 #ifndef _WIN32
@@ -43,7 +44,7 @@
 #include "dma_evict.h"
 #include "events.h"
 #include "managed_advice.h"
-#include "shared_host.h"
+#include "relay.h"
 
 // Defined with the capture wrappers in cuda_client.cpp; nonzero only while this
 // client holds a stream capture open, where a pageable copy stays a graph node.
@@ -5291,6 +5292,9 @@ struct lupine_relay_state {
   // copies it shares with others in one order: streams share hardware queues,
   // where two GPUs could otherwise each hold up what the other waits for.
   std::mutex mutex;
+  // Held to change the list as well, and alone to read it for a server that
+  // is gone, which `mutex` may be held waiting for.
+  std::mutex list_mutex;
   std::vector<lupine_relay> relays;
   // Servers that could not share memory.
   std::vector<std::pair<conn_t *, conn_t *>> refused;
@@ -5301,18 +5305,12 @@ static lupine_relay_state &lupine_relays() {
   return lupine_leaked<lupine_relay_state>(tag{});
 }
 
-// Makes an offer and returns its token, or takes the offer of the server at
-// `name` that `token` admits to.
 static bool lupine_relay_open(lupine_relay::half &half, const std::string &name,
-                              std::string &token) {
+                              bool source) {
   lupine_relay_open_request request = {};
-  if (name.size() >= sizeof(request.name) ||
-      token.size() >= sizeof(request.token)) {
-    return false;
-  }
   request.context = half.context;
-  name.copy(request.name, name.size());
-  token.copy(request.token, token.size());
+  name.copy(request.name, LUPINE_RELAY_NAME_BYTES);
+  request.source = source;
   lupine_relay_open_response response = {};
   if (lupine_prepare_rpc(half.conn) < 0 ||
       rpc_write_start_request(half.conn, LUPINE_RPC_lupineRelayOpen) < 0 ||
@@ -5323,15 +5321,14 @@ static bool lupine_relay_open(lupine_relay::half &half, const std::string &name,
     return false;
   }
   half.handle = response.handle;
-  token.assign(response.token, strnlen(response.token, sizeof(response.token)));
   return true;
 }
 
-// Ordered behind every copy already sent, and waits for the relay's own.
-static void lupine_relay_close(const lupine_relay::half &half) {
+static void lupine_relay_request(const lupine_relay::half &half, int op,
+                                 uintptr_t key, unsigned flags = 0) {
   CUresult result;
   if (lupine_prepare_rpc(half.conn) >= 0 &&
-      rpc_write_start_request(half.conn, LUPINE_RPC_lupineRelayClose) >= 0 &&
+      rpc_write_start_request_on(half.conn, op, key, flags) >= 0 &&
       rpc_write(half.conn, &half.handle, sizeof(half.handle)) >= 0 &&
       rpc_wait_for_response(half.conn) >= 0 &&
       rpc_read(half.conn, &result, sizeof(result)) >= 0) {
@@ -5339,21 +5336,56 @@ static void lupine_relay_close(const lupine_relay::half &half) {
   }
 }
 
+// Ordered behind every copy already sent, and waits for the relay's own.
+static void lupine_relay_close(const lupine_relay::half &half) {
+  lupine_relay_request(half, LUPINE_RPC_lupineRelayClose, RPC_SCOPE_ALL);
+}
+
+// Frees a GPU that may be waiting for the other server. Not ordered behind
+// earlier requests, which may be stuck on that wait.
+static void lupine_relay_abandon(const lupine_relay::half &half) {
+  lupine_relay_request(half, LUPINE_RPC_lupineRelayAbandon, RPC_SCOPE_LANE,
+                       RPC_REQUEST_SOFT);
+}
+
+// Frees the servers that share relays with one that is gone.
+extern "C" void lupine_abandon_relays(conn_t *conn) {
+  auto &state = lupine_relays();
+  std::vector<lupine_relay::half> left;
+  {
+    std::lock_guard<std::mutex> lock(state.list_mutex);
+    for (const lupine_relay &relay : state.relays) {
+      if (relay.touches(conn)) {
+        left.push_back(relay.source.conn == conn ? relay.destination
+                                                 : relay.source);
+      }
+    }
+  }
+  for (const auto &half : left) {
+    lupine_relay_abandon(half);
+  }
+}
+
 // Closes the relays that use `context` on the server, or any when null.
 extern "C" void lupine_drop_relays(conn_t *conn, CUcontext context) {
   auto &state = lupine_relays();
   std::lock_guard<std::mutex> lock(state.mutex);
-  auto kept = std::stable_partition(
-      state.relays.begin(), state.relays.end(), [&](const auto &relay) {
-        return !relay.touches(conn) ||
-               (context != nullptr && relay.source.context != context &&
-                relay.destination.context != context);
-      });
-  for (auto it = kept; it != state.relays.end(); ++it) {
-    lupine_relay_close(it->source);
-    lupine_relay_close(it->destination);
+  auto dropped = [&](const lupine_relay &relay) {
+    return relay.touches(conn) &&
+           (context == nullptr || relay.source.context == context ||
+            relay.destination.context == context);
+  };
+  // Listed until closed, so that a server lost meanwhile frees the other.
+  for (const lupine_relay &relay : state.relays) {
+    if (dropped(relay)) {
+      lupine_relay_close(relay.source);
+      lupine_relay_close(relay.destination);
+    }
   }
-  state.relays.erase(kept, state.relays.end());
+  std::lock_guard<std::mutex> list_lock(state.list_mutex);
+  state.relays.erase(
+      std::remove_if(state.relays.begin(), state.relays.end(), dropped),
+      state.relays.end());
 }
 
 // Lets other streams have the relays of one that is gone.
@@ -6365,11 +6397,17 @@ static lupine_relay *lupine_take_relay_locked(lupine_relay_state &state,
       state.refused.end()) {
     return nullptr;
   }
-  std::string name, token;
-  if (lupine_client_transport_relay_name(wanted.destination.conn, &name) &&
-      lupine_client_transport_relay_name(wanted.source.conn, &name) &&
-      lupine_relay_open(wanted.source, name, token)) {
-    if (lupine_relay_open(wanted.destination, name, token)) {
+  static const char digits[] = "0123456789abcdef";
+  std::random_device random;
+  std::string name;
+  while (name.size() < LUPINE_RELAY_NAME_BYTES) {
+    name += digits[random() & 15];
+  }
+  if (rpc_http2_peer_relays(wanted.source.conn) &&
+      rpc_http2_peer_relays(wanted.destination.conn) &&
+      lupine_relay_open(wanted.source, name, true)) {
+    if (lupine_relay_open(wanted.destination, name, false)) {
+      std::lock_guard<std::mutex> lock(state.list_mutex);
       state.relays.push_back(wanted);
       return &state.relays.back();
     }
@@ -6476,6 +6514,9 @@ static bool lupine_relay_dtod(CUdeviceptr dst, CUdeviceptr src, size_t bytes,
         !lupine_send_relay_copy(destination,
                                 {relay->destination.handle, dst, bytes,
                                  dst_stream, source_leads})) {
+      // Whichever is left waits for a half that will not come.
+      lupine_relay_abandon(relay->source);
+      lupine_relay_abandon(relay->destination);
       *result = CUDA_ERROR_DEVICE_UNAVAILABLE;
       return true;
     }

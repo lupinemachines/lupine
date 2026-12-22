@@ -802,6 +802,10 @@ LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayCopy, handle_lupineRelayCopy,
                        rpc_backend::cuda)
 #endif
 #if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayAbandon, handle_lupineRelayAbandon,
+                       rpc_backend::cuda)
+#endif
+#if defined(__linux__)
 LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayClose, handle_lupineRelayClose,
                        rpc_backend::cuda)
 #endif
@@ -1184,6 +1188,9 @@ make_handler_table() {
 #endif
 #if defined(__linux__)
       LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayCopy, handle_lupineRelayCopy, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayAbandon, handle_lupineRelayAbandon, rpc_backend::cuda)
 #endif
 #if defined(__linux__)
       LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayClose, handle_lupineRelayClose, rpc_backend::cuda)

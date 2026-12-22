@@ -61,6 +61,10 @@ bool lupine_unanswered(conn_t *conn, CUresult result);
 // an error, and invalidates the capture.
 bool lupine_stream_query_unsettled(conn_t *conn, CUstream stream);
 CUresult lupine_take_async_error(conn_t *conn, CUresult result);
+#ifdef __linux__
+// Keeps the error of a copy that another server failed.
+void lupine_check_relays(conn_t *conn);
+#endif
 lupine_capture_id lupine_begin_stream_capture_resources(CUstream stream);
 void lupine_discard_stream_capture_resources(lupine_capture_id capture_id);
 void lupine_finish_stream_capture_resources(CUstream stream, CUgraph graph,

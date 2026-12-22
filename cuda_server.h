@@ -17,6 +17,10 @@ void lupine_server_serve_raw_bulk(int fd);
 void lupine_dtoh_drain(conn_t *conn);
 // Wakes every wait on the connection's deliveries once it is shut down.
 void lupine_dtoh_wake(conn_t *conn);
+#ifdef __linux__
+// Frees this GPU and the peers' from copies whose client is gone.
+void lupine_abandon_relays();
+#endif
 void lupine_server_cleanup_log_callbacks(conn_t *conn);
 
 #endif

@@ -102,10 +102,6 @@ lupine_client_transport_shared_host(conn_t *conn);
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
                                        size_t bytes);
-// Where another server on this one's host can reach it. False when this one
-// takes no part in copies between servers.
-LUPINE_TRANSPORT_INTERNAL bool
-lupine_client_transport_relay_name(conn_t *conn, std::string *name);
 
 #undef LUPINE_TRANSPORT_INTERNAL
 

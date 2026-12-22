@@ -1,25 +1,28 @@
-// Copies between GPUs behind two servers on one host. The servers share a ring
-// of page-locked memory: the source GPU fills its slots while the destination
-// GPU empties them, each waiting on counters the other writes. The client only
-// introduces the servers and names each copy to both of them.
+// Copies between GPUs behind two servers on one host. The servers map one file
+// of page-locked memory as a ring: the source GPU fills its slots while the
+// destination GPU empties them, each waiting on counters the other writes. The
+// client names the file and each copy to both, and tells one if the other dies.
 
 #include "cuda_compat.h"
 #include "cuda_server.h"
 #include "cuda_server_memcpy.h"
+#include "relay.h"
 #include "rpc.h"
-#include "shared_host.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
+#include <unordered_map>
 
-#include <cerrno>
+#include <fcntl.h>
 #include <sys/mman.h>
-#include <sys/socket.h>
 #include <unistd.h>
 
 namespace {
@@ -36,10 +39,11 @@ constexpr size_t kBytes = kRingBytes + 4096;
 // the destination has opened, the source has written, or the destination read.
 enum counter : size_t { opened, landed, drained, probe };
 
-// What servers tell each other over the lifeline.
-constexpr char kFailed = 'f', kTold = 't';
+// Set by the source or the destination when it fails a copy, for the other to
+// report too, and by either when it stops using the ring.
+enum flag : size_t { source_failed = 4, destination_failed, abandoned };
 
-size_t counter_offset(counter which) { return kRingBytes + which * 64; }
+size_t word_offset(size_t which) { return kRingBytes + which * 64; }
 
 struct relay {
   conn_t *conn = nullptr;
@@ -49,22 +53,20 @@ struct relay {
   bool registered = false;
   CUstream stream = nullptr;
   CUevent tail = nullptr;
-  // What the peer joins with, and then the connection to it.
-  std::string token;
-  int lifeline = -1;
-  std::thread watcher;
-  std::atomic<uint32_t> pieces{0};
+  // Until the destination has the file open.
+  std::string path;
   bool source = false;
+  std::atomic<uint32_t> pieces{0};
+  std::atomic<bool> copying{false};
   std::atomic<bool> lost{false};
-  std::atomic<bool> told{false};
-  std::atomic<bool> closing{false};
+  std::thread releaser;
 
-  uint32_t *value(counter which) const {
-    return reinterpret_cast<uint32_t *>(base + counter_offset(which));
+  uint32_t *value(size_t which) const {
+    return reinterpret_cast<uint32_t *>(base + word_offset(which));
   }
 
   CUresult write(CUstream on, counter which, uint32_t count) const {
-    return cuStreamWriteValue32(on, device + counter_offset(which), count, 0);
+    return cuStreamWriteValue32(on, device + word_offset(which), count, 0);
   }
 
   bool reached(counter which, uint32_t count) const {
@@ -76,60 +78,82 @@ struct relay {
   CUresult wait(CUstream on, counter which, uint32_t count) const {
     return reached(which, count)
                ? CUDA_SUCCESS
-               : cuStreamWaitValue32(on, device + counter_offset(which), count,
+               : cuStreamWaitValue32(on, device + word_offset(which), count,
                                      CU_STREAM_WAIT_VALUE_GEQ);
   }
 
-  bool say(char message) const {
-    return send(lifeline, &message, 1, MSG_NOSIGNAL) == 1;
+  void raise(flag which) const {
+    __atomic_store_n(value(which), 1, __ATOMIC_RELEASE);
   }
 
-  // Returns once the peer will report the failure too, which has to be before
-  // its GPU gets past the piece that failed.
-  void tell_peer() {
-    told = false;
-    for (bool sent = say(kFailed); sent && !told && !lost;) {
-      std::this_thread::sleep_for(std::chrono::microseconds(20));
+  // Before the peer's GPU gets past what failed, so that whoever waits for the
+  // copy there finds it.
+  void fail(CUresult result) const {
+    lupine_keep_async_error(conn, result);
+    raise(source ? source_failed : destination_failed);
+  }
+
+  bool peer_failed() const {
+    uint32_t *word = value(source ? destination_failed : source_failed);
+    return __atomic_load_n(word, __ATOMIC_ACQUIRE) != 0 &&
+           __atomic_exchange_n(word, 0, __ATOMIC_ACQ_REL) != 0;
+  }
+
+  // Ends the ring's use, with the relays locked. Either GPU may be waiting for
+  // one that will not come, so fails what is queued and lets go.
+  void abandon() {
+    if (!lost.exchange(true)) {
+      raise(abandoned);
+      releaser = std::thread(&relay::release, this);
     }
   }
 
-  // The peer holds the other end of the lifeline, so its death ends the read.
-  // This GPU may be waiting for it: fail the copy, then let go.
-  void watch() {
-    char message;
-    ssize_t got;
-    while ((got = recv(lifeline, &message, 1, 0)) > 0 ||
-           (got < 0 && errno == EINTR)) {
-      if (got < 0) {
-        continue;
-      }
-      if (message == kFailed) {
-        lupine_keep_async_error(conn, CUDA_ERROR_UNKNOWN);
-        (void)say(kTold);
-      } else {
-        told = true;
-      }
+  void release() {
+    (void)cuCtxPushCurrent(context);
+    // Repeated until this GPU is through, since the peer's queued writes can
+    // still lower a counter.
+    while (copying || cuEventQuery(tail) == CUDA_ERROR_NOT_READY) {
+      let_go();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    lost = true;
-    (void)shutdown(lifeline, SHUT_RDWR);
-    // Repeated, since the peer's queued writes can still lower a counter.
-    for (; !closing;
-         std::this_thread::sleep_for(std::chrono::milliseconds(1))) {
-      uint32_t end = pieces;
-      auto behind = [&](counter which) { return !reached(which, end); };
-      if (source ? behind(opened) || behind(drained) : behind(landed)) {
-        lupine_keep_async_error(conn, CUDA_ERROR_DEVICE_UNAVAILABLE);
-        for (counter which : {opened, landed, drained}) {
-          __atomic_store_n(value(which), end + (1u << 29), __ATOMIC_RELEASE);
-        }
-      }
+    let_go();
+    CUcontext popped = nullptr;
+    (void)cuCtxPopCurrent(&popped);
+  }
+
+  void let_go() {
+    uint32_t end = pieces;
+    auto behind = [&](counter which) { return !reached(which, end); };
+    if (behind(landed) || behind(drained)) {
+      fail(CUDA_ERROR_DEVICE_UNAVAILABLE);
+    }
+    for (counter which : {opened, landed, drained}) {
+      __atomic_store_n(value(which), end + (1u << 29), __ATOMIC_RELEASE);
     }
   }
 
-  // Maps the ring at `fd` for this server's GPU, with the context current.
-  CUresult map(int fd) {
-    void *mapped = mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
-                        MAP_SHARED | MAP_POPULATE, fd, 0);
+  // Maps the ring for this server's GPU, with the context current.
+  CUresult open(const char *name) {
+    const char *directory = getenv("LUPINE_RELAY_DIR");
+    path = std::string(directory != nullptr ? directory : "/dev/shm") +
+           "/lupine-relay-" + name;
+    int fd = ::open(path.c_str(),
+                    O_RDWR | O_CLOEXEC | O_NOFOLLOW |
+                        (source ? O_CREAT | O_EXCL : 0),
+                    0600);
+    if (fd < 0) {
+      path.clear();
+      return CUDA_ERROR_NOT_SUPPORTED;
+    }
+    if (!source) {
+      forget_file();
+    }
+    // Allocated up front: a full file system would fault the mapping instead.
+    void *mapped = source && posix_fallocate(fd, 0, kBytes) != 0
+                       ? MAP_FAILED
+                       : mmap(nullptr, kBytes, PROT_READ | PROT_WRITE,
+                              MAP_SHARED | MAP_POPULATE, fd, 0);
+    close(fd);
     if (mapped == MAP_FAILED) {
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
@@ -152,47 +176,26 @@ struct relay {
     return result == CUDA_SUCCESS ? write(stream, probe, 0) : result;
   }
 
-  void attach(int peer) {
-    lifeline = peer;
-    watcher = std::thread(&relay::watch, this);
-  }
-
-  CUresult create() {
-    int memory = lupine_shared_host_create(kBytes);
-    if (memory < 0) {
-      return CUDA_ERROR_OUT_OF_MEMORY;
+  void forget_file() {
+    if (!path.empty()) {
+      (void)unlink(path.c_str());
+      path.clear();
     }
-    CUresult result = map(memory);
-    if (result != CUDA_SUCCESS) {
-      close(memory);
-      return result;
-    }
-    token =
-        lupine_shared_host_offer(memory, [this](int peer) { attach(peer); });
-    return token.empty() ? CUDA_ERROR_OPERATING_SYSTEM : CUDA_SUCCESS;
-  }
-
-  CUresult join(const char *name, const char *offered) {
-    int memory = -1;
-    int peer = lupine_shared_host_join(name, offered, &memory);
-    CUresult result = memory >= 0 ? map(memory) : CUDA_ERROR_NOT_SUPPORTED;
-    if (memory >= 0) {
-      close(memory);
-    }
-    if (result == CUDA_SUCCESS) {
-      attach(peer);
-    } else if (peer >= 0) {
-      close(peer);
-    }
-    return result;
   }
 
   // Queues this server's half of a copy. Both halves cut it the same way. The
   // source leads when the caller's stream is its own.
   CUresult copy(bool leads, CUdeviceptr pointer, size_t bytes, CUstream on) {
-    if (lost) {
-      return CUDA_ERROR_DEVICE_UNAVAILABLE;
-    }
+    copying = true;
+    CUresult result =
+        lost || __atomic_load_n(value(abandoned), __ATOMIC_ACQUIRE) != 0
+            ? CUDA_ERROR_DEVICE_UNAVAILABLE
+            : queue(leads, pointer, bytes, on);
+    copying = false;
+    return result;
+  }
+
+  CUresult queue(bool leads, CUdeviceptr pointer, size_t bytes, CUstream on) {
     if (on == nullptr) {
       on = stream;
     }
@@ -223,8 +226,7 @@ struct relay {
                         : cuMemcpyHtoDAsync(pointer + offset, slot, count, on);
         if (copied != CUDA_SUCCESS) {
           // The rest is only counted, which leaves the ring good to use.
-          lupine_keep_async_error(conn, copied);
-          tell_peer();
+          fail(copied);
         }
       }
       if (result == CUDA_SUCCESS) {
@@ -242,20 +244,9 @@ struct relay {
   // With the context current.
   ~relay() {
     if (tail != nullptr) {
-      (void)cuEventSynchronize(tail);
       (void)cuEventDestroy(tail);
     }
-    closing = true;
-    lupine_shared_host_withdraw(token);
-    if (lifeline >= 0) {
-      (void)shutdown(lifeline, SHUT_RDWR);
-    }
-    if (watcher.joinable()) {
-      watcher.join();
-    }
-    if (lifeline >= 0) {
-      close(lifeline);
-    }
+    forget_file();
     if (stream != nullptr) {
       (void)cuStreamDestroy(stream);
     }
@@ -268,6 +259,32 @@ struct relay {
   }
 };
 
+struct relays {
+  // Never held while a driver call can wait for a GPU.
+  std::mutex mutex;
+  std::unordered_map<uint64_t, std::unique_ptr<relay>> open;
+  uint64_t last = 0;
+  std::atomic<size_t> count{0};
+
+  relay *find(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = open.find(handle);
+    return it != open.end() ? it->second.get() : nullptr;
+  }
+
+  void abandon(uint64_t handle) {
+    std::lock_guard<std::mutex> lock(mutex);
+    auto it = open.find(handle);
+    if (it != open.end()) {
+      it->second->abandon();
+    }
+  }
+};
+
+relays &all_relays() {
+  return lupine_leaked<relays>([] {});
+}
+
 template <typename Run> CUresult with_context(CUcontext context, Run run) {
   CUresult result = cuCtxPushCurrent(context);
   if (result == CUDA_SUCCESS) {
@@ -278,9 +295,37 @@ template <typename Run> CUresult with_context(CUcontext context, Run run) {
   return result;
 }
 
+int answer(conn_t *conn, int request_id, const void *data, size_t bytes) {
+  return rpc_write_start_response(conn, request_id) < 0 ||
+                 rpc_write(conn, data, bytes) < 0 || rpc_write_end(conn) < 0
+             ? -1
+             : 0;
+}
+
 } // namespace
 
-// Creates a ring and offers it, or joins the one the client names.
+void lupine_check_relays(conn_t *conn) {
+  relays &all = all_relays();
+  if (all.count == 0) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(all.mutex);
+  for (auto &[handle, ring] : all.open) {
+    if (ring->peer_failed()) {
+      lupine_keep_async_error(conn, CUDA_ERROR_UNKNOWN);
+    }
+  }
+}
+
+void lupine_abandon_relays() {
+  relays &all = all_relays();
+  std::lock_guard<std::mutex> lock(all.mutex);
+  for (auto &[handle, ring] : all.open) {
+    ring->forget_file();
+    ring->abandon();
+  }
+}
+
 int handle_lupineRelayOpen(conn_t *conn) {
   lupine_relay_open_request request = {};
   int request_id = -1;
@@ -288,28 +333,30 @@ int handle_lupineRelayOpen(conn_t *conn) {
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  request.name[sizeof(request.name) - 1] = '\0';
-  request.token[sizeof(request.token) - 1] = '\0';
-  auto context = static_cast<CUcontext>(request.context);
+  // The client names a file here, so nothing but digits will do.
+  request.name[LUPINE_RELAY_NAME_BYTES] = '\0';
   lupine_relay_open_response response = {};
+  if (strspn(request.name, "0123456789abcdef") != LUPINE_RELAY_NAME_BYTES) {
+    response.result = CUDA_ERROR_INVALID_VALUE;
+    return answer(conn, request_id, &response, sizeof(response));
+  }
+  auto context = static_cast<CUcontext>(request.context);
   response.result = with_context(context, [&] {
     auto ring = std::make_unique<relay>();
     ring->conn = conn;
     ring->context = context;
-    ring->source = request.token[0] == '\0';
-    CUresult status =
-        ring->source ? ring->create() : ring->join(request.name, request.token);
-    if (status == CUDA_SUCCESS) {
-      ring->token.copy(response.token, sizeof(response.token) - 1);
-      response.handle = reinterpret_cast<uintptr_t>(ring.release());
+    ring->source = request.source != 0;
+    CUresult result = ring->open(request.name);
+    if (result == CUDA_SUCCESS) {
+      relays &all = all_relays();
+      std::lock_guard<std::mutex> lock(all.mutex);
+      response.handle = ++all.last;
+      all.open.emplace(response.handle, std::move(ring));
+      ++all.count;
     }
-    return status;
+    return result;
   });
-  return rpc_write_start_response(conn, request_id) < 0 ||
-                 rpc_write(conn, &response, sizeof(response)) < 0 ||
-                 rpc_write_end(conn) < 0
-             ? -1
-             : 0;
+  return answer(conn, request_id, &response, sizeof(response));
 }
 
 int handle_lupineRelayCopy(conn_t *conn) {
@@ -317,35 +364,60 @@ int handle_lupineRelayCopy(conn_t *conn) {
   if (rpc_read(conn, &request, sizeof(request)) < 0 || rpc_read_end(conn) < 0) {
     return -1;
   }
-  auto *ring = reinterpret_cast<relay *>(request.handle);
+  relay *ring = all_relays().find(request.handle);
+  if (ring == nullptr) {
+    lupine_keep_async_error(conn, CUDA_ERROR_INVALID_HANDLE);
+    return 0;
+  }
   CUresult result = with_context(ring->context, [&] {
     return ring->copy(request.source_leads != 0, request.pointer, request.bytes,
                       static_cast<CUstream>(request.stream));
   });
   if (result != CUDA_SUCCESS) {
     // The other half is waiting for this one.
-    (void)shutdown(ring->lifeline, SHUT_RDWR);
+    ring->fail(result);
+    all_relays().abandon(request.handle);
   }
-  lupine_keep_async_error(conn, result);
   return 0;
 }
 
-int handle_lupineRelayClose(conn_t *conn) {
+template <typename Run> int answer_for_handle(conn_t *conn, Run run) {
   uint64_t handle = 0;
   int request_id = -1;
   if (rpc_read(conn, &handle, sizeof(handle)) < 0 ||
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  CUresult result;
-  auto *ring = reinterpret_cast<relay *>(handle);
-  result = with_context(ring->context, [&] {
-    delete ring;
-    return CUDA_SUCCESS;
+  run(handle);
+  CUresult result = CUDA_SUCCESS;
+  return answer(conn, request_id, &result, sizeof(result));
+}
+
+// Ordered behind nothing, since what is sent before may be stuck on the peer.
+int handle_lupineRelayAbandon(conn_t *conn) {
+  return answer_for_handle(
+      conn, [](uint64_t handle) { all_relays().abandon(handle); });
+}
+
+int handle_lupineRelayClose(conn_t *conn) {
+  return answer_for_handle(conn, [&](uint64_t handle) {
+    relays &all = all_relays();
+    relay *ring = all.find(handle);
+    if (ring == nullptr) {
+      return;
+    }
+    (void)with_context(ring->context, [&] {
+      // Findable meanwhile, so that it can still be abandoned.
+      (void)cuEventSynchronize(ring->tail);
+      lupine_check_relays(conn);
+      std::unique_lock<std::mutex> lock(all.mutex);
+      auto closing = all.open.extract(handle);
+      --all.count;
+      lock.unlock();
+      if (ring->releaser.joinable()) {
+        ring->releaser.join();
+      }
+      return CUDA_SUCCESS;
+    });
   });
-  return rpc_write_start_response(conn, request_id) < 0 ||
-                 rpc_write(conn, &result, sizeof(result)) < 0 ||
-                 rpc_write_end(conn) < 0
-             ? -1
-             : 0;
 }
