@@ -630,33 +630,29 @@ bool test_shared_listener() {
       lupine_shared_host_active())
     return false;
   int channel = lupine_shared_host_connect(name.c_str(), token.c_str(), dir);
+  lupine_shared_host_publish(123, 3, memfd_with_content("abc"));
+  // Another server joins beside the client; neither may name any socket.
+  int peer = lupine_shared_host_connect(name.c_str(), token.c_str(), dir);
   unlink(path.c_str());
   rmdir(dir);
   if (channel < 0 || !lupine_shared_host_active())
     return false;
-  lupine_shared_host_publish(123, 3, memfd_with_content("abc"));
+  int shared = peer < 0 ? -1 : lupine_shared_host_fetch(peer, 123, 3);
+  bool joined =
+      shared >= 0 && lupine_shared_host_join("other-socket", token.c_str()) < 0;
+  if (shared >= 0)
+    close(shared);
+  if (peer >= 0)
+    close(peer);
   int fd = lupine_shared_host_fetch(channel, 123, 3);
   lupine_shared_host_forget(123);
-  // An offer backs one allocation of exactly its size.
-  int offered = memfd_with_content("def");
-  bool offers = lupine_shared_host_take_offer(456, 3) == -1 &&
-                lupine_shared_host_offer(channel, 456, 3, offered) == 0 &&
-                lupine_shared_host_offer(channel, 789, 4, offered) == 0 &&
-                lupine_shared_host_take_offer(789, 4) == -2;
-  close(offered);
-  offered = lupine_shared_host_take_offer(456, 3);
-  offers = offers && lupine_shared_host_take_offer(456, 3) == -1;
   close(channel);
   char data[3];
   bool ok =
       fd >= 0 && pread(fd, data, 3, 0) == 3 && memcmp(data, "abc", 3) == 0;
   if (fd >= 0)
     close(fd);
-  offers = offers && offered >= 0 && pread(offered, data, 3, 0) == 3 &&
-           memcmp(data, "def", 3) == 0;
-  if (offered >= 0)
-    close(offered);
-  return ok && offers;
+  return ok && joined;
 }
 
 } // namespace

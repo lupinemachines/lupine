@@ -606,7 +606,8 @@ if(LUPINE_BUILD_SERVER)
             LUPINE_RPC_SERVER)
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             target_sources(lupine_cuda_server PRIVATE
-                device_ioctl_server.cpp)
+                device_ioctl_server.cpp
+                cuda_server_relay.cpp)
         endif()
         if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LUPINE_BUILD_NVML)
             target_compile_definitions(lupine_cuda_server PRIVATE

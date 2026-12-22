@@ -2754,17 +2754,9 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
   // never replace an existing mapping, including another connection's arena.
   conn_t *arena = requested == nullptr && conn->va_size != 0 ? conn : nullptr;
   // A client on this host maps a fresh allocation's pages as its own view.
-  // A replica maps the owning server's pages when the client offered them.
-  int shared_fd = -1;
-  if (requested != nullptr) {
-    shared_fd = lupine_shared_host_take_offer(
-        reinterpret_cast<uintptr_t>(requested), storage_size);
-    if (shared_fd == -2) {
-      return CUDA_ERROR_NOT_SUPPORTED;
-    }
-  } else if (arena != nullptr && lupine_shared_host_active()) {
-    shared_fd = lupine_shared_host_create(storage_size);
-  }
+  int shared_fd = arena != nullptr && lupine_shared_host_active()
+                      ? lupine_shared_host_create(storage_size)
+                      : -1;
   int map_flags = shared_fd >= 0 ? MAP_SHARED : MAP_PRIVATE | MAP_ANONYMOUS;
   if (requested != nullptr) {
     map_flags |= MAP_FIXED_NOREPLACE;
@@ -2782,9 +2774,6 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
   // Older kernels may ignore MAP_FIXED_NOREPLACE and choose another address.
   if (requested != nullptr && mapping != requested) {
     munmap(mapping, storage_size);
-    if (shared_fd >= 0) {
-      close(shared_fd);
-    }
     return CUDA_ERROR_NOT_SUPPORTED;
   }
   CUresult result = cuMemHostRegister_v2(mapping, storage_size, register_flags);
@@ -2812,9 +2801,7 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
     }
     return result == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : result;
   }
-  if (shared_fd >= 0 && requested != nullptr) {
-    close(shared_fd);
-  } else if (shared_fd >= 0) {
+  if (shared_fd >= 0) {
     lupine_shared_host_publish(address, storage_size, shared_fd);
   }
   *pointer = mapping;

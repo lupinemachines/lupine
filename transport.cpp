@@ -160,23 +160,11 @@ struct shared_channel {
   }
 
   int fetch(uintptr_t address, size_t bytes) {
-    return exchange(
-        [&] { return lupine_shared_host_fetch(fd, address, bytes); });
-  }
-
-  bool offer(uintptr_t address, size_t bytes, int memory) {
-    return exchange([&] {
-             return lupine_shared_host_offer(fd, address, bytes, memory);
-           }) == 0;
-  }
-
-private:
-  template <typename Exchange> int exchange(Exchange run) {
     std::lock_guard<std::mutex> lock(mutex);
     if (fd < 0) {
       return -1;
     }
-    int result = run();
+    int result = lupine_shared_host_fetch(fd, address, bytes);
     if (result == -2) {
       // A failed exchange leaves requests and answers out of step.
       lupine_socket_close(fd);
@@ -1152,19 +1140,19 @@ int lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
   return shared ? shared->fetch(address, bytes) : -1;
 }
 
-bool lupine_client_transport_share_allocation(conn_t *from, conn_t *to,
-                                              uintptr_t address, size_t bytes) {
-  auto *target = shared_for(to);
-  if (from == to || !target || !lupine_client_transport_shared_host(to)) {
+bool lupine_client_transport_relay_peer(conn_t *conn, std::string *name,
+                                        std::string *token) {
+  const char *host = rpc_http2_peer_shared_host(conn);
+  if (host == nullptr || !rpc_http2_peer_relays(conn)) {
     return false;
   }
-  int memory = lupine_client_transport_shared_host_fd(from, address, bytes);
-  if (memory < 0) {
-    return false;
+  const char *bulk = rpc_http2_peer_bulk_token(conn);
+  *name = host;
+  *token = rpc_http2_peer_bulk_tunnel(conn);
+  if (token->empty() && bulk != nullptr) {
+    *token = bulk;
   }
-  bool taken = target->offer(address, bytes, memory);
-  lupine_socket_close(memory);
-  return taken;
+  return !token->empty();
 }
 
 void lupine_client_transport_shutdown_bulk(conn_t *conn) {

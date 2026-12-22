@@ -793,6 +793,18 @@ LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineDeviceClose, handle_lupineDeviceClose,
 LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineDeviceIoctl, handle_lupineDeviceIoctl,
                        rpc_backend::cuda)
 #endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayOpen, handle_lupineRelayOpen,
+                       rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayCopy, handle_lupineRelayCopy,
+                       rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+LUPINE_DECLARE_HANDLER(LUPINE_RPC_lupineRelayClose, handle_lupineRelayClose,
+                       rpc_backend::cuda)
+#endif
 #if CUDA_VERSION >= 13000
 LUPINE_DECLARE_HANDLER(RPC_cuCtxGetDevice_v2, handle_cuCtxGetDevice_v2,
                        rpc_backend::cuda)
@@ -1166,6 +1178,15 @@ make_handler_table() {
 #endif
 #if defined(__linux__)
       LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineDeviceIoctl, handle_lupineDeviceIoctl, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayOpen, handle_lupineRelayOpen, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayCopy, handle_lupineRelayCopy, rpc_backend::cuda)
+#endif
+#if defined(__linux__)
+      LUPINE_REGISTER_HANDLER(LUPINE_RPC_lupineRelayClose, handle_lupineRelayClose, rpc_backend::cuda)
 #endif
 #if CUDA_VERSION >= 13000
       LUPINE_REGISTER_HANDLER(RPC_cuCtxGetDevice_v2, handle_cuCtxGetDevice_v2, rpc_backend::cuda)

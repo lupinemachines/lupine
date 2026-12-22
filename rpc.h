@@ -559,6 +559,7 @@ extern const char *rpc_http2_client_probe(conn_t *conn);
 extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
 // Whether the server accepts raw bulk connections.
 extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
+extern bool rpc_http2_peer_relays(conn_t *conn);
 extern std::string rpc_http2_peer_bulk_tunnel(conn_t *conn);
 // The server's shared-host socket name, or nullptr. Valid until
 // rpc_http2_destroy().

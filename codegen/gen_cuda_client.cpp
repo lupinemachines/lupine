@@ -574,7 +574,7 @@ CUresult cuCtxDestroy_v2(CUcontext ctx) {
   }
   lupine_invalidate_current_context_cache();
   if (!lupine_route_is_local(route))
-    lupine_drop_relays(lupine_route_remote_conn(route));
+    lupine_drop_relays(lupine_route_remote_conn(route), ctx);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(
@@ -9349,7 +9349,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
   lupine_route route = lupine_route_for_current_context();
   lupine_invalidate_current_context_cache();
   if (!lupine_route_is_local(route))
-    lupine_drop_relays(lupine_route_remote_conn(route));
+    lupine_drop_relays(lupine_route_remote_conn(route), nullptr);
   CUresult return_value;
   if (lupine_route_is_local(route)) {
     return_value = lupine_call_real_cuda_fn(

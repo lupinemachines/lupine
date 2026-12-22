@@ -8,12 +8,11 @@ bool lupine_shared_host_active() { return false; }
 int lupine_shared_host_create(size_t) { return -1; }
 void lupine_shared_host_publish(uintptr_t, size_t, int) {}
 void lupine_shared_host_forget(uintptr_t) {}
-int lupine_shared_host_take_offer(uintptr_t, size_t) { return -1; }
 int lupine_shared_host_connect(const char *, const char *, const char *) {
   return -1;
 }
+int lupine_shared_host_join(const char *, const char *) { return -1; }
 int lupine_shared_host_fetch(int, uintptr_t, size_t) { return -1; }
-int lupine_shared_host_offer(int, uintptr_t, size_t, int) { return -1; }
 
 #else
 
@@ -28,7 +27,6 @@ int lupine_shared_host_offer(int, uintptr_t, size_t, int) { return -1; }
 
 #include <sys/random.h>
 #include <sys/socket.h>
-#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <sys/time.h>
 #include <sys/un.h>
@@ -37,7 +35,8 @@ int lupine_shared_host_offer(int, uintptr_t, size_t, int) { return -1; }
 namespace {
 
 constexpr char kMagic[8] = {'L', 'U', 'P', 'S', 'H', 'M', '1', '\n'};
-constexpr size_t kTokenBytes = 32;
+constexpr size_t kTokenBytes = LUPINE_SHARED_HOST_TOKEN_BYTES;
+constexpr char kNamePrefix[] = "lupine-shared-host-";
 
 struct hello {
   char magic[sizeof(kMagic)];
@@ -60,7 +59,6 @@ struct published {
 
 std::mutex published_mutex;
 std::unordered_map<uintptr_t, published> published_fds;
-std::unordered_map<uintptr_t, published> offered_fds;
 std::atomic<bool> channel_active{false};
 
 socklen_t abstract_address(const char *name, sockaddr_un *address) {
@@ -91,27 +89,8 @@ bool tokens_equal(const char *a, const char *b) {
 void serve_channel(int channel) {
   for (;;) {
     request asked = {};
-    int offered = -1;
-    if (!lupine_ipc::receive_message(channel, asked, &offered,
-                                     MSG_CMSG_CLOEXEC)) {
+    if (!lupine_ipc::receive_message(channel, asked)) {
       break;
-    }
-    // A request that carries a descriptor is an offer. Servers without offers
-    // close it and answer that they published nothing at the address.
-    if (offered >= 0) {
-      {
-        std::lock_guard<std::mutex> lock(published_mutex);
-        auto &slot = offered_fds.try_emplace(asked.address, published{0, -1})
-                         .first->second;
-        if (slot.fd >= 0) {
-          close(slot.fd);
-        }
-        slot = {static_cast<size_t>(asked.bytes), offered};
-      }
-      if (!lupine_ipc::send_message(channel, reply{0})) {
-        break;
-      }
-      continue;
     }
     // Held while sending, so a free cannot close the fd mid-send.
     std::lock_guard<std::mutex> lock(published_mutex);
@@ -144,17 +123,20 @@ void serve(int listener, std::string token) {
       close(fd);
       continue;
     }
-    close(listener);
     set_receive_timeout(fd, 0);
     // Set before answering, so every allocation asked for after it is shared.
     channel_active.store(true, std::memory_order_release);
     reply answer = {0};
-    if (lupine_ipc::send_message(fd, answer)) {
-      serve_channel(fd);
-    } else {
+    if (!lupine_ipc::send_message(fd, answer)) {
+      close(fd);
+      continue;
+    }
+    // The client's channel stays open while its other servers join.
+    try {
+      std::thread(serve_channel, fd).detach();
+    } catch (...) {
       close(fd);
     }
-    return;
   }
   close(listener);
 }
@@ -204,7 +186,7 @@ std::string lupine_shared_host_listen(const std::string &bulk_token) {
     return {};
   }
   static const char digits[] = "0123456789abcdef";
-  std::string name = "lupine-shared-host-";
+  std::string name = kNamePrefix;
   for (unsigned char byte : random) {
     name += digits[byte >> 4];
     name += digits[byte & 15];
@@ -260,23 +242,6 @@ void lupine_shared_host_forget(uintptr_t address) {
   }
 }
 
-int lupine_shared_host_take_offer(uintptr_t address, size_t bytes) {
-  std::lock_guard<std::mutex> lock(published_mutex);
-  auto it = offered_fds.find(address);
-  if (it == offered_fds.end()) {
-    return -1;
-  }
-  published offer = it->second;
-  offered_fds.erase(it);
-  struct stat info = {};
-  if (offer.bytes != bytes || fstat(offer.fd, &info) != 0 ||
-      static_cast<size_t>(info.st_size) < bytes) {
-    close(offer.fd);
-    return -2;
-  }
-  return offer.fd;
-}
-
 int lupine_shared_host_connect(const char *name, const char *bulk_token,
                                const char *directory) {
   if (bulk_token == nullptr || strlen(bulk_token) != kTokenBytes) {
@@ -322,6 +287,16 @@ int lupine_shared_host_connect(const char *name, const char *bulk_token,
   return fd;
 }
 
+int lupine_shared_host_join(const char *name, const char *token) {
+  // The client names the socket, so only a server's own will do.
+  if (socket_name(name)) {
+    return lupine_shared_host_connect(name, token, "/var/lib/lupine-shm");
+  }
+  return strncmp(name, kNamePrefix, sizeof(kNamePrefix) - 1) == 0
+             ? lupine_shared_host_connect(name, token)
+             : -1;
+}
+
 int lupine_shared_host_fetch(int channel, uintptr_t address, size_t bytes) {
   request asked = {static_cast<uint64_t>(address),
                    static_cast<uint64_t>(bytes)};
@@ -338,18 +313,6 @@ int lupine_shared_host_fetch(int channel, uintptr_t address, size_t bytes) {
     return -1;
   }
   return fd;
-}
-
-int lupine_shared_host_offer(int channel, uintptr_t address, size_t bytes,
-                             int fd) {
-  request offer = {static_cast<uint64_t>(address),
-                   static_cast<uint64_t>(bytes)};
-  reply answer = {-1};
-  if (!lupine_ipc::send_message(channel, offer, fd) ||
-      !lupine_ipc::receive_message(channel, answer)) {
-    return -2;
-  }
-  return answer.status == 0 ? 0 : -1;
 }
 
 #endif
