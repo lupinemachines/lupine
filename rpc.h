@@ -322,6 +322,10 @@ struct rpc_lifecycle_hooks {
   // Whether an alias-backed response destination needs write protection.
   // Without a backend hook, preserve the protected read-view behavior.
   bool (*host_range_is_protected)(uintptr_t start, size_t size) = nullptr;
+  // Runs after connection_closed when a transport failure, rather than a
+  // local shutdown (rpc_shutdown_transport_socket/rpc_close_transport_socket),
+  // closes an open connection: at most once per connection.
+  void (*connection_lost)(conn_t *conn) = nullptr;
 };
 extern int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks);
 
@@ -560,6 +564,10 @@ extern const char *rpc_http2_peer_bulk_token(conn_t *conn);
 // Whether the server accepts raw bulk connections.
 extern bool rpc_http2_peer_bulk_raw(conn_t *conn);
 extern std::string rpc_http2_peer_bulk_tunnel(conn_t *conn);
+// Why the connection's transport failed, e.g. "closed by the peer" or
+// "receive failed: Connection reset by peer". Empty while it is healthy, when
+// a local shutdown ended it, or when the cause is unknown.
+extern std::string rpc_http2_failure_reason(conn_t *conn);
 // The server's shared-host socket name, or nullptr. Valid until
 // rpc_http2_destroy().
 extern const char *rpc_http2_peer_shared_host(conn_t *conn);

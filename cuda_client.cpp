@@ -125,12 +125,33 @@ static void lupine_rpc_connection_closed(conn_t *conn) {
   lupine_discard_pending_log_callbacks(conn);
 }
 
+// Every call on a lost connection fails with CUDA_ERROR_DEVICE_UNAVAILABLE,
+// which reads like a local GPU problem. Say what happened, once per process.
+static void lupine_report_connection_lost(conn_t *conn) {
+  static std::atomic_flag reported = ATOMIC_FLAG_INIT;
+  unsigned int index = static_cast<unsigned int>(conn->logical_index);
+  // Only a session connection: auxiliary connections share its index.
+  if (lupine_client_transport_connection(index) != conn ||
+      reported.test_and_set(std::memory_order_acq_rel)) {
+    return;
+  }
+  const lupine_client_endpoint *endpoint =
+      lupine_client_transport_endpoint(index);
+  std::string reason = rpc_http2_failure_reason(conn);
+  LUPINE_LOG_ERROR("lupine: lost the connection to the GPU server"
+                   << (endpoint != nullptr ? " at " + endpoint->label : "")
+                   << " (" << (reason.empty() ? "transport error" : reason)
+                   << "); CUDA calls on it will fail. The remote GPU state is "
+                      "gone; restart the program.");
+}
+
 static pthread_once_t lupine_rpc_lifecycle_once = PTHREAD_ONCE_INIT;
 
 static void lupine_install_rpc_lifecycle_hooks() {
   const rpc_lifecycle_hooks hooks = {
       lupine_rpc_connection_closed, rpc_destroy_thread_lane,
-      lupine_complete_pending_log_callbacks, lupine_host_range_is_protected};
+      lupine_complete_pending_log_callbacks, lupine_host_range_is_protected,
+      lupine_report_connection_lost};
   if (rpc_set_lifecycle_hooks(&hooks) < 0) {
     LUPINE_LOG_ERROR("Failed to install CUDA RPC lifecycle hooks");
   }
@@ -7581,6 +7602,11 @@ void *rpc_client_dispatch_thread(void *arg) {
     LUPINE_LOG_ERROR("Exiting dispatch thread due to an error.");
   }
 close_connection:
+  // Still open: no local shutdown asked for this, and closing it here loses
+  // the session as surely as a transport failure.
+  if (!conn->closed) {
+    lupine_report_connection_lost(conn);
+  }
   rpc_close(conn);
   lupine_client_transport_shutdown_bulk(conn);
   // The receiver's reads fail with the transport; the connection is not torn

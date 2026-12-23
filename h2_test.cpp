@@ -177,6 +177,15 @@ void test_response_completed_hook(conn_t *conn, int32_t stream_id) {
   ++response_completed_hook_calls;
 }
 
+std::atomic<conn_t *> expected_lost_conn{nullptr};
+std::atomic<int> connection_lost_calls{0};
+
+void test_connection_lost_hook(conn_t *conn) {
+  if (conn == expected_lost_conn.load(std::memory_order_acquire)) {
+    connection_lost_calls.fetch_add(1, std::memory_order_acq_rel);
+  }
+}
+
 void init_pair_sockets(h2_pair *pair);
 void exchange_settings(h2_pair *pair);
 
@@ -1356,6 +1365,53 @@ void test_shutdown_wakes_idle_reader() {
   require(result == -1, "shutdown did not wake the idle HTTP/2 reader");
   require(pair.client.connfd != LUPINE_INVALID_SOCKET,
           "shutdown closed the socket before transport teardown");
+}
+
+void test_peer_failure_reports_connection_lost() {
+  h2_pair pair;
+  init_pair(&pair);
+  exchange_settings(&pair);
+  expected_lost_conn.store(&pair.client, std::memory_order_release);
+  connection_lost_calls.store(0, std::memory_order_release);
+
+  int result = 0;
+  std::thread dispatcher([&] { result = rpc_dispatch(&pair.client, 1); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  // The server goes away mid-session, as a crashed or reclaimed one does.
+  rpc_close_transport_socket(&pair.server);
+  dispatcher.join();
+  require(result == -1, "dispatch survived the peer's failure");
+  require(connection_lost_calls.load() == 1,
+          "peer failure did not report the lost connection once");
+  require(!rpc_http2_failure_reason(&pair.client).empty(),
+          "peer failure recorded no reason");
+
+  // Later calls see the closed connection without reporting it again.
+  require(rpc_dispatch(&pair.client, 1) == -1,
+          "dispatch on a lost connection succeeded");
+  require(connection_lost_calls.load() == 1,
+          "a lost connection was reported more than once");
+  expected_lost_conn.store(nullptr, std::memory_order_release);
+}
+
+void test_local_shutdown_is_not_connection_lost() {
+  h2_pair pair;
+  init_pair(&pair);
+  exchange_settings(&pair);
+  expected_lost_conn.store(&pair.client, std::memory_order_release);
+  connection_lost_calls.store(0, std::memory_order_release);
+
+  int result = 0;
+  std::thread dispatcher([&] { result = rpc_dispatch(&pair.client, 1); });
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  rpc_shutdown_transport_socket(&pair.client);
+  dispatcher.join();
+  require(result == -1, "shutdown did not wake the dispatcher");
+  require(connection_lost_calls.load() == 0,
+          "a local shutdown was reported as a lost connection");
+  require(rpc_http2_failure_reason(&pair.client).empty(),
+          "a local shutdown recorded a failure reason");
+  expected_lost_conn.store(nullptr, std::memory_order_release);
 }
 
 void test_destroy_drains_pending_output() {
@@ -3132,8 +3188,8 @@ int main() {
   RUN_CASE(test_writer_poll_learns_short_arrivals());
   RUN_CASE(test_writer_poll_decays_and_recovers());
   RUN_CASE(test_writer_poll_ceiling());
-  const rpc_lifecycle_hooks hooks = {nullptr, nullptr,
-                                     test_response_completed_hook};
+  rpc_lifecycle_hooks hooks = {nullptr, nullptr, test_response_completed_hook};
+  hooks.connection_lost = test_connection_lost_hook;
   require(rpc_set_lifecycle_hooks(&hooks) == 0,
           "failed to install RPC test lifecycle hooks");
   RUN_CASE(test_server_rejects_unsupported_request_encoding());
@@ -3206,6 +3262,8 @@ int main() {
   RUN_CASE(test_partial_read_stages_only_overflow());
   RUN_CASE(test_truncated_read_clears_direct_destination());
   RUN_CASE(test_shutdown_wakes_idle_reader());
+  RUN_CASE(test_peer_failure_reports_connection_lost());
+  RUN_CASE(test_local_shutdown_is_not_connection_lost());
   RUN_CASE(test_destroy_drains_pending_output());
   RUN_CASE(test_close_already_failed_transport_socket());
   RUN_CASE(test_abort_failed_transport_with_queued_data());
