@@ -432,6 +432,7 @@ std::atomic<rpc_thread_lane_destroyed_hook> thread_lane_destroyed_hook{nullptr};
 std::atomic<rpc_response_completed_hook> response_completed_hook{nullptr};
 std::atomic<rpc_host_range_is_protected_hook> host_range_is_protected_hook{
     nullptr};
+std::atomic<rpc_connection_closed_hook> connection_lost_hook{nullptr};
 std::atomic_flag lifecycle_hooks_set = ATOMIC_FLAG_INIT;
 
 } // namespace
@@ -449,15 +450,22 @@ int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks) {
                                 std::memory_order_release);
   host_range_is_protected_hook.store(hooks->host_range_is_protected,
                                      std::memory_order_release);
+  connection_lost_hook.store(hooks->connection_lost, std::memory_order_release);
   return 0;
 }
 
+// A failed read closes the connection here. Local shutdown sets closed before
+// it tears the transport down, so a connection that was still open is lost.
 static void rpc_mark_connection_closed(conn_t *conn) {
-  __atomic_store_n(&conn->closed, 1, __ATOMIC_RELEASE);
+  bool was_open = __atomic_exchange_n(&conn->closed, 1, __ATOMIC_ACQ_REL) == 0;
   rpc_cancel_async_waits(conn);
   auto hook = connection_closed_hook.load(std::memory_order_acquire);
   if (hook != nullptr) {
     hook(conn);
+  }
+  auto lost = connection_lost_hook.load(std::memory_order_acquire);
+  if (was_open && lost != nullptr) {
+    lost(conn);
   }
 }
 
