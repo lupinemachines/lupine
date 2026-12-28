@@ -201,9 +201,14 @@ LABEL org.opencontainers.image.description="LUPINE CUDA and ROCm server runtime"
 LABEL org.opencontainers.image.source="https://github.com/lupinemachines/lupine"
 LABEL org.opencontainers.image.version="${CUDA_VERSION}-rocm-${ROCM_VERSION}-ubuntu${UBUNTU_VERSION}"
 
-# NVIDIA's container runtime supplies the host driver ahead of the compatibility
-# library in LD_LIBRARY_PATH. The compatibility package also lets the unified
-# binary start on AMD-only hosts, where no NVIDIA driver is mounted.
+# Register /usr/local/cuda/compat as the lowest-priority ldconfig fallback
+# (zzz-* sorts after NVIDIA Container Toolkit's zz-nvcr-*.conf) instead of
+# putting it in LD_LIBRARY_PATH. Host drivers injected into /usr/lib* (with
+# ldconfig) or /usr/local/nvidia/lib64 win by default; NCT's enable-cuda-compat
+# hook (00-compat-*.conf) can still promote compat on older host drivers; and
+# AMD-only hosts still start without a mounted NVIDIA driver. If a host
+# bind-mounts libcuda.so.1 without running ldconfig, prepend its dir to
+# LD_LIBRARY_PATH.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -240,6 +245,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          apt-get install -y --no-install-recommends hip-runtime-amd; \
          apt-get purge -y amdgpu-install; \
        fi \
+    && printf '%s\n' '/usr/local/cuda/compat' > /etc/ld.so.conf.d/zzz-cuda-compat.conf \
+    && ldconfig \
     && apt-get purge -y wget \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* /tmp/*.deb
@@ -248,7 +255,7 @@ COPY --from=server-build /opt/lupine/build/lupine_driver_server /opt/lupine/bin/
 COPY --from=server-build /opt/lupine/build/liblupine-server.so /opt/lupine/lib/liblupine-server.so
 COPY server_api.h checkpoint_provider.h /opt/lupine/include/
 
-ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/compat:/usr/local/cuda/lib64:/opt/rocm/lib
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/opt/rocm/lib
 ENV LUPINE_PORT=14833
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
