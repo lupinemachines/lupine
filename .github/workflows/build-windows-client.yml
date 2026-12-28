@@ -110,6 +110,14 @@ jobs:
           cmake --build build/windows-client --config Release --parallel
           --target lupine_cuda_client lupine_nvml
 
+      - name: Run export table test
+        if: matrix.arch == 'x86_64'
+        run: >
+          cmake --build build/windows-client --config Release --parallel
+          --target export_table_test &&
+          ctest --test-dir build/windows-client -C Release
+          --output-on-failure -R "^export_table_test$"
+
       - name: Stage thin DLLs
         shell: pwsh
         run: |

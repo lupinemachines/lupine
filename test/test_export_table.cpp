@@ -1,16 +1,17 @@
 // Regression test for cuGetExportTable (issue #740):
 //  - UUID f8cff95121468b4eb9e2fb469e7c0dd9 (CUDA error-logging export table)
-//    is served locally with 3 slots (size + 2 void no-op handlers) and zero
-//    RPC.
+//    is served locally with 3 slots (size + 2 no-op handlers) and zero RPC.
 //  - Invalid/unknown UUIDs fail cleanly without hanging.
 //  - On Windows, calling cuGetExportTable during DllMain (OS loader lock)
-//    answers known tables locally and skips remote metadata RPC for unknown
-//    tables instead of deadlocking.
+//    answers known tables locally and skips opening the transport for unknown
+//    tables instead of deadlocking (tested in a fresh child process so /MT
+//    static-CRT nvcuda.dll observes LUPINE_SERVER from process startup).
 #include "test_platform.h"
 
 #include <cstdarg>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #ifndef _WIN32
@@ -38,6 +39,45 @@ constexpr test_cu_uuid kUnknownUuid = {{0xde, 0xad, 0xbe, 0xef, 0x01, 0x23,
                                         0x45, 0x67, 0x89, 0xab, 0xcd, 0xef,
                                         0xfe, 0xdc, 0xba, 0x98}};
 
+bool check_error_log_table(cu_get_export_table_fn get_export_table) {
+  const void *table = nullptr;
+  if (get_export_table(&table, &kErrorLogUuid) != kCudaSuccess ||
+      table == nullptr) {
+    return false;
+  }
+  const auto *slots = static_cast<const void *const *>(table);
+  return reinterpret_cast<uintptr_t>(slots[0]) == 3 * sizeof(void *) &&
+         slots[1] != nullptr && slots[2] != nullptr;
+}
+
+} // namespace
+
+#ifdef LUPINE_EXPORT_TABLE_DLLMAIN_HELPER
+
+BOOL WINAPI DllMain(HINSTANCE, DWORD reason, LPVOID) {
+  if (reason != DLL_PROCESS_ATTACH) {
+    return TRUE;
+  }
+  const char *path = std::getenv("LUPINE_TEST_NVCUDA_PATH");
+  HMODULE nvcuda = path != nullptr ? GetModuleHandleA(path) : nullptr;
+  auto get_export_table = nvcuda != nullptr
+                              ? reinterpret_cast<cu_get_export_table_fn>(
+                                    GetProcAddress(nvcuda, "cuGetExportTable"))
+                              : nullptr;
+  if (get_export_table == nullptr || !check_error_log_table(get_export_table)) {
+    return FALSE;
+  }
+  // With LUPINE_SERVER set in the child process's startup env, an unknown UUID
+  // must NOT open the RPC transport under the Windows OS loader lock.
+  const void *table = reinterpret_cast<const void *>(static_cast<uintptr_t>(1));
+  return get_export_table(&table, &kUnknownUuid) == kCudaErrorInvalidValue &&
+         table == nullptr;
+}
+
+#else
+
+namespace {
+
 void invoke_log_slot(error_log_vprintf_fn fn, const char *fmt, ...) {
   va_list args;
   va_start(args, fmt);
@@ -50,9 +90,97 @@ int fail(const char *message) {
   return 1;
 }
 
+#ifdef _WIN32
+int run_dllmain_child(const char *nvcuda_path, const char *helper_path) {
+  HMODULE client = LoadLibraryA(nvcuda_path);
+  if (client == nullptr) {
+    return fail("child LoadLibraryA(nvcuda.dll) failed");
+  }
+  HMODULE helper = LoadLibraryA(helper_path);
+  if (helper == nullptr) {
+    return fail("child DllMain export-table helper rejected attach");
+  }
+  FreeLibrary(helper);
+  return 0;
+}
+
+int test_windows_dllmain(const char *self_path, const char *nvcuda_path,
+                         const char *helper_path) {
+  WSADATA wsa = {};
+  if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+    return fail("WSAStartup failed");
+  }
+  SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
+  if (listener == INVALID_SOCKET) {
+    return fail("socket failed");
+  }
+  sockaddr_in addr = {};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  int addr_len = sizeof(addr);
+  if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0 ||
+      listen(listener, 4) != 0 ||
+      getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) !=
+          0) {
+    closesocket(listener);
+    return fail("failed to bind loopback listener");
+  }
+  char endpoint[64];
+  std::snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%u",
+                static_cast<unsigned>(ntohs(addr.sin_port)));
+  // Set via Win32 env before spawning a fresh child so /MT nvcuda.dll sees
+  // LUPINE_SERVER in its own CRT environment snapshot on LoadLibraryA.
+  SetEnvironmentVariableA("LUPINE_SERVER", endpoint);
+  SetEnvironmentVariableA("LUPINE_TEST_NVCUDA_PATH", nvcuda_path);
+
+  char cmd[4096];
+  std::snprintf(cmd, sizeof(cmd), "\"%s\" --dllmain \"%s\" \"%s\"", self_path,
+                nvcuda_path, helper_path);
+  STARTUPINFOA si = {};
+  si.cb = sizeof(si);
+  PROCESS_INFORMATION pi = {};
+  if (!CreateProcessA(nullptr, cmd, nullptr, nullptr, FALSE, 0, nullptr,
+                      nullptr, &si, &pi)) {
+    closesocket(listener);
+    return fail("CreateProcessA for DllMain child failed");
+  }
+  DWORD wait = WaitForSingleObject(pi.hProcess, 5000);
+  DWORD exit_code = 1;
+  if (wait != WAIT_OBJECT_0) {
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    closesocket(listener);
+    return fail("DllMain child timed out (loader-lock deadlock)");
+  }
+  GetExitCodeProcess(pi.hProcess, &exit_code);
+  CloseHandle(pi.hThread);
+  CloseHandle(pi.hProcess);
+
+  fd_set rfds;
+  FD_ZERO(&rfds);
+  FD_SET(listener, &rfds);
+  timeval tv = {0, 0};
+  int dialed = select(0, &rfds, nullptr, nullptr, &tv);
+  closesocket(listener);
+  if (exit_code != 0) {
+    return fail("DllMain child returned non-zero exit status");
+  }
+  if (dialed > 0) {
+    return fail("cuGetExportTable dialed LUPINE_SERVER inside DllMain");
+  }
+  return 0;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char **argv) {
+#ifdef _WIN32
+  if (argc == 4 && std::strcmp(argv[1], "--dllmain") == 0) {
+    return run_dllmain_child(argv[2], argv[3]);
+  }
+#endif
   if (argc < 2) {
     return fail("expected path to lupine_cuda_client shared library");
   }
@@ -80,27 +208,18 @@ int main(int argc, char **argv) {
     return fail("cuGetExportTable symbol missing");
   }
 
-  // Known CUDA error-logging export table (f8cff95121468b4eb9e2fb469e7c0dd9)
-  // must resolve locally with zero RPC and expose 3 valid slots.
+  if (!check_error_log_table(get_export_table)) {
+    return fail("error-logging export table f8cff951... check failed");
+  }
   const void *table = nullptr;
-  if (get_export_table(&table, &kErrorLogUuid) != kCudaSuccess ||
-      table == nullptr) {
-    return fail("error-logging export table f8cff951... did not succeed");
-  }
+  get_export_table(&table, &kErrorLogUuid);
   const auto *slots = static_cast<const void *const *>(table);
-  if (reinterpret_cast<uintptr_t>(slots[0]) != 3 * sizeof(void *)) {
-    return fail("error-logging export table size is not 3 pointers");
-  }
-  if (slots[1] == nullptr || slots[2] == nullptr) {
-    return fail("error-logging export table slots[1..2] must be non-null");
-  }
   invoke_log_slot(
       reinterpret_cast<error_log_vprintf_fn>(const_cast<void *>(slots[1])),
       "test message %d", 740);
   reinterpret_cast<error_log_set_override_fn>(const_cast<void *>(slots[2]))(0);
   reinterpret_cast<error_log_set_override_fn>(const_cast<void *>(slots[2]))(1);
 
-  // Null argument checks.
   if (get_export_table(nullptr, &kErrorLogUuid) != kCudaErrorInvalidValue) {
     return fail("null ppExportTable must fail with CUDA_ERROR_INVALID_VALUE");
   }
@@ -109,8 +228,6 @@ int main(int argc, char **argv) {
       table != nullptr) {
     return fail("null pExportTableId must clear output and fail");
   }
-
-  // Unknown UUID without a server must fail cleanly without hanging.
   table = reinterpret_cast<const void *>(static_cast<uintptr_t>(1));
   if (get_export_table(&table, &kUnknownUuid) != kCudaErrorInvalidValue ||
       table != nullptr) {
@@ -118,45 +235,13 @@ int main(int argc, char **argv) {
   }
 
 #ifdef _WIN32
-  if (argc >= 3) {
-    // Point LUPINE_SERVER at a live silent TCP listener so any attempted
-    // rpc_open() inside DllMain would deadlock on worker-thread creation.
-    WSADATA wsa = {};
-    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
-      return fail("WSAStartup failed");
-    }
-    SOCKET listener = socket(AF_INET, SOCK_STREAM, 0);
-    if (listener == INVALID_SOCKET) {
-      return fail("socket failed");
-    }
-    sockaddr_in addr = {};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    int addr_len = sizeof(addr);
-    if (bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) !=
-            0 ||
-        listen(listener, 4) != 0 ||
-        getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &addr_len) !=
-            0) {
-      closesocket(listener);
-      return fail("failed to bind loopback listener");
-    }
-    char endpoint[64];
-    std::snprintf(endpoint, sizeof(endpoint), "127.0.0.1:%u",
-                  static_cast<unsigned>(ntohs(addr.sin_port)));
-    lupine_test_setenv("LUPINE_SERVER", endpoint);
-    lupine_test_setenv("LUPINE_TEST_NVCUDA_PATH", argv[1]);
-
-    HMODULE helper = LoadLibraryA(argv[2]);
-    closesocket(listener);
-    if (helper == nullptr) {
-      return fail("DllMain export-table helper failed or rejected attach");
-    }
-    FreeLibrary(helper);
+  if (argc >= 3 && test_windows_dllmain(argv[0], argv[1], argv[2]) != 0) {
+    return 1;
   }
 #endif
 
   std::printf("export_table_test: PASS\n");
   return 0;
 }
+
+#endif

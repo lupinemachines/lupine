@@ -468,6 +468,13 @@ struct rpc_thread_lane {
       std::hash<std::thread::id>{}(std::this_thread::get_id()));
 
   ~rpc_thread_lane() {
+#ifdef _WIN32
+    // During process shutdown, OS-terminated threads may still hold transport
+    // or HTTP/2 locks; skip retiring the lane.
+    if (lupine_windows_dll_shutdown_in_progress()) {
+      return;
+    }
+#endif
     auto hook = thread_lane_destroyed_hook.load(std::memory_order_acquire);
     if (hook != nullptr) {
       hook(id);

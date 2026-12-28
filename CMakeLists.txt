@@ -763,11 +763,17 @@ if(BUILD_TESTING)
             target_include_directories(export_table_test PRIVATE
                 ${CMAKE_CURRENT_SOURCE_DIR})
             target_link_libraries(export_table_test PRIVATE ${CMAKE_DL_LIBS})
+            add_dependencies(export_table_test lupine_cuda_client)
             lupine_apply_sanitizer(export_table_test)
             if(WIN32)
                 target_link_libraries(export_table_test PRIVATE ws2_32)
                 add_library(export_table_dllmain_helper SHARED
-                    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_table_dllmain.cpp)
+                    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_table.cpp)
+                target_include_directories(export_table_dllmain_helper PRIVATE
+                    ${CMAKE_CURRENT_SOURCE_DIR})
+                target_compile_definitions(export_table_dllmain_helper PRIVATE
+                    LUPINE_EXPORT_TABLE_DLLMAIN_HELPER)
+                add_dependencies(export_table_test export_table_dllmain_helper)
                 add_test(NAME export_table_test
                     COMMAND export_table_test
                             $<TARGET_FILE:lupine_cuda_client>

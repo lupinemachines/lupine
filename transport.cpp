@@ -987,6 +987,20 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
 
 void close_opened_locked(client_transport_state &state, unsigned int count);
 
+#ifdef _WIN32
+// Pin the client DLL once before starting transport worker threads so an
+// explicit FreeLibrary cannot unmap code while CreateThread workers are alive.
+void pin_current_module_once() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(
+        GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(&pin_current_module_once), &module);
+  });
+}
+#endif
+
 } // namespace
 
 lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
@@ -1000,11 +1014,10 @@ lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
   }
   auto index = static_cast<unsigned int>(conn->logical_index);
   while (index < state.count && conn == &state.connections[index] &&
-         !state.shutting_down && state.bulk_dialing[index]) {
+         state.bulk_dialing[index]) {
     pthread_cond_wait(&state.teardown_cv, &state.mutex);
   }
-  if (index >= state.count || conn != &state.connections[index] ||
-      state.shutting_down) {
+  if (index >= state.count || conn != &state.connections[index]) {
     pthread_mutex_unlock(&state.mutex);
     return nullptr;
   }
@@ -1020,6 +1033,11 @@ lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
     pthread_mutex_lock(&state.mutex);
     state.bulk_dialing[index] = false;
     pthread_cond_broadcast(&state.teardown_cv);
+    if (state.shutting_down || index >= state.count ||
+        conn != &state.connections[index]) {
+      pthread_mutex_unlock(&state.mutex);
+      return nullptr;
+    }
   }
   pthread_mutex_unlock(&state.mutex);
   // A copy holding them may be waiting for a host function whose flush asks
@@ -1041,6 +1059,14 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
       !state.shutting_down.load(std::memory_order_acquire)) {
     return 0;
   }
+#ifdef _WIN32
+  // Opening the transport spawns worker threads and blocks on handshake
+  // completion, which deadlocks under the Windows OS loader lock (DllMain /
+  // DLL static initializers) or during process shutdown.
+  if (lupine_windows_in_loader_callout()) {
+    return -1;
+  }
+#endif
   if (pthread_mutex_lock(&state.mutex) != 0) {
     return -1;
   }
@@ -1106,6 +1132,9 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
     return -1;
   }
   state.config = config;
+#ifdef _WIN32
+  pin_current_module_once();
+#endif
   unsigned int opened = 0;
   for (const auto &endpoint : endpoints) {
     if (opened == kTransportCapacity) {
