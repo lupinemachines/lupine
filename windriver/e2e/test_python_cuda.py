@@ -16,7 +16,7 @@ import os
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 
 REG_SUBKEY = r"SOFTWARE\Lupine\WinDriver"
@@ -141,16 +141,13 @@ def temp_hkcu_config(server: str, enabled: bool = True):
 
     saved: dict[str, tuple[object, int]] = {}
     existed = False
-    try:
-        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, REG_SUBKEY, 0, winreg.KEY_READ) as k:
-            existed = True
-            for name in ("Server", "Enabled", "ConnectTimeoutMs", "MaxConnectRetries"):
-                try:
-                    saved[name] = winreg.QueryValueEx(k, name)
-                except FileNotFoundError:
-                    pass
-    except FileNotFoundError:
-        pass
+    with suppress(FileNotFoundError), winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER, REG_SUBKEY, 0, winreg.KEY_READ
+    ) as k:
+        existed = True
+        for name in ("Server", "Enabled", "ConnectTimeoutMs", "MaxConnectRetries"):
+            with suppress(FileNotFoundError):
+                saved[name] = winreg.QueryValueEx(k, name)
 
     try:
         with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, REG_SUBKEY, 0, winreg.KEY_WRITE) as k:
@@ -166,15 +163,11 @@ def temp_hkcu_config(server: str, enabled: bool = True):
                     if name in saved:
                         winreg.SetValueEx(k, name, 0, saved[name][1], saved[name][0])
                     else:
-                        try:
+                        with suppress(FileNotFoundError):
                             winreg.DeleteValue(k, name)
-                        except FileNotFoundError:
-                            pass
         else:
-            try:
+            with suppress(FileNotFoundError):
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, REG_SUBKEY)
-            except OSError:
-                pass
 
 
 def spawn_worker(dll_dir: str | None, lupine_server: str | None, tag: int):
