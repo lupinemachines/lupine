@@ -340,6 +340,11 @@ target_include_directories(lupine_client_transport PUBLIC
     ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
     lupine_ipc ${CMAKE_DL_LIBS})
+if(WIN32)
+    target_link_libraries(lupine_client_transport PUBLIC advapi32)
+endif()
+
+add_subdirectory(windriver)
 
 add_library(lupine_ipc STATIC ${CMAKE_CURRENT_SOURCE_DIR}/ipc.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/shared_host.cpp)
@@ -385,6 +390,11 @@ if(LUPINE_BUILD_CUDA)
         POSITION_INDEPENDENT_CODE ON)
     lupine_manylinux_client(lupine_cuda_client)
     if(WIN32)
+        target_sources(lupine_cuda_client PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/windriver/win/nvcuda.rc)
+        set_source_files_properties(
+            ${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_cuda_client.cpp
+            PROPERTIES COMPILE_DEFINITIONS "cuDeviceGetLuid=lupine_gen_cuDeviceGetLuid")
         target_compile_definitions(lupine_cuda_client PRIVATE
             LUPINE_WINDOWS_POSIX_SHIMS
             _CRT_DECLARE_NONSTDC_NAMES=0)
@@ -538,6 +548,8 @@ if(LUPINE_BUILD_NVML)
         POSITION_INDEPENDENT_CODE ON)
     lupine_manylinux_client(lupine_nvml_client)
     if(WIN32)
+        target_sources(lupine_nvml_client PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}/windriver/win/nvml.rc)
         target_compile_definitions(lupine_nvml_client PRIVATE
             LUPINE_WINDOWS_POSIX_SHIMS
             _CRT_DECLARE_NONSTDC_NAMES=0)

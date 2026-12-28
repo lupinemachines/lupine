@@ -188,6 +188,9 @@ struct client_transport_state {
   std::array<std::thread, kTransportCapacity> checkpoint_threads;
   std::atomic<unsigned int> count{0};
   std::atomic<bool> shutting_down{false};
+#ifdef _WIN32
+  int win_retry_override = -1;
+#endif
 };
 
 client_transport_state &transport() {
@@ -720,6 +723,11 @@ int connect_endpoint(client_transport_state &state,
       state.config.dial_policy == lupine_client_dial_policy::bounded_retry
           ? kBoundedRetryCount
           : 0;
+#ifdef _WIN32
+  if (state.win_retry_override >= 0) {
+    retries = static_cast<unsigned int>(state.win_retry_override);
+  }
+#endif
   conn_t dialed = {};
   if (!open_connection(&dialed, endpoint, retries, nullptr)) {
     LUPINE_LOG_ERROR("Connecting to " << endpoint.host << " port "
@@ -999,6 +1007,102 @@ void pin_current_module_once() {
         reinterpret_cast<LPCWSTR>(&pin_current_module_once), &module);
   });
 }
+
+bool reg_get_dword(HKEY root, const char *subkey, const char *name,
+                   DWORD *out) {
+  DWORD size = sizeof(DWORD);
+  return RegGetValueA(root, subkey, name, RRF_RT_REG_DWORD, nullptr, out,
+                      &size) == ERROR_SUCCESS;
+}
+
+bool reg_get_string(HKEY root, const char *subkey, const char *name,
+                    std::string *out) {
+  DWORD size = 0;
+  if (RegGetValueA(root, subkey, name, RRF_RT_REG_SZ, nullptr, nullptr,
+                   &size) != ERROR_SUCCESS ||
+      size <= 1) {
+    return false;
+  }
+  std::string buf(size, '\0');
+  if (RegGetValueA(root, subkey, name, RRF_RT_REG_SZ, nullptr, buf.data(),
+                   &size) != ERROR_SUCCESS) {
+    return false;
+  }
+  while (!buf.empty() && buf.back() == '\0') {
+    buf.pop_back();
+  }
+  *out = std::move(buf);
+  return !out->empty();
+}
+
+// Reads Windows persistent WinDriver Registry policy (outside DllMain loader
+// callouts). Machine disable (HKLM Enabled=0 or DeviceState disabled) always
+// takes precedence over HKCU user config.
+bool windows_read_persistent_server(std::string *out_server, bool *out_disabled,
+                                    bool *out_enforce_on_env,
+                                    int *out_max_retries = nullptr) {
+  static constexpr const char *kRoot = "SOFTWARE\\Lupine\\WinDriver";
+  static constexpr const char *kDev =
+      "SOFTWARE\\Lupine\\WinDriver\\DeviceState";
+  DWORD val = 1;
+  bool machine_disabled =
+      reg_get_dword(HKEY_LOCAL_MACHINE, kRoot, "Enabled", &val) && val == 0;
+  bool dev_disabled =
+      (reg_get_dword(HKEY_LOCAL_MACHINE, kDev, "AdminEnabled", &val) &&
+       val == 0) ||
+      (reg_get_dword(HKEY_LOCAL_MACHINE, kDev, "PnpDisabled", &val) &&
+       val != 0);
+  if (out_enforce_on_env != nullptr) {
+    DWORD enforce = 0;
+    *out_enforce_on_env =
+        reg_get_dword(HKEY_LOCAL_MACHINE, kRoot, "EnforceDisableOnEnvOverride",
+                      &enforce) &&
+        enforce != 0;
+  }
+  if (machine_disabled || dev_disabled) {
+    if (out_disabled != nullptr) {
+      *out_disabled = true;
+    }
+    return false;
+  }
+  auto read_retries = [&](HKEY scope) {
+    if (out_max_retries == nullptr) {
+      return;
+    }
+    DWORD r = 2;
+    if (reg_get_dword(scope, kRoot, "MaxConnectRetries", &r)) {
+      *out_max_retries = static_cast<int>(r > 10 ? 10 : r);
+    } else if (reg_get_dword(HKEY_LOCAL_MACHINE, kRoot, "MaxConnectRetries",
+                             &r)) {
+      *out_max_retries = static_cast<int>(r > 10 ? 10 : r);
+    } else {
+      *out_max_retries = 2;
+    }
+  };
+  DWORD allow_user = 1;
+  bool user_allowed = !reg_get_dword(HKEY_LOCAL_MACHINE, kRoot,
+                                     "AllowUserOverride", &allow_user) ||
+                      allow_user != 0;
+  if (user_allowed) {
+    DWORD user_enabled = 1;
+    if (reg_get_dword(HKEY_CURRENT_USER, kRoot, "Enabled", &user_enabled) &&
+        user_enabled == 0) {
+      if (out_disabled != nullptr) {
+        *out_disabled = true;
+      }
+      return false;
+    }
+    if (reg_get_string(HKEY_CURRENT_USER, kRoot, "Server", out_server)) {
+      read_retries(HKEY_CURRENT_USER);
+      return true;
+    }
+  }
+  if (reg_get_string(HKEY_LOCAL_MACHINE, kRoot, "Server", out_server)) {
+    read_retries(HKEY_LOCAL_MACHINE);
+    return true;
+  }
+  return false;
+}
 #endif
 
 } // namespace
@@ -1090,6 +1194,33 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   if (servers == nullptr && library_servers != nullptr) {
     servers = library_servers();
   }
+#ifdef _WIN32
+  std::string win_persistent_server;
+  bool win_disabled = false;
+  bool win_enforce_on_env = false;
+  state.win_retry_override = -1;
+  if (servers != nullptr && servers[0] != '\0') {
+    windows_read_persistent_server(&win_persistent_server, &win_disabled,
+                                   &win_enforce_on_env);
+    if (win_disabled && win_enforce_on_env) {
+      LUPINE_LOG_ERROR(
+          "Lupine Windows compute device is disabled by machine policy");
+      pthread_mutex_unlock(&state.mutex);
+      return -1;
+    }
+  } else if (servers == nullptr) {
+    if (windows_read_persistent_server(&win_persistent_server, &win_disabled,
+                                       nullptr, &state.win_retry_override)) {
+      servers = win_persistent_server.c_str();
+    } else if (win_disabled) {
+      LUPINE_LOG_ERROR(
+          "Lupine Windows compute device is disabled; enable it in Device "
+          "Manager or run 'lupine-windriver device enable'");
+      pthread_mutex_unlock(&state.mutex);
+      return -1;
+    }
+  }
+#endif
   if (servers == nullptr) {
     if (config.log_missing_server) {
       LUPINE_LOG_ERROR("LUPINE_SERVER environment variable not set");
@@ -1118,9 +1249,9 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
     endpoint.connect_headers = connect_headers;
     if (endpoint.workload_id.empty()) {
       endpoint.workload_id = workload_id;
-    } else if ((endpoint.workload_id = checked_workload_id(
-                    endpoint.workload_id.c_str(),
-                    "LUPINE_SERVER entry's workload ID"))
+    } else if ((endpoint.workload_id =
+                    checked_workload_id(endpoint.workload_id.c_str(),
+                                        "LUPINE_SERVER entry's workload ID"))
                    .empty()) {
       continue;
     }
@@ -1156,6 +1287,26 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
   state.count = opened;
   pthread_mutex_unlock(&state.mutex);
   return 0;
+}
+
+bool lupine_client_transport_has_configured_server() {
+  if (const char *env = getenv("LUPINE_SERVER")) {
+    return env[0] != '\0';
+  }
+  if (const char *lib = getenv("LUPINE_CONNECTION_LIBRARY")) {
+    return lib[0] != '\0';
+  }
+#ifdef _WIN32
+  if (lupine_windows_in_loader_callout()) {
+    return false;
+  }
+  std::string server;
+  bool disabled = false;
+  return windows_read_persistent_server(&server, &disabled, nullptr) &&
+         !disabled;
+#else
+  return false;
+#endif
 }
 
 static shared_channel *shared_for(conn_t *conn) {

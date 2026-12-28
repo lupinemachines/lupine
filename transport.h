@@ -78,6 +78,7 @@ struct lupine_client_transport_config {
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_open(const lupine_client_transport_config &config,
                              const char *servers = nullptr);
+LUPINE_TRANSPORT_INTERNAL bool lupine_client_transport_has_configured_server();
 LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_close();
 LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_close_connection(conn_t *conn);
