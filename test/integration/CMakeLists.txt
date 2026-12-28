@@ -84,3 +84,9 @@ foreach(name simpleAssert simpleAssert_nvrtc)
         set_tests_properties("${variant}.cuda.${name}" PROPERTIES RUN_SERIAL TRUE)
     endif()
 endforeach()
+
+# MathDx/cuBLASDx runs 34 units sequentially, including two FP64-bound DGEMM
+# emulation benchmarks with LONG_SAMPLE_TIMEOUT (600s each) on L4 (#836).
+if(TEST "${variant}.cuda-library.MathDx/cuBLASDx")
+    set_tests_properties("${variant}.cuda-library.MathDx/cuBLASDx" PROPERTIES TIMEOUT 1800)
+endif()

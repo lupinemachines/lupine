@@ -1917,6 +1917,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
   // After the server teardown: a batch requested before it is discarded too.
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
+  lupine_clear_stream_green_ctx_cache();
   return result;
 }
 
@@ -1951,6 +1952,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
+  lupine_clear_stream_green_ctx_cache();
   // Destructive resets can take effect while reporting a deferred error.
   lupine_invalidate_current_context_cache();
   if (return_value == CUDA_SUCCESS) {
@@ -5132,6 +5134,7 @@ extern "C" void lupine_invalidate_function_caches() {
   get_cache<lupine_attribute_cache::kernel_set>().clear();
   get_cache<lupine_attribute_cache::function>().clear();
   get_cache<lupine_attribute_cache::function_set>().clear();
+  lupine_clear_stream_green_ctx_cache();
 }
 
 static CUresult lupine_resolve_launch_function_for_route(

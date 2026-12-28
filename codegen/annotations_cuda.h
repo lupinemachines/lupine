@@ -397,6 +397,7 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
 CUresult cuCtxDetach(CUcontext ctx) {
   lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
+  lupine_clear_stream_green_ctx_cache();
   lupine_invalidate_current_context_cache();
   return return_value;
 }
@@ -1916,7 +1917,19 @@ CUresult cuStreamGetDevResource(CUstream hStream, CUdevResource *resource,
  * @param hStream SEND_ONLY
  * @param phCtx RECV_ONLY
  */
-CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx);
+CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
+  void *cached = nullptr;
+  uint64_t generation = 0;
+  if (phCtx != nullptr && !lupine_route_is_local(route) &&
+      lupine_stream_green_ctx_lookup(hStream, &cached, &generation)) {
+    *phCtx = reinterpret_cast<CUgreenCtx>(cached);
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && phCtx != nullptr)
+    lupine_note_stream_green_ctx(hStream, *phCtx, generation);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12040
  * @routingkey CURRENT_CONTEXT

@@ -1008,6 +1008,7 @@ CUresult cuCtxDetach(CUcontext ctx) {
   if (lupine_route_is_local(route)) {
     return_value =
         lupine_call_real_cuda_fn(LUPINE_REAL_CUDA_SYMBOL("cuCtxDetach"), ctx);
+    lupine_clear_stream_green_ctx_cache();
     lupine_invalidate_current_context_cache();
     return return_value;
   }
@@ -1019,6 +1020,7 @@ CUresult cuCtxDetach(CUcontext ctx) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  lupine_clear_stream_green_ctx_cache();
   lupine_invalidate_current_context_cache();
   return return_value;
 }
@@ -9607,10 +9609,21 @@ CUresult cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
+  void *cached = nullptr;
+  uint64_t generation = 0;
+  if (phCtx != nullptr && !lupine_route_is_local(route) &&
+      lupine_stream_green_ctx_lookup(hStream, &cached, &generation)) {
+    *phCtx = reinterpret_cast<CUgreenCtx>(cached);
+    return CUDA_SUCCESS;
+  }
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetGreenCtx"), hStream, phCtx);
+    if (return_value == CUDA_SUCCESS && phCtx != nullptr)
+      lupine_note_stream_green_ctx(hStream, *phCtx, generation);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t phCtx_present = phCtx != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
@@ -9623,6 +9636,8 @@ CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phCtx != nullptr)
+    lupine_note_stream_green_ctx(hStream, *phCtx, generation);
   return return_value;
 }
 

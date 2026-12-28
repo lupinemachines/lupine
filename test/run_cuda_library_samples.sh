@@ -741,9 +741,14 @@ for i in "${!UNITS[@]}"; do
   [[ "$unit" == cuSOLVERSp2cuDSS/* ]] && cudss_lib="$CUDSS_TRANSITION_HOME/lib"
 
   timeout_seconds="$SAMPLE_TIMEOUT"
-  if [[ "$unit" == MathDx/cuSolverDx/blocked_potrf || "$unit" == cuSOLVER/MgSyevd/* ]]; then
-    # #899/#836: these unmodified upstream samples issue thousands of blocking
-    # driver calls and need room for a busy GPU integration lane.
+  if [[ "$unit" == MathDx/cuSolverDx/blocked_potrf ||
+        "$unit" == cuSOLVER/MgSyevd/* ||
+        "$unit" == MathDx/cuBLASDx/16_dgemm_emulation/dgemm_emulation ||
+        "$unit" == MathDx/cuBLASDx/20_dgemm_emulation_pipeline/dgemm_emulation_pipeline ]]; then
+    # #899/#836: blocked_potrf and MgSyevd issue thousands of blocking driver
+    # calls; the two cuBLASDx DGEMM emulation units each run ~48-52 8192^3 FP64
+    # cuBLASLt DGEMMs whose pure native compute time (~120-165s on an L4 at
+    # 0.47 TFLOP/s FP64) already exceeds the 120s CI SAMPLE_TIMEOUT.
     timeout_seconds="$LONG_SAMPLE_TIMEOUT"
   fi
 
