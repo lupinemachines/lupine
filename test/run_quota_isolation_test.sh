@@ -17,7 +17,7 @@ mkdir -p "$WORK_DIR"
 
 SERVER_BIN="$BUILD_DIR/lupine_driver_server"
 CLIENT_LIB="$BUILD_DIR/libcuda.so.1"
-TEST_BIN="$WORK_DIR/test_quota_isolation"
+TEST_BIN="$WORK_DIR/quota_isolation_workload"
 
 if [[ ! -x "$SERVER_BIN" || ! -f "$CLIENT_LIB" ]]; then
   echo "missing built server or client in $BUILD_DIR" >&2
@@ -29,8 +29,8 @@ if [[ ! -x "$NVCC" ]]; then
   NVCC="$(command -v nvcc)"
 fi
 
-echo "Building test_quota_isolation..."
-"$NVCC" -std=c++17 -O2 -arch=native --cudart=shared "$repo_root/test/test_quota_isolation.cu" -o "$TEST_BIN" -lcuda -L/usr/local/cuda/lib64/stubs
+echo "Building quota_isolation_workload..."
+"$NVCC" -std=c++17 -O2 -arch=native --cudart=shared "$repo_root/test/quota_isolation_workload.cu" -o "$TEST_BIN" -lcuda -L/usr/local/cuda/lib64/stubs
 
 QUOTA_CONF="$WORK_DIR/quotas.conf"
 cat > "$QUOTA_CONF" <<'EOF'
