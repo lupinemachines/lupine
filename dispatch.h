@@ -17,9 +17,10 @@ int lupine_h2_preface_check(const unsigned char *data, size_t len);
 // exists. The socket is only peeked at: an HTTP/2 preface leaves every byte
 // in place for the nghttp2 session and returns 0. Anything else is answered
 // as a single HTTP/1.x request and returns 1 with the connection fully served.
-// HTTP/1.x reads and writes use a short deadline. Returns -1 when the peer
-// disconnects before the protocol is decidable or the socket fails; the caller
-// closes the socket for every nonzero result.
+// HTTP/1.x reads and writes and partial HTTP/2 prefaces use a short deadline.
+// Returns -1 when the peer disconnects before the protocol is decidable, stalls
+// mid-preface, or the socket fails; the caller closes the socket for every
+// nonzero result.
 using lupine_metrics_handler = std::string (*)();
 
 int lupine_connection_dispatch(lupine_socket_t connfd,

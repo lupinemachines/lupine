@@ -528,10 +528,14 @@ void test_server_accept_loop_survives_abrupt_disconnects() {
     check(false, "accept-loop listener");
     return;
   }
-  const rpc_http2_server_metadata meta = {"12.5-test"};
+  struct accept_state {
+    rpc_http2_server_metadata meta = {"12.5-test"};
+    std::atomic<int> active_handlers{0};
+    std::atomic<bool> option_failed{false};
+  };
+  auto state = std::make_shared<accept_state>();
   std::atomic<bool> stop{false};
-  std::atomic<int> active_handlers{0};
-  std::thread accept_loop([&] {
+  std::thread accept_loop([&sock, &stop, state] {
     while (!stop.load(std::memory_order_acquire)) {
       if (!lupine_test_wait_readable(sock.fd, 10)) {
         continue;
@@ -540,13 +544,15 @@ void test_server_accept_loop_survives_abrupt_disconnects() {
       if (connfd == LUPINE_INVALID_SOCKET) {
         continue;
       }
-      lupine_socket_apply_transport_options(connfd);
-      active_handlers.fetch_add(1, std::memory_order_acq_rel);
-      std::thread([connfd, &meta, &active_handlers] {
-        if (lupine_connection_dispatch(connfd, &meta) == 0) {
+      if (lupine_socket_apply_transport_options(connfd) < 0) {
+        state->option_failed.store(true, std::memory_order_release);
+      }
+      state->active_handlers.fetch_add(1, std::memory_order_acq_rel);
+      std::thread([connfd, state] {
+        if (lupine_connection_dispatch(connfd, &state->meta) == 0) {
           conn_t conn = {};
           rpc_conn_init(&conn, connfd, 1);
-          int init = rpc_http2_server_init_with_metadata(&conn, &meta);
+          int init = rpc_http2_server_init_with_metadata(&conn, &state->meta);
           if (init > 0) {
             (void)rpc_http2_server_graceful_shutdown(&conn);
           } else if (init == 0) {
@@ -558,7 +564,7 @@ void test_server_accept_loop_survives_abrupt_disconnects() {
         } else {
           lupine_socket_close(connfd);
         }
-        active_handlers.fetch_sub(1, std::memory_order_acq_rel);
+        state->active_handlers.fetch_sub(1, std::memory_order_acq_rel);
       }).detach();
     }
   });
@@ -604,14 +610,14 @@ void test_server_accept_loop_survives_abrupt_disconnects() {
         done = rpc_http2_client_probe(&conn) != nullptr;
       } else {
         const char partial[] = "PRI * HTTP";
-        send(fd, partial, static_cast<int>(sizeof(partial) - 1),
-             LUPINE_TEST_MSG_NOSIGNAL);
+        const int partial_len = static_cast<int>(sizeof(partial) - 1);
+        done = send(fd, partial, partial_len, LUPINE_TEST_MSG_NOSIGNAL) ==
+               partial_len;
         if (i == 2) {
           (void)shutdown(fd, LUPINE_TEST_SHUT_WR);
           lupine_socket_close(fd);
           conn.connfd = LUPINE_INVALID_SOCKET;
         }
-        done = true;
       }
       // rpc_conn_destroy uses SO_LINGER=0 (abortive RST) when connfd is live.
       rpc_conn_destroy(&conn);
@@ -621,19 +627,67 @@ void test_server_accept_loop_survives_abrupt_disconnects() {
       ok = check_healthy();
     }
   }
-  check(ok, "accept loop serves new clients after repeated abrupt disconnects");
+  check(ok && !state->option_failed.load(std::memory_order_acquire),
+        "accept loop serves new clients after repeated abrupt disconnects");
 
   stop.store(true, std::memory_order_release);
   accept_loop.join();
   lupine_socket_close(sock.fd);
 
   auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (active_handlers.load(std::memory_order_acquire) != 0 &&
+  while (state->active_handlers.load(std::memory_order_acquire) != 0 &&
          std::chrono::steady_clock::now() < deadline) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
-  check(active_handlers.load(std::memory_order_acquire) == 0,
+  check(state->active_handlers.load(std::memory_order_acquire) == 0,
         "abrupt disconnects leave no wedged server handler threads");
+}
+
+// Concurrent callers racing rpc_close_transport_socket must serialize http2
+// teardown and socket closure under one owner so a loser cannot invoke
+// CancelIoEx or join against a closed or reused socket handle.
+void test_concurrent_close_transport_socket() {
+  bool ok = true;
+  for (int iter = 0; iter < 16 && ok; ++iter) {
+    lupine_socket_t fds[2];
+    if (!lupine_test_connected_pair(fds)) {
+      ok = false;
+      break;
+    }
+    conn_t client = {}, server = {};
+    rpc_conn_init(&client, fds[0], 0);
+    rpc_conn_init(&server, fds[1], 1);
+    std::thread srv(
+        [&] { (void)rpc_http2_server_init_with_metadata(&server, nullptr); });
+    ok = rpc_http2_client_init(&client) == 0 &&
+         rpc_http2_client_await_ready(&client) == 0;
+    srv.join();
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::thread closers[4];
+    for (auto &t : closers) {
+      t = std::thread([&] {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        rpc_close_transport_socket(&client);
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto &t : closers) {
+      t.join();
+    }
+    ok =
+        ok && client.connfd == LUPINE_INVALID_SOCKET && client.http2 == nullptr;
+    rpc_conn_destroy(&client);
+    rpc_conn_destroy(&server);
+  }
+  check(ok, "concurrent rpc_close_transport_socket tears down once cleanly");
 }
 
 } // namespace
@@ -642,6 +696,7 @@ int main() {
   test_client_dial_starts_the_socket_layer();
   test_teardown_completes_after_an_abrupt_peer_close();
   test_server_accept_loop_survives_abrupt_disconnects();
+  test_concurrent_close_transport_socket();
   test_fleet_publication_and_bulk_lanes();
   test_workload_id();
   test_ipv6_endpoints();

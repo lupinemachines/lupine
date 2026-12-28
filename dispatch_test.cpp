@@ -45,10 +45,6 @@ bool send_all(lupine_socket_t fd, const void *data, size_t size) {
   return true;
 }
 
-bool make_pair(lupine_socket_t fds[2]) {
-  return lupine_test_connected_pair(fds);
-}
-
 std::string read_response(lupine_socket_t fd) {
   std::string response;
   char chunk[1024];
@@ -81,7 +77,7 @@ void test_preface_check() {
 
 void test_preface_reaches_rpc_with_nothing_consumed() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -107,7 +103,7 @@ void test_preface_reaches_rpc_with_nothing_consumed() {
 
 void test_split_preface_still_dispatches_to_rpc() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -128,7 +124,7 @@ void test_split_preface_still_dispatches_to_rpc() {
 void test_truncated_preface_close_fails_promptly() {
   for (bool abortive : {false, true}) {
     lupine_socket_t fds[2];
-    if (!make_pair(fds)) {
+    if (!lupine_test_connected_pair(fds)) {
       check(false, "connected socket pair");
       return;
     }
@@ -146,9 +142,19 @@ void test_truncated_preface_close_fails_promptly() {
     auto result = std::async(std::launch::async, [&]() {
       return lupine_connection_dispatch(fds[0], &kMetadata);
     });
-    bool finished =
-        result.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
-    check(finished && result.get() == -1,
+    // Platforms with POLLRDHUP or WSAPoll POLLHUP detect FIN immediately, well
+    // before the 2s partial-preface deadline.
+#if defined(__linux__) || defined(_WIN32)
+    constexpr auto kLimit = std::chrono::milliseconds(1000);
+#else
+    constexpr auto kLimit = std::chrono::seconds(5);
+#endif
+    if (result.wait_for(kLimit) != std::future_status::ready) {
+      check(false, abortive ? "truncated preface with RST timed out"
+                            : "truncated preface with FIN timed out");
+      std::exit(1);
+    }
+    check(result.get() == -1,
           abortive ? "truncated preface with RST fails dispatch"
                    : "truncated preface with FIN fails dispatch");
     lupine_socket_close(fds[0]);
@@ -157,7 +163,7 @@ void test_truncated_preface_close_fails_promptly() {
 
 void test_http1_get_root() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -179,7 +185,7 @@ void test_http1_get_root() {
 
 void test_http1_head_root_has_no_body() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -197,7 +203,7 @@ void test_http1_head_root_has_no_body() {
 
 void test_http1_unknown_path_is_404() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -215,7 +221,7 @@ void test_http1_unknown_path_is_404() {
 
 void test_http1_metrics_handler() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }
@@ -239,7 +245,7 @@ void test_http1_metrics_handler() {
 
 void test_closed_peer_fails_dispatch() {
   lupine_socket_t fds[2];
-  if (!make_pair(fds)) {
+  if (!lupine_test_connected_pair(fds)) {
     check(false, "connected socket pair");
     return;
   }

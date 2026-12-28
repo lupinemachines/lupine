@@ -421,7 +421,6 @@ int client_handler(lupine_socket_t connfd) {
   if (!lupine_server_checkpoint_connection_ready(
           rpc_http2_workload_id(&conn))) {
     LUPINE_LOG_ERROR("Failed to restore connection checkpoint.");
-    lupine_server_cleanup_connection(&conn);
     rpc_conn_destroy(&conn);
     return lupine_server_checkpoint_child_finish();
   }

@@ -7,9 +7,11 @@
 // RPC/non-RPC split is decided by the request route, not the HTTP version:
 // this file only detects the framing.
 //
-// Protocol detection blocks until enough bytes arrive to classify the
-// connection. Once classified as HTTP/1.x, reads and writes use a short
-// application deadline so a stalled scrape only occupies its own child briefly.
+// Protocol detection blocks until the first bytes arrive. Once a partial
+// HTTP/2 preface arrives, peer close or a short deadline fails dispatch so a
+// truncated preface cannot park a connection handler indefinitely. Once
+// classified as HTTP/1.x, reads and writes use a short application deadline so
+// a stalled scrape only occupies its own child briefly.
 
 #include "dispatch.h"
 
@@ -25,41 +27,24 @@ namespace {
 constexpr char kH2Preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 constexpr size_t kH2PrefaceLength = sizeof(kH2Preface) - 1;
 constexpr size_t kMaxHttp1RequestBytes = 8192;
-constexpr auto kPrefaceTimeout = std::chrono::seconds(5);
+constexpr auto kPartialPrefaceTimeout = std::chrono::seconds(2);
 
-// Waits until `fd` is readable, the peer closes, or `timeout_ms` elapses.
-// Returns >0 when ready, 0 on timeout, and <0 on poll error.
-int wait_for_preface(lupine_socket_t fd, int timeout_ms, bool *peer_closed) {
-  *peer_closed = false;
+// Non-blocking check for whether the peer closed or errored while a partial
+// preface remains unread in the socket buffer.
+bool peer_closed_write(lupine_socket_t fd) {
 #ifdef _WIN32
-  WSAPOLLFD pfd = {};
-  pfd.fd = fd;
-  pfd.events = POLLRDNORM;
-  int rc = WSAPoll(&pfd, 1, timeout_ms);
-  if (rc > 0) {
-    *peer_closed = (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
-  }
-  return rc;
+  WSAPOLLFD pfd = {fd, POLLRDNORM, 0};
+  return WSAPoll(&pfd, 1, 0) > 0 &&
+         (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
 #else
-  pollfd pfd = {};
-  pfd.fd = fd;
 #ifdef POLLRDHUP
-  pfd.events = POLLIN | POLLRDHUP;
+  constexpr short kRdHup = POLLRDHUP;
 #else
-  pfd.events = POLLIN;
+  constexpr short kRdHup = 0;
 #endif
-  int rc;
-  do {
-    rc = poll(&pfd, 1, timeout_ms);
-  } while (rc < 0 && errno == EINTR);
-  if (rc > 0) {
-    short closed_mask = POLLHUP | POLLERR | POLLNVAL;
-#ifdef POLLRDHUP
-    closed_mask |= POLLRDHUP;
-#endif
-    *peer_closed = (pfd.revents & closed_mask) != 0;
-  }
-  return rc;
+  pollfd pfd = {fd, static_cast<short>(POLLIN | kRdHup), 0};
+  return poll(&pfd, 1, 0) > 0 &&
+         (pfd.revents & (kRdHup | POLLHUP | POLLERR | POLLNVAL)) != 0;
 #endif
 }
 
@@ -187,22 +172,8 @@ int lupine_h2_preface_check(const unsigned char *data, size_t len) {
 int lupine_connection_dispatch(lupine_socket_t connfd,
                                const rpc_http2_server_metadata *metadata,
                                lupine_metrics_handler metrics) {
-  const auto deadline = std::chrono::steady_clock::now() + kPrefaceTimeout;
+  std::chrono::steady_clock::time_point partial_deadline{};
   for (;;) {
-    auto now = std::chrono::steady_clock::now();
-    if (now >= deadline) {
-      return -1;
-    }
-    auto remaining_ms =
-        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now)
-            .count();
-    bool peer_closed = false;
-    int ready = wait_for_preface(
-        connfd, remaining_ms > 0 ? static_cast<int>(remaining_ms) : 1,
-        &peer_closed);
-    if (ready <= 0) {
-      return -1;
-    }
     unsigned char data[kH2PrefaceLength];
     ssize_t received = peek_bytes(connfd, data, sizeof(data));
     if (received < 0 && lupine_socket_error_is_intr()) {
@@ -218,19 +189,18 @@ int lupine_connection_dispatch(lupine_socket_t connfd,
     if (verdict < 0) {
       return serve_http1(connfd, metadata, metrics);
     }
-    // A partial preface cannot complete after the peer closes its write side;
-    // re-peek once in case the final bytes arrived ahead of FIN.
-    if (peer_closed) {
-      received = peek_bytes(connfd, data, sizeof(data));
-      if (received > 0 &&
-          lupine_h2_preface_check(data, static_cast<size_t>(received)) > 0) {
-        return 0;
-      }
+    if (peer_closed_write(connfd)) {
+      return -1;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (partial_deadline == std::chrono::steady_clock::time_point{}) {
+      partial_deadline = now + kPartialPrefaceTimeout;
+    } else if (now >= partial_deadline) {
       return -1;
     }
     // A preface prefix shorter than 24 bytes: the bytes stay queued because
-    // of MSG_PEEK, so another poll/peek returns immediately. Sleep instead of
-    // spinning while the remainder is in flight.
+    // of MSG_PEEK, so another blocking peek returns immediately. Sleep
+    // instead of spinning while the remainder is in flight.
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
 }
