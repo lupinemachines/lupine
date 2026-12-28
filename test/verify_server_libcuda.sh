@@ -1,94 +1,78 @@
 #!/usr/bin/env bash
-# Verify libcuda.so.1 dynamic-linker resolution order in a lupine-server image.
-# Runs in a GPU-less container so it works on CPU CI runners and GPU hosts alike.
+# Verify libcuda.so.1 resolution order in a lupine-server image (GPU-less safe).
 set -euo pipefail
 
-if [[ $# -ne 1 ]]; then
-  echo "usage: $0 <server-image>" >&2
-  exit 2
-fi
+[[ $# -eq 1 ]] || { echo "usage: $0 <server-image>" >&2; exit 2; }
 
-image="$1"
-
-docker run --rm \
-  -e NVIDIA_VISIBLE_DEVICES=void \
-  --entrypoint bash \
-  "$image" -lc '
+docker run --rm -e NVIDIA_VISIBLE_DEVICES=void --entrypoint bash "$1" -lc '
 set -euo pipefail
 
-resolve_libcuda() {
-  local target="$1"
-  local ldd_out
-  ldd_out="$(ldd "$target")"
-  if grep -q "not found" <<<"$ldd_out"; then
-    echo "FAIL: unresolved shared library for $target:" >&2
-    echo "$ldd_out" >&2
-    exit 1
-  fi
-  awk '\''$1 == "libcuda.so.1" { print $3; exit }'\'' <<<"$ldd_out"
-}
+bin=/opt/lupine/bin/lupine_driver_server
+lib=/opt/lupine/lib/liblupine-server.so
+compat=/usr/local/cuda/compat
+test -x "$bin" && test -e "$lib" && test -e "$compat/libcuda.so.1"
 
 assert_libcuda() {
-  local label="$1"
-  local target="$2"
-  local expected_pattern="$3"
-  local actual
-  actual="$(resolve_libcuda "$target")"
-  if [[ ! "$actual" =~ $expected_pattern ]]; then
-    echo "FAIL ($label): $target resolved libcuda.so.1 to '\''$actual'\'', expected pattern '\''$expected_pattern'\''" >&2
-    exit 1
-  fi
+  local label="$1" target="$2" pattern="$3" out actual
+  out="$(ldd "$target")"
+  ! grep -q "not found" <<<"$out" || { echo "FAIL ($label): $out" >&2; exit 1; }
+  actual="$(awk '\''$1 == "libcuda.so.1" { print $3; exit }'\'' <<<"$out")"
+  [[ "$actual" =~ $pattern ]] || { echo "FAIL ($label): $target -> $actual (want $pattern)" >&2; exit 1; }
   echo "OK ($label): $target -> $actual"
 }
 
-test -x /opt/lupine/bin/lupine_driver_server
-test -e /opt/lupine/lib/liblupine-server.so
-test -e /usr/local/cuda/compat/libcuda.so.1
+install_fake_host() {
+  mkdir -p "$1"
+  cp -L "$compat/libcuda.so.1" "$1/libcuda.so.999.00.00"
+  ln -sfn libcuda.so.999.00.00 "$1/libcuda.so.1"
+}
 
 # 1. LD_LIBRARY_PATH must not unconditionally put CUDA compat ahead of the host driver.
 case ":${LD_LIBRARY_PATH:-}:" in
   *:/usr/local/cuda/compat:*|*:/usr/local/cuda-*/compat:*)
-    echo "FAIL: LD_LIBRARY_PATH must not include CUDA compat: ${LD_LIBRARY_PATH}" >&2
-    exit 1
-    ;;
+    echo "FAIL: LD_LIBRARY_PATH includes CUDA compat: ${LD_LIBRARY_PATH}" >&2; exit 1 ;;
 esac
-echo "OK (env): LD_LIBRARY_PATH=${LD_LIBRARY_PATH:-}"
 
-# 2. Without a host driver (AMD-only / GPU-less host), compat serves as the fallback.
-assert_libcuda "no-host-fallback-bin" /opt/lupine/bin/lupine_driver_server "^/usr/local/cuda/compat/libcuda\.so\.1$"
-assert_libcuda "no-host-fallback-lib" /opt/lupine/lib/liblupine-server.so "^/usr/local/cuda/compat/libcuda\.so\.1$"
+# 2. GPU-less / AMD-only fallback resolves via zzz-cuda-compat.conf.
+assert_libcuda "no-host-bin" "$bin" "^$compat/libcuda\.so\.1$"
+assert_libcuda "no-host-lib" "$lib" "^$compat/libcuda\.so\.1$"
 
-# 3. Host driver injected into /usr/lib/<multiarch> wins after ldconfig (both
-#    with Ubuntu multiarch conf alone and with NCT 00-nvcr-*.conf).
 case "$(dpkg --print-architecture)" in
-  amd64) multiarch="x86_64-linux-gnu" ;;
-  arm64) multiarch="aarch64-linux-gnu" ;;
+  amd64) multiarch=x86_64-linux-gnu ;;
+  arm64) multiarch=aarch64-linux-gnu ;;
   *) echo "Unsupported architecture: $(dpkg --print-architecture)" >&2; exit 1 ;;
 esac
+host_dir="/usr/lib/$multiarch"
 
-host_dir="/usr/lib/${multiarch}"
-cp -L /usr/local/cuda/compat/libcuda.so.1 "${host_dir}/libcuda.so.999.00.00"
-ln -sfn libcuda.so.999.00.00 "${host_dir}/libcuda.so.1"
+# 3. NCT 1.18.1+ Arch-style /usr/lib mount with zz-nvcr-*.conf beats zzz-cuda-compat.conf.
+install_fake_host /usr/lib
+printf "%s\n" "/lib/$multiarch" "$host_dir" /lib /usr/lib > /etc/ld.so.conf.d/zz-nvcr-test.conf
 ldconfig
-assert_libcuda "host-multiarch-ldconfig" /opt/lupine/bin/lupine_driver_server "^(/usr)?/lib/${multiarch}/libcuda\.so\.1$"
-assert_libcuda "host-multiarch-ldconfig-lib" /opt/lupine/lib/liblupine-server.so "^(/usr)?/lib/${multiarch}/libcuda\.so\.1$"
+assert_libcuda "nct-zz-nvcr-usr-lib" "$bin" "^(/usr)?/lib/libcuda\.so\.1$"
+rm -f /usr/lib/libcuda.so.999.00.00 /usr/lib/libcuda.so.1 /etc/ld.so.conf.d/zz-nvcr-test.conf
 
-printf "%s\n" "${host_dir}" > /etc/ld.so.conf.d/00-nvcr-test.conf
+# 4. Multiarch host mount (plain ldconfig, 00-nvcr, 00-compat, and legacy direct-arg ldconfig).
+install_fake_host "$host_dir"
 ldconfig
-assert_libcuda "host-nct-nvcr" /opt/lupine/bin/lupine_driver_server "^(/usr)?/lib/${multiarch}/libcuda\.so\.1$"
+assert_libcuda "host-multiarch-bin" "$bin" "^(/usr)?/lib/$multiarch/libcuda\.so\.1$"
+assert_libcuda "host-multiarch-lib" "$lib" "^(/usr)?/lib/$multiarch/libcuda\.so\.1$"
 
-# 4. When NCT enable-cuda-compat adds 00-compat-*.conf (older host driver),
-#    compat takes precedence over the older host driver.
-printf "%s\n" "/usr/local/cuda/compat" > /etc/ld.so.conf.d/00-compat-test.conf
+printf "%s\n" "$host_dir" > /etc/ld.so.conf.d/00-nvcr-test.conf
 ldconfig
-assert_libcuda "older-host-nct-compat" /opt/lupine/bin/lupine_driver_server "^/usr/local/cuda/compat/libcuda\.so\.1$"
+assert_libcuda "host-00-nvcr" "$bin" "^(/usr)?/lib/$multiarch/libcuda\.so\.1$"
 
+printf "%s\n" "$compat" > /etc/ld.so.conf.d/00-compat-test.conf
+ldconfig
+assert_libcuda "older-host-00-compat" "$bin" "^$compat/libcuda\.so\.1$"
 rm -f /etc/ld.so.conf.d/00-compat-test.conf /etc/ld.so.conf.d/00-nvcr-test.conf
-ldconfig
 
-# 5. Legacy NVIDIA runtimes mounting /usr/local/nvidia/lib64 take precedence via LD_LIBRARY_PATH.
-mkdir -p /usr/local/nvidia/lib64
-cp -L /usr/local/cuda/compat/libcuda.so.1 /usr/local/nvidia/lib64/libcuda.so.999.00.00
-ln -sfn libcuda.so.999.00.00 /usr/local/nvidia/lib64/libcuda.so.1
-assert_libcuda "legacy-nvidia-lib64" /opt/lupine/bin/lupine_driver_server "^/usr/local/nvidia/lib64/libcuda\.so\.1$"
+ldconfig "$host_dir"
+assert_libcuda "legacy-ldconfig-host" "$bin" "^(/usr)?/lib/$multiarch/libcuda\.so\.1$"
+
+ldconfig "$compat" "$host_dir"
+assert_libcuda "legacy-ldconfig-compat" "$bin" "^$compat/libcuda\.so\.1$"
+
+# 5. Legacy /usr/local/nvidia/lib64 mount wins via LD_LIBRARY_PATH.
+install_fake_host /usr/local/nvidia/lib64
+assert_libcuda "legacy-nvidia-lib64" "$bin" "^/usr/local/nvidia/lib64/libcuda\.so\.1$"
 '

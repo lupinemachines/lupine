@@ -202,12 +202,13 @@ LABEL org.opencontainers.image.source="https://github.com/lupinemachines/lupine"
 LABEL org.opencontainers.image.version="${CUDA_VERSION}-rocm-${ROCM_VERSION}-ubuntu${UBUNTU_VERSION}"
 
 # Register /usr/local/cuda/compat as the lowest-priority ldconfig fallback
-# instead of putting it in LD_LIBRARY_PATH. When NVIDIA Container Toolkit
-# injects the host driver into /usr/lib/<multiarch> (or a legacy runtime mounts
-# /usr/local/nvidia/lib64), the host driver wins by default; NCT's
-# enable-cuda-compat hook (00-compat-*.conf) can still promote compat on older
-# host drivers; and the unified binary still starts on AMD-only hosts where no
-# NVIDIA driver is mounted.
+# (zzz-* sorts after NVIDIA Container Toolkit's zz-nvcr-*.conf) instead of
+# putting it in LD_LIBRARY_PATH. Host drivers injected into /usr/lib* (with
+# ldconfig) or /usr/local/nvidia/lib64 win by default; NCT's enable-cuda-compat
+# hook (00-compat-*.conf) can still promote compat on older host drivers; and
+# AMD-only hosts still start without a mounted NVIDIA driver. If a host
+# bind-mounts libcuda.so.1 without running ldconfig, prepend its dir to
+# LD_LIBRARY_PATH.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -244,7 +245,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          apt-get install -y --no-install-recommends hip-runtime-amd; \
          apt-get purge -y amdgpu-install; \
        fi \
-    && printf '%s\n' '/usr/local/cuda/compat' > /etc/ld.so.conf.d/zz-cuda-compat.conf \
+    && printf '%s\n' '/usr/local/cuda/compat' > /etc/ld.so.conf.d/zzz-cuda-compat.conf \
     && ldconfig \
     && apt-get purge -y wget \
     && apt-get autoremove -y \
