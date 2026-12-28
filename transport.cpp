@@ -183,6 +183,7 @@ struct client_transport_state {
   std::array<lupine_client_endpoint, kTransportCapacity> endpoints;
   std::array<lupine_bulk_lanes, kTransportCapacity> bulk = {};
   std::array<bool, kTransportCapacity> bulk_dialed = {};
+  std::array<bool, kTransportCapacity> bulk_dialing = {};
   std::array<shared_channel, kTransportCapacity> shared;
   std::array<std::thread, kTransportCapacity> checkpoint_threads;
   std::atomic<unsigned int> count{0};
@@ -998,15 +999,28 @@ lupine_bulk_lanes *lupine_client_transport_bulk_lanes(conn_t *conn) {
     return nullptr;
   }
   auto index = static_cast<unsigned int>(conn->logical_index);
-  if (index >= state.count || conn != &state.connections[index]) {
+  while (index < state.count && conn == &state.connections[index] &&
+         !state.shutting_down && state.bulk_dialing[index]) {
+    pthread_cond_wait(&state.teardown_cv, &state.mutex);
+  }
+  if (index >= state.count || conn != &state.connections[index] ||
+      state.shutting_down) {
     pthread_mutex_unlock(&state.mutex);
     return nullptr;
   }
-  if (!state.bulk_dialed[index] && !state.shutting_down) {
-    state.bulk_dialed[index] = true;
-    dial_bulk_lanes(state, conn, index);
-  }
   lupine_bulk_lanes *lanes = &state.bulk[index];
+  if (!state.bulk_dialed[index]) {
+    state.bulk_dialed[index] = true;
+    state.bulk_dialing[index] = true;
+    // Release state.mutex while spawning and joining dialer threads: a thread
+    // exiting under the Windows loader lock can acquire state.mutex via
+    // lupine_client_transport_retire_lane().
+    pthread_mutex_unlock(&state.mutex);
+    dial_bulk_lanes(state, conn, index);
+    pthread_mutex_lock(&state.mutex);
+    state.bulk_dialing[index] = false;
+    pthread_cond_broadcast(&state.teardown_cv);
+  }
   pthread_mutex_unlock(&state.mutex);
   // A copy holding them may be waiting for a host function whose flush asks
   // for them here, so a busy pool is returned without waiting: it was usable
@@ -1177,6 +1191,10 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
   state.count = 0;
   for (unsigned int i = 0; i < count; ++i) {
     lupine_client_transport_close_connection(&state.connections[i]);
+  }
+  while (std::any_of(state.bulk_dialing.begin(), state.bulk_dialing.end(),
+                     [](bool dialing) { return dialing; })) {
+    pthread_cond_wait(&state.teardown_cv, &state.mutex);
   }
   pthread_mutex_unlock(&state.mutex);
 

@@ -756,6 +756,30 @@ if(BUILD_TESTING)
             ${CUDAToolkit_INCLUDE_DIRS})
         lupine_apply_sanitizer(deviceptr_allocations_test)
         add_test(NAME deviceptr_allocations_test COMMAND deviceptr_allocations_test)
+
+        if(TARGET lupine_cuda_client)
+            add_executable(export_table_test
+                ${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_table.cpp)
+            target_include_directories(export_table_test PRIVATE
+                ${CMAKE_CURRENT_SOURCE_DIR})
+            target_link_libraries(export_table_test PRIVATE ${CMAKE_DL_LIBS})
+            lupine_apply_sanitizer(export_table_test)
+            if(WIN32)
+                target_link_libraries(export_table_test PRIVATE ws2_32)
+                add_library(export_table_dllmain_helper SHARED
+                    ${CMAKE_CURRENT_SOURCE_DIR}/test/test_export_table_dllmain.cpp)
+                add_test(NAME export_table_test
+                    COMMAND export_table_test
+                            $<TARGET_FILE:lupine_cuda_client>
+                            $<TARGET_FILE:export_table_dllmain_helper>)
+            else()
+                add_test(NAME export_table_test
+                    COMMAND export_table_test $<TARGET_FILE:lupine_cuda_client>)
+            endif()
+            lupine_scaled_timeout(export_table_timeout 10)
+            set_tests_properties(export_table_test PROPERTIES
+                TIMEOUT ${export_table_timeout})
+        endif()
     endif()
 
     add_executable(transport_test

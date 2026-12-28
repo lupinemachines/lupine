@@ -9,6 +9,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstdarg>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -2778,6 +2779,22 @@ std::string lupine_uuid_hex(const CUuuid *uuid) {
   return out;
 }
 
+#if defined(_WIN32)
+static bool lupine_windows_in_loader_callout() {
+  using rtl_bool_fn = BOOLEAN(NTAPI *)();
+  HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+  if (ntdll == nullptr) {
+    return false;
+  }
+  auto in_callout = reinterpret_cast<rtl_bool_fn>(
+      GetProcAddress(ntdll, "RtlIsThreadWithinLoaderCallout"));
+  auto shutting_down = reinterpret_cast<rtl_bool_fn>(
+      GetProcAddress(ntdll, "RtlDllShutdownInProgress"));
+  return (in_callout != nullptr && in_callout() != 0) ||
+         (shutting_down != nullptr && shutting_down() != 0);
+}
+#endif
+
 static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
   static const bool enabled =
       lupine_env_flag("LUPINE_REMOTE_PRIVATE_EXPORTS", true);
@@ -2793,6 +2810,26 @@ static const void *lupine_remote_private_export_table(const CUuuid *uuid) {
   if (answered.find(uuid_hex, table)) {
     return table;
   }
+#if defined(_WIN32)
+  // Opening the RPC transport spawns worker threads and blocks on handshake
+  // completion, which deadlocks under the Windows OS loader lock (DllMain /
+  // DLL static initializers) or during process shutdown.
+  if (lupine_windows_in_loader_callout()) {
+    LUPINE_TRACE_LOG("LUPINE skipping remote cuGetExportTable metadata during "
+                     "Windows loader callout uuid="
+                     << uuid_hex);
+    return nullptr;
+  }
+#endif
+  static thread_local bool in_remote_export_query = false;
+  if (in_remote_export_query) {
+    return nullptr;
+  }
+  struct remote_export_guard {
+    bool &active;
+    explicit remote_export_guard(bool &flag) : active(flag) { active = true; }
+    ~remote_export_guard() { active = false; }
+  } guard(in_remote_export_query);
 
   conn_t *conn = rpc_client_get_connection(0);
   CUresult result = CUDA_ERROR_UNKNOWN;
@@ -7075,10 +7112,17 @@ static const void *lupine_get_integrity_check_table() {
   return table;
 }
 
+extern "C" void lupine_error_log_vprintf(const char *, int, const char *,
+                                         va_list) {}
+extern "C" void lupine_error_log_set_thread_override(int) {}
+
 extern "C" CUresult cuGetExportTable(const void **ppExportTable,
                                      const CUuuid *pExportTableId) {
   auto fp = [](auto *f) { return reinterpret_cast<const void *>(f); };
   auto sz = [](size_t n) { return reinterpret_cast<const void *>(n); };
+  static const void *kErrorLog[3] = {sz(sizeof(kErrorLog)),
+                                     fp(&lupine_error_log_vprintf),
+                                     fp(&lupine_error_log_set_thread_override)};
   static const void *kToolsTls[4] = {
       sz(sizeof(kToolsTls)), fp(&lupine_stub_return_zero),
       fp(&lupine_stub_return_zero_1), fp(&lupine_stub_return_zero_1)};
@@ -7141,6 +7185,9 @@ extern "C" CUresult cuGetExportTable(const void **ppExportTable,
       {{0x26, 0x3e, 0x88, 0x60, 0x7c, 0xd2, 0x61, 0x43, 0x92, 0xf6, 0xbb, 0xd5,
         0x00, 0x6d, 0xfa, 0x7e},
        kCtxChecks.data()},
+      {{0xf8, 0xcf, 0xf9, 0x51, 0x21, 0x46, 0x8b, 0x4e, 0xb9, 0xe2, 0xfb, 0x46,
+        0x9e, 0x7c, 0x0d, 0xd9},
+       kErrorLog},
   };
 
   if (pExportTableId != nullptr) {
@@ -7290,7 +7337,11 @@ void rpc_close(conn_t *conn) { lupine_client_transport_close_connection(conn); }
 static void lupine_rpc_shutdown() { lupine_client_transport_close(); }
 
 #ifdef _WIN32
-static void lupine_rpc_destructor() { lupine_rpc_shutdown(); }
+static void lupine_rpc_destructor() {
+  if (!lupine_windows_in_loader_callout()) {
+    lupine_rpc_shutdown();
+  }
+}
 static const int lupine_rpc_destructor_registration =
     std::atexit(lupine_rpc_destructor);
 #else

@@ -475,7 +475,13 @@ struct rpc_thread_lane {
   }
 };
 
-static thread_local rpc_thread_lane rpc_tls_lane;
+// Construct lazily on first per-thread RPC so unrelated threads (including
+// internal dialer threads and Windows threads outside CUDA) do not register
+// thread-exit destructors that retire lanes under the Windows loader lock.
+uint64_t rpc_current_thread_lane_id() {
+  static thread_local rpc_thread_lane lane;
+  return lane.id;
+}
 
 struct rpc_read_frame {
   int32_t stream_id = -1;
@@ -1080,8 +1086,8 @@ int rpc_write_start_request_on(conn_t *conn, const int op, uintptr_t key,
   // other. Every request waits only on requests written before it.
   conn->write_dependency = client && !scoped ? conn->issued_async_sequence : 0;
   conn->write_awaited = false;
-  conn->write_stream_id =
-      rpc_http2_lane_stream(conn, host_writes ? ~uint64_t{0} : rpc_tls_lane.id);
+  conn->write_stream_id = rpc_http2_lane_stream(
+      conn, host_writes ? ~uint64_t{0} : rpc_current_thread_lane_id());
   if (conn->write_stream_id < 0) {
     rpc_release_write_builder(conn, request_nested_in_response);
     pthread_mutex_unlock(&conn->call_mutex);

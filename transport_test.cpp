@@ -520,6 +520,12 @@ void test_connection_library() {
 } // namespace
 
 int main() {
+  // Mirror cuda_client's lane-retirement hook so dialing bulk lanes exercises
+  // thread-exit lane retirement concurrently with transport state locking.
+  const rpc_lifecycle_hooks hooks = {
+      nullptr, lupine_client_transport_retire_lane, nullptr, nullptr};
+  check(rpc_set_lifecycle_hooks(&hooks) == 0,
+        "lifecycle lane-retirement hook installs cleanly");
   test_client_dial_starts_the_socket_layer();
   test_teardown_completes_after_an_abrupt_peer_close();
   test_fleet_publication_and_bulk_lanes();
