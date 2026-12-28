@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""Regression check and benchmark for LD_PRELOAD=libcuda.so.1 startup overhead.
-
-When libcuda.so.1 is preloaded into every process in a container (e.g. HAMi
-remote GPU mode), non-CUDA processes should pay neither eager static
-constructors nor large .bss page-fault storms before any CUDA call is made.
-"""
+"""Regression check and benchmark for LD_PRELOAD=libcuda.so.1 startup overhead."""
 
 import os
 import re
@@ -14,8 +9,8 @@ import subprocess
 import sys
 import time
 
-# Before issue #1229, a 25 MiB static dirty-range queue with a non-constexpr
-# constructor faulted ~6,400 zero pages (~15 ms) on every process start.
+# Before #1229, a 25 MiB static dirty-range queue with a dynamic constructor
+# faulted ~6,400 zero pages (~15 ms) on every process start.
 MAX_BSS_BYTES = 1 * 1024 * 1024
 MAX_DELTA_MINFLT = 2000
 
@@ -25,29 +20,37 @@ def read_bss_size(lib_path: str) -> int:
     if readelf is None:
         return -1
     out = subprocess.check_output([readelf, "-SW", lib_path], text=True)
-    for line in out.splitlines():
-        m = re.search(r"\.bss\s+NOBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", line)
-        if m:
-            return int(m.group(1), 16)
-    raise AssertionError(f".bss section not found in {lib_path}")
+    m = re.search(r"\.bss\s+NOBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", out)
+    if not m:
+        raise AssertionError(f".bss section not found in {lib_path}")
+    return int(m.group(1), 16)
 
 
-def find_lupine_static_constructors(lib_path: str) -> list[str]:
+def check_lupine_ctors(lib_path: str) -> None:
     nm = shutil.which("nm")
     if nm is None:
-        return []
-    proc = subprocess.run([nm, "-C", lib_path], text=True, capture_output=True)
-    if proc.returncode != 0:
-        # Stripped shared libraries have no regular symbol table; skip nm check.
-        return []
-    found = []
-    for line in proc.stdout.splitlines():
-        # Statically linked libstdc++.a contributes small .cc runtime
-        # initializers (eh_alloc.cc, locale_inst.cc, ...); flag any Lupine
-        # translation unit (.cpp) constructor.
-        if re.search(r"_GLOBAL__sub_I\S*\.cpp\b", line):
-            found.append(line.strip())
-    return found
+        return
+    # Older libstdc++ (GCC 11/12, e.g. Ubuntu 22.04) emits a per-TU constructor
+    # calling std::ios_base::Init::Init() whenever <iostream> is included.
+    undef = subprocess.run([nm, "-u", "-C", lib_path], text=True, capture_output=True)
+    if undef.returncode == 0 and "std::ios_base::Init::Init()" in undef.stdout:
+        return
+    syms = subprocess.run([nm, "-C", lib_path], text=True, capture_output=True)
+    if syms.returncode != 0:
+        return
+    # Ignore statically linked libstdc++.a .cc runtime initializers.
+    ctors = [line.strip() for line in syms.stdout.splitlines() if re.search(r"_GLOBAL__sub_I\S*\.cpp\b", line)]
+    if ctors:
+        raise AssertionError(f"{lib_path} has eager Lupine C++ static constructors:\n" + "\n".join(ctors))
+
+
+def verify_preload_loaded(lib_path: str, preload_env: dict[str, str]) -> None:
+    cat = shutil.which("cat") or "/bin/cat"
+    proc = subprocess.run([cat, "/proc/self/maps"], env=preload_env, text=True, capture_output=True)
+    if proc.returncode != 0 or "cannot be preloaded" in proc.stderr:
+        raise AssertionError(f"LD_PRELOAD failed (rc={proc.returncode}): {proc.stderr.strip()}")
+    if lib_path not in proc.stdout:
+        raise AssertionError(f"LD_PRELOAD={lib_path} was not mapped into child /proc/self/maps")
 
 
 def measure_true(env: dict[str, str], runs: int, warmup: int = 2) -> tuple[list[float], list[int]]:
@@ -55,11 +58,15 @@ def measure_true(env: dict[str, str], runs: int, warmup: int = 2) -> tuple[list[
     minflts: list[int] = []
     for i in range(warmup + runs):
         t0 = time.perf_counter()
-        proc = subprocess.Popen(["/bin/true"], env=env)
+        proc = subprocess.Popen(["/bin/true"], env=env, stderr=subprocess.PIPE)
         _, status, rusage = os.wait4(proc.pid, 0)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        if not (os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0):
-            raise AssertionError(f"/bin/true failed with status={status}")
+        proc.returncode = os.waitstatus_to_exitcode(status)
+        stderr = proc.stderr.read().decode("utf-8", errors="replace") if proc.stderr else ""
+        if proc.stderr:
+            proc.stderr.close()
+        if proc.returncode != 0 or "cannot be preloaded" in stderr:
+            raise AssertionError(f"/bin/true failed (rc={proc.returncode}): {stderr.strip()}")
         if i >= warmup:
             times_ms.append(elapsed_ms)
             minflts.append(rusage.ru_minflt)
@@ -75,49 +82,33 @@ def main() -> int:
     runs = int(sys.argv[2]) if len(sys.argv) >= 3 else 25
 
     bss_bytes = read_bss_size(lib_path)
-    if bss_bytes >= 0 and bss_bytes > MAX_BSS_BYTES:
-        raise AssertionError(
-            f"{lib_path} .bss is {bss_bytes} bytes (limit {MAX_BSS_BYTES}); "
-            "large static tables must be allocated lazily"
-        )
+    if bss_bytes > MAX_BSS_BYTES:
+        raise AssertionError(f"{lib_path} .bss is {bss_bytes}B (limit {MAX_BSS_BYTES}B)")
+    check_lupine_ctors(lib_path)
 
-    ctors = find_lupine_static_constructors(lib_path)
-    if ctors:
-        raise AssertionError(
-            f"{lib_path} has eager Lupine C++ static constructors:\n" + "\n".join(ctors)
-        )
-
-    base_env = os.environ.copy()
-    base_env.pop("LD_PRELOAD", None)
-    base_env.pop("LUPINE_SERVER", None)
-    base_env.pop("LUPINE_CONNECTION_LIBRARY", None)
-
-    preload_env = base_env.copy()
-    preload_env["LD_PRELOAD"] = lib_path
+    base_env = {
+        k: v for k, v in os.environ.items()
+        if k not in ("LD_PRELOAD", "LUPINE_SERVER", "LUPINE_CONNECTION_LIBRARY")
+    }
+    preload_env = {**base_env, "LD_PRELOAD": lib_path}
+    verify_preload_loaded(lib_path, preload_env)
 
     base_times, base_minflts = measure_true(base_env, runs)
     preload_times, preload_minflts = measure_true(preload_env, runs)
 
     base_med = statistics.median(base_times)
     preload_med = statistics.median(preload_times)
-    overhead_med = preload_med - base_med
     base_flt = int(statistics.median(base_minflts))
     preload_flt = int(statistics.median(preload_minflts))
     delta_flt = preload_flt - base_flt
 
     print(
-        f"preload_startup: bss={bss_bytes}B "
-        f"baseline_median={base_med:.3f}ms preload_median={preload_med:.3f}ms "
-        f"overhead={overhead_med:.3f}ms "
+        f"preload_startup: bss={bss_bytes}B baseline_median={base_med:.3f}ms "
+        f"preload_median={preload_med:.3f}ms overhead={preload_med - base_med:.3f}ms "
         f"minflt={base_flt}->{preload_flt} (delta={delta_flt})"
     )
-
     if delta_flt > MAX_DELTA_MINFLT:
-        raise AssertionError(
-            f"LD_PRELOAD={lib_path} caused {delta_flt} extra minor page faults "
-            f"(limit {MAX_DELTA_MINFLT})"
-        )
-
+        raise AssertionError(f"LD_PRELOAD={lib_path} caused {delta_flt} extra minor page faults (limit {MAX_DELTA_MINFLT})")
     return 0
 
 

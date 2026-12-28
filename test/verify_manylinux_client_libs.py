@@ -15,14 +15,10 @@ ALLOWED_SYSTEM_NEEDED = {
     "ld-linux-x86-64.so.2",
     "ld-linux-aarch64.so.1",
 }
-
+REQUIRED_SHIMS = {"libcuda.so.1", "libnvidia-ml.so.1"}
 FORBIDDEN_VERSION_PREFIXES = ("GLIBCXX_", "CXXABI_", "GCC_", "OPENSSL_")
 MAX_GLIBC_VERSION = (2, 28)
 MAX_LIBCUDA_BSS_BYTES = 1 * 1024 * 1024
-
-
-def parse_version_tuple(version: str) -> tuple[int, ...]:
-    return tuple(int(part) for part in version.split("."))
 
 
 def check_library(path: str, sibling_names: set[str]) -> list[str]:
@@ -30,38 +26,24 @@ def check_library(path: str, sibling_names: set[str]) -> list[str]:
     name = os.path.basename(path)
 
     dyn = subprocess.check_output(["readelf", "-dW", path], text=True)
-    needed = re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn)
-    for dep in needed:
+    for dep in re.findall(r"\(NEEDED\)\s+Shared library: \[([^\]]+)\]", dyn):
         if dep not in ALLOWED_SYSTEM_NEEDED and dep not in sibling_names:
             errors.append(f"{name}: forbidden DT_NEEDED '{dep}'")
 
     ver = subprocess.check_output(["readelf", "-VW", path], text=True)
-    for m in re.finditer(r"Name:\s+(\S+)", ver):
-        symver = m.group(1)
+    for symver in re.findall(r"Name:\s+(\S+)", ver):
         if symver.startswith("GLIBC_"):
             ver_str = symver[len("GLIBC_"):]
-            if ver_str == "PRIVATE":
-                errors.append(f"{name}: references GLIBC_PRIVATE")
-            elif parse_version_tuple(ver_str) > MAX_GLIBC_VERSION:
-                errors.append(
-                    f"{name}: requires {symver} (> GLIBC_{MAX_GLIBC_VERSION[0]}.{MAX_GLIBC_VERSION[1]})"
-                )
+            if ver_str == "PRIVATE" or tuple(int(p) for p in ver_str.split(".")) > MAX_GLIBC_VERSION:
+                errors.append(f"{name}: requires {symver} (> GLIBC_{MAX_GLIBC_VERSION[0]}.{MAX_GLIBC_VERSION[1]})")
         elif symver.startswith(FORBIDDEN_VERSION_PREFIXES):
             errors.append(f"{name}: forbidden symbol version requirement '{symver}'")
 
     if name.startswith("libcuda.so"):
         sec = subprocess.check_output(["readelf", "-SW", path], text=True)
-        m = re.search(
-            r"\.bss\s+NOBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", sec
-        )
-        if not m:
-            errors.append(f"{name}: missing .bss section")
-        else:
-            bss_bytes = int(m.group(1), 16)
-            if bss_bytes > MAX_LIBCUDA_BSS_BYTES:
-                errors.append(
-                    f"{name}: .bss is {bss_bytes} bytes (limit {MAX_LIBCUDA_BSS_BYTES})"
-                )
+        m = re.search(r"\.bss\s+NOBITS\s+[0-9a-fA-F]+\s+[0-9a-fA-F]+\s+([0-9a-fA-F]+)", sec)
+        if not m or int(m.group(1), 16) > MAX_LIBCUDA_BSS_BYTES:
+            errors.append(f"{name}: invalid or oversized .bss (limit {MAX_LIBCUDA_BSS_BYTES}B)")
 
     return errors
 
@@ -72,32 +54,34 @@ def main() -> int:
         return 2
 
     lib_dir = sys.argv[1]
-    entries = sorted(os.listdir(lib_dir))
-    sibling_names = {entry for entry in entries if ".so" in entry}
+    lib_dir_real = os.path.realpath(lib_dir)
+    entries = sorted(e for e in os.listdir(lib_dir) if ".so" in e)
+    sibling_names = set(entries)
 
     seen_realpaths: set[str] = set()
     checked: list[str] = []
     errors: list[str] = []
 
+    missing = sorted(REQUIRED_SHIMS - sibling_names)
+    if missing:
+        errors.append(f"missing required shims: {', '.join(missing)}")
+
     for entry in entries:
-        if ".so" not in entry:
+        real_path = os.path.realpath(os.path.join(lib_dir, entry))
+        if not os.path.isfile(real_path):
+            errors.append(f"{entry}: dangling symlink or non-file target")
             continue
-        full_path = os.path.join(lib_dir, entry)
-        real_path = os.path.realpath(full_path)
-        if real_path in seen_realpaths or not os.path.isfile(real_path):
+        if os.path.commonpath([lib_dir_real, real_path]) != lib_dir_real:
+            errors.append(f"{entry}: resolves outside {lib_dir} ({real_path})")
+            continue
+        if real_path in seen_realpaths:
             continue
         seen_realpaths.add(real_path)
         checked.append(os.path.basename(real_path))
         errors.extend(check_library(real_path, sibling_names))
 
-    if not checked:
-        sys.stderr.write(f"no shared libraries found in {lib_dir}\n")
-        return 1
-
     if errors:
-        sys.stderr.write("manylinux_2_28 verification failed:\n")
-        for err in errors:
-            sys.stderr.write(f"  - {err}\n")
+        sys.stderr.write("manylinux_2_28 verification failed:\n" + "".join(f"  - {e}\n" for e in errors))
         return 1
 
     print(f"manylinux_2_28 verification passed for: {', '.join(checked)}")

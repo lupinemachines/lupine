@@ -118,6 +118,17 @@ RUN dnf -q install -y perl-core \
     && dnf clean all \
     && rm -rf /var/cache/dnf
 
+WORKDIR /opt/lupine
+
+# Prebuild static OpenSSL and nghttp2 before copying sources so edits do not
+# trigger a full dependency rebuild.
+COPY CMakeLists.txt /opt/lupine/CMakeLists.txt
+RUN cmake -S /opt/lupine -B /opt/lupine/build \
+      -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+      -DLUPINE_MANYLINUX_DEPS_ONLY=ON \
+    && cmake --build /opt/lupine/build --parallel \
+      --target lupine_manylinux_openssl_external nghttp2_static
+
 COPY --from=cuda-sdk /usr/local/cuda/include/ /usr/local/cuda/include/
 COPY --from=nccl-headers /opt/nccl/include/ /usr/local/cuda/include/
 COPY --from=nvshmem-headers /opt/nvshmem/include/ /opt/nvshmem/include/
@@ -125,12 +136,11 @@ COPY --from=rocm-sdk /opt/rocm/include/ /opt/rocm/include/
 
 ENV CUDA_HOME=/usr/local/cuda
 
-WORKDIR /opt/lupine
-
 COPY . /opt/lupine
 
 RUN cmake -S /opt/lupine -B /opt/lupine/build \
       -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+      -DLUPINE_MANYLINUX_DEPS_ONLY=OFF \
       -DLUPINE_BUILD_SERVER=OFF \
       -DLUPINE_NVSHMEM_INCLUDE_DIR=/opt/nvshmem/include
 
@@ -161,14 +171,12 @@ LABEL org.opencontainers.image.description="LUPINE client runtime with CUDA driv
 LABEL org.opencontainers.image.source="https://github.com/lupinemachines/lupine"
 LABEL org.opencontainers.image.version="${CUDA_VERSION}-rocm-${ROCM_VERSION}-ubuntu${UBUNTU_VERSION}"
 
+# Keep libnghttp2-14 installed for older HAMi releases that copy it from this
+# image; the manylinux shims themselves statically link nghttp2, OpenSSL, and C++.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
-    libgcc-s1 \
     libnghttp2-14 \
-    libstdc++6 \
-    # libssl3 on jammy, libssl3t64 on noble.
-    && (apt-get install -y --no-install-recommends libssl3 || apt-get install -y --no-install-recommends libssl3t64) \
     && rm -rf /var/lib/apt/lists/*
 
 # Ubuntu periodically turns an older nvidia-utils-NNN into an empty

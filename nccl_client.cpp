@@ -110,7 +110,10 @@ bool submit_async(conn_t *conn) {
 // ---------------------------------------------------------------------------
 
 std::mutex handles_mutex;
-std::unordered_map<const void *, conn_t *> handles;
+std::unordered_map<const void *, conn_t *> &handles() {
+  static auto *map = new std::unordered_map<const void *, conn_t *>();
+  return *map;
+}
 
 // The runtime's current device is the device of the driver context the
 // program's runtime made current on this thread, so its server is the
@@ -139,8 +142,9 @@ conn_t *handle_connection(const void *handle) {
     return device_connection();
   }
   std::lock_guard<std::mutex> lock(handles_mutex);
-  auto it = handles.find(handle);
-  return it == handles.end() ? nullptr : it->second;
+  auto &table = handles();
+  auto it = table.find(handle);
+  return it == table.end() ? nullptr : it->second;
 }
 
 conn_t *connection_for_handle(const void *handle) {
@@ -155,7 +159,7 @@ void note_handle_owner(conn_t *conn, const void *handle) {
     return;
   }
   std::lock_guard<std::mutex> lock(handles_mutex);
-  handles[handle] = conn;
+  handles()[handle] = conn;
 }
 
 // A destroyed handle's address may come back from a later create, which
@@ -165,7 +169,7 @@ void forget_handle(const void *handle) {
     return;
   }
   std::lock_guard<std::mutex> lock(handles_mutex);
-  handles.erase(handle);
+  handles().erase(handle);
 }
 
 // The server's library allocated the range, so other shims route calls on
