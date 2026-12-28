@@ -477,12 +477,14 @@ using rpc_connection_closed_hook = void (*)(conn_t *);
 using rpc_thread_lane_destroyed_hook = void (*)(uint64_t);
 using rpc_response_completed_hook = void (*)(conn_t *, int32_t);
 using rpc_host_range_is_protected_hook = bool (*)(uintptr_t, size_t);
+using rpc_host_allocation_alias_hook = void *(*)(uintptr_t, size_t);
 
 std::atomic<rpc_connection_closed_hook> connection_closed_hook{nullptr};
 std::atomic<rpc_thread_lane_destroyed_hook> thread_lane_destroyed_hook{nullptr};
 std::atomic<rpc_response_completed_hook> response_completed_hook{nullptr};
 std::atomic<rpc_host_range_is_protected_hook> host_range_is_protected_hook{
     nullptr};
+std::atomic<rpc_host_allocation_alias_hook> host_allocation_alias_hook{nullptr};
 std::atomic_flag lifecycle_hooks_set = ATOMIC_FLAG_INIT;
 
 } // namespace
@@ -500,6 +502,8 @@ int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks) {
                                 std::memory_order_release);
   host_range_is_protected_hook.store(hooks->host_range_is_protected,
                                      std::memory_order_release);
+  host_allocation_alias_hook.store(hooks->host_allocation_alias,
+                                   std::memory_order_release);
   return 0;
 }
 
@@ -783,6 +787,13 @@ void *rpc_host_allocation_alias(conn_t *conn, void *data, size_t size) {
         address - read_base <= LUPINE_HOST_ALLOCATION_WINDOW_SIZE - size) {
       uintptr_t server_address = address - LUPINE_HOST_ALLOCATION_R_OFFSET;
       return reinterpret_cast<void *>(server_address + conn->w_offset);
+    }
+  }
+  if (conn->va_size != 0) {
+    auto alias_hook =
+        host_allocation_alias_hook.load(std::memory_order_acquire);
+    if (alias_hook != nullptr) {
+      return alias_hook(address, size);
     }
   }
   return nullptr;

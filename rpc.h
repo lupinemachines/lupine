@@ -323,6 +323,9 @@ struct rpc_lifecycle_hooks {
   // Whether an alias-backed response destination needs write protection.
   // Without a backend hook, preserve the protected read-view behavior.
   bool (*host_range_is_protected)(uintptr_t start, size_t size) = nullptr;
+  // Resolves a writable alias for a host allocation mapped outside the
+  // connection's identity arena (e.g. a Windows driver-chosen cuMemHostAlloc).
+  void *(*host_allocation_alias)(uintptr_t start, size_t size) = nullptr;
 };
 extern int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks);
 // A backend whose arenas can only be reserved through its own driver installs

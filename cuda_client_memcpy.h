@@ -16,6 +16,7 @@ struct lupine_route;
 static constexpr size_t LUPINE_MANAGED_ALLOCATION_MIN_BYTES = 2 * 1024 * 1024;
 
 bool lupine_host_range_is_protected(uintptr_t start, size_t size);
+void *lupine_host_allocation_alias(uintptr_t start, size_t size);
 extern "C" bool lupine_is_managed_host_alias(CUdeviceptr ptr);
 struct lupine_pointer_query_context {
   CUdeviceptr orig_ptr = 0;
