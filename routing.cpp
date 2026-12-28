@@ -14,7 +14,6 @@
 #include "client_routing.h"
 #include "codegen/gen_rpc_ids.h"
 #include "events.h"
-#include "transport.h"
 #include "visible_devices.h"
 
 extern int rpc_open();
@@ -48,7 +47,6 @@ static std::vector<lupine_device_entry> &lupine_device_table() {
 }
 
 static std::atomic<bool> lupine_device_table_ready{false};
-static std::atomic<uint64_t> lupine_device_table_open_gen{0};
 static std::atomic<uint64_t> lupine_device_table_gen{0};
 
 template <typename Handle>
@@ -163,23 +161,16 @@ lupine_apply_visible_devices(std::vector<lupine_device_entry> &devices) {
 }
 
 static CUresult lupine_ensure_device_table() {
-  uint64_t open_gen = lupine_client_transport_open_generation();
-  if (lupine_device_table_ready.load(std::memory_order_acquire) &&
-      lupine_device_table_open_gen.load(std::memory_order_acquire) ==
-          open_gen) {
+  if (lupine_device_table_ready.load(std::memory_order_acquire)) {
     return CUDA_SUCCESS;
   }
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-  open_gen = lupine_client_transport_open_generation();
-  if (lupine_device_table_ready.load(std::memory_order_relaxed) &&
-      lupine_device_table_open_gen.load(std::memory_order_relaxed) ==
-          open_gen) {
+  if (lupine_device_table_ready.load(std::memory_order_relaxed)) {
     return CUDA_SUCCESS;
   }
 
   auto &devices = lupine_device_table();
   devices.clear();
-  lupine_device_table_ready.store(false, std::memory_order_release);
 
   if (lupine_local_cuda_available()) {
     int local_count = 0;
@@ -196,7 +187,6 @@ static CUresult lupine_ensure_device_table() {
   }
 
   if (rpc_open() == 0) {
-    open_gen = lupine_client_transport_open_generation();
     int connection_count = rpc_size();
     for (int i = 0; i < connection_count; ++i) {
       conn_t *conn = rpc_client_get_connection(static_cast<unsigned int>(i));
@@ -229,9 +219,9 @@ static CUresult lupine_ensure_device_table() {
   // Selecting nothing out of a fleet that is there is an answer, not a
   // failure: the driver reports no devices rather than refusing the call.
   lupine_apply_visible_devices(devices);
-  lupine_device_table_open_gen.store(open_gen, std::memory_order_release);
-  lupine_device_table_gen.fetch_add(1, std::memory_order_acq_rel);
+  // Publish the immutable device table before bumping generation.
   lupine_device_table_ready.store(true, std::memory_order_release);
+  lupine_device_table_gen.fetch_add(1, std::memory_order_acq_rel);
   return CUDA_SUCCESS;
 }
 
@@ -242,34 +232,18 @@ lupine_snapshot_virtual_devices(bool allow_connect) {
     if (lupine_ensure_device_table() != CUDA_SUCCESS) {
       return snapshot;
     }
-  } else {
-    uint64_t open_gen = lupine_client_transport_open_generation();
-    if (!lupine_device_table_ready.load(std::memory_order_acquire) ||
-        lupine_device_table_open_gen.load(std::memory_order_acquire) !=
-            open_gen) {
-      return snapshot;
-    }
-  }
-  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-  uint64_t open_gen = lupine_client_transport_open_generation();
-  if (!lupine_device_table_ready.load(std::memory_order_relaxed) ||
-      lupine_device_table_open_gen.load(std::memory_order_relaxed) !=
-          open_gen) {
+  } else if (!lupine_device_table_ready.load(std::memory_order_acquire)) {
     return snapshot;
   }
+  // Once published, lupine_device_table() is immutable for the process.
   const auto &devices = lupine_device_table();
   snapshot.reserve(devices.size());
   for (size_t i = 0; i < devices.size(); ++i) {
     const auto &entry = devices[i];
-    lupine_virtual_device_mapping mapped;
-    mapped.virtual_index = static_cast<uint32_t>(i);
-    mapped.local = entry.local;
-    mapped.server_index =
-        entry.local ? -1 : static_cast<int32_t>(entry.conn_index);
-    mapped.backend_device_index =
-        entry.local ? entry.local_ordinal : entry.remote_ordinal;
-    mapped.route_device = entry.local ? entry.local_device : entry.remote_device;
-    snapshot.push_back(mapped);
+    snapshot.push_back({static_cast<uint32_t>(i), entry.local,
+                        entry.local ? -1 : static_cast<int32_t>(entry.conn_index),
+                        entry.local ? entry.local_ordinal : entry.remote_ordinal,
+                        entry.local ? entry.local_device : entry.remote_device});
   }
   return snapshot;
 }

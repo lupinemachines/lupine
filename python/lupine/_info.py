@@ -330,6 +330,30 @@ def _parse_device(raw: _DeviceInfoV1) -> DeviceInfo:
     )
 
 
+def _iter_struct_array(ptr: Any, count: int, struct_type: type[ctypes.Structure], label: str) -> list[Any]:
+    from . import LupineError
+
+    if not count or not ptr:
+        return []
+    base = ctypes.cast(ptr, ctypes.c_void_p).value
+    if not base:
+        return []
+    min_size = ctypes.sizeof(struct_type)
+    first = struct_type.from_address(base)
+    stride = int(first.struct_size)
+    if stride < min_size:
+        raise LupineError(f"Native {label} struct too small ({stride} bytes)")
+    entries = []
+    for i in range(int(count)):
+        entry = struct_type.from_address(base + i * stride)
+        if int(entry.struct_size) != stride:
+            raise LupineError(
+                f"Inconsistent native {label} struct stride ({entry.struct_size} != {stride})"
+            )
+        entries.append(entry)
+    return entries
+
+
 def _parse_session(raw: _SessionInfoV1) -> SessionInfo:
     from . import LupineError
 
@@ -342,25 +366,18 @@ def _parse_session(raw: _SessionInfoV1) -> SessionInfo:
             f"Native session info struct too small ({raw.struct_size} bytes)"
         )
 
-    servers: list[ServerInfo] = []
-    if raw.server_count and raw.servers:
-        for i in range(int(raw.server_count)):
-            entry = raw.servers[i]
-            if int(entry.struct_size) < ctypes.sizeof(_ServerInfoV1):
-                raise LupineError(
-                    f"Native server info struct too small ({entry.struct_size} bytes)"
-                )
-            servers.append(_parse_server(entry))
-
-    devices: list[DeviceInfo] = []
-    if raw.device_count and raw.devices:
-        for i in range(int(raw.device_count)):
-            entry = raw.devices[i]
-            if int(entry.struct_size) < ctypes.sizeof(_DeviceInfoV1):
-                raise LupineError(
-                    f"Native device info struct too small ({entry.struct_size} bytes)"
-                )
-            devices.append(_parse_device(entry))
+    servers = [
+        _parse_server(entry)
+        for entry in _iter_struct_array(
+            raw.servers, int(raw.server_count), _ServerInfoV1, "server info"
+        )
+    ]
+    devices = [
+        _parse_device(entry)
+        for entry in _iter_struct_array(
+            raw.devices, int(raw.device_count), _DeviceInfoV1, "device info"
+        )
+    ]
 
     return SessionInfo(
         abi_version=int(raw.abi_version),

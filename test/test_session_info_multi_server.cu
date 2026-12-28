@@ -127,8 +127,9 @@ int main() {
             "server protocol must be non-empty");
     require(srv.content_encoding != nullptr && srv.content_encoding[0] != '\0',
             "server content_encoding must be non-empty");
-    require((srv.capabilities & LUPINE_CAP_CHECKPOINT_HANDOFF) != 0,
-            "server must advertise checkpoint handoff capability");
+    require((srv.capabilities &
+             (LUPINE_CAP_ZSTD | LUPINE_CAP_IDENTITY_ENCODING)) != 0,
+            "server must report negotiated content encoding capability");
     require(srv.locality == LUPINE_LOCALITY_SAME_HOST ||
                 srv.locality == LUPINE_LOCALITY_REMOTE,
             "server locality must be SAME_HOST or REMOTE");
@@ -280,9 +281,14 @@ int main() {
                     normalize_pci_bus_id(dev.pci_bus_id),
                 "NVML PCI bus ID must match session info pci_bus_id");
       }
-      // When NVML and CUDA report the same device count (1:1 fleet), verify
-      // exact ordinal alignment as well.
-      if (n_count == info->device_count && counted_remote == info->device_count) {
+      // When CUDA_VISIBLE_DEVICES is unset and NVML exposes the same remote
+      // device count, verify exact ordinal alignment as well. When
+      // CUDA_VISIBLE_DEVICES filters or reorders CUDA ordinals, NVML still
+      // enumerates physical order, so UUID lookup above is the authoritative
+      // cross-check.
+      if (std::getenv("CUDA_VISIBLE_DEVICES") == nullptr &&
+          n_count == info->device_count &&
+          counted_remote == info->device_count) {
         for (uint32_t i = 0; i < info->device_count; ++i) {
           nvmlDevice_t handle = nullptr;
           char got_uuid[96] = {};

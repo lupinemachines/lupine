@@ -33,18 +33,19 @@ lupine_route lupine_route_from_identity(int route_id);
 // one that loaded it.
 bool lupine_devices_span_routes();
 bool lupine_local_cuda_available();
+bool lupine_cuda_is_initialized();
 
 struct lupine_virtual_device_mapping {
   uint32_t virtual_index = 0;
   bool local = false;
-  int32_t server_index = -1;
+  int32_t conn_index = -1; // Transport connection index, or -1 if local
   int32_t backend_device_index = 0;
   CUdevice route_device = 0;
 };
 
-// Returns a point-in-time copy of CUDA's virtual device table. When
-// allow_connect is false, returns only an already-populated table matching the
-// current transport generation without dialing or running RPCs.
+// Returns a point-in-time copy of CUDA's immutable virtual device table. When
+// allow_connect is false, returns only an already-populated table without
+// dialing or running RPCs.
 std::vector<lupine_virtual_device_mapping>
 lupine_snapshot_virtual_devices(bool allow_connect);
 uint64_t lupine_device_table_generation();

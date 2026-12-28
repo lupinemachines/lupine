@@ -9,7 +9,6 @@ import json
 
 import pytest
 
-import lupine
 from lupine import (
     DeviceInfo,
     LupineError,
@@ -20,6 +19,7 @@ from lupine import (
     _info,
     _native,
     connect,
+    info as lupine_info,
 )
 
 
@@ -363,14 +363,14 @@ def test_snapshot_immutability_and_reconnect_updates(monkeypatch):
     snap1, k1 = _build_snapshot(generation=1, health=1, servers=[s_healthy])
     snap2, k2 = _build_snapshot(generation=2, health=3, servers=[s_draining])
     snap3, k3 = _build_snapshot(generation=3, health=4, servers=[s_disconnected])
-    _keep = (k1, k2, k3)
+    _ = (k1, k2, k3)
 
     fake = _FakeNativeClient([snap1, snap2, snap3])
     monkeypatch.setattr(_native, "driver_handle", lambda: fake)
 
-    first = lupine.info()
-    second = lupine.info(connect=False)
-    third = lupine.info(connect=False)
+    first = lupine_info()
+    second = lupine_info(connect=False)
+    third = lupine_info(connect=False)
 
     assert fake.capture_flags == [
         _info.SESSION_INFO_DEFAULT,
@@ -406,22 +406,79 @@ def test_info_errors_and_cleanup_on_abi_mismatch(monkeypatch):
     monkeypatch.setattr(_native, "driver_handle", lambda: fake)
 
     with pytest.raises(LupineError, match="Unsupported native session info ABI version"):
-        lupine.info()
+        lupine_info()
     # Native snapshot must still be freed when parsing fails.
     assert len(fake.freed_pointers) == 1
 
     failing = _FakeNativeClient([], rc=-22)
     monkeypatch.setattr(_native, "driver_handle", lambda: failing)
     with pytest.raises(LupineError, match="failed with error -22"):
-        lupine.info()
+        lupine_info()
 
     monkeypatch.setattr(_native, "driver_handle", lambda: None)
     monkeypatch.setattr(_native, "load", lambda missing_ok=True: {})
     with pytest.raises(LupineError, match="not loaded"):
-        lupine.info()
+        lupine_info()
 
 
 def test_missing_symbols_raise_clear_error(monkeypatch):
-    monkeypatch.setattr(_native, "driver_handle", lambda: object())
+    monkeypatch.setattr(_native, "driver_handle", object)
     with pytest.raises(LupineError, match="does not export"):
-        lupine.info()
+        lupine_info()
+
+
+def test_stride_aware_array_parsing(monkeypatch):
+    """Forward-compatible structs larger than v1 advance by struct_size."""
+
+    class _PaddedServerV1(ctypes.Structure):
+        _fields_ = [*_info._ServerInfoV1._fields_, ("future_u64", ctypes.c_uint64)]
+
+    padded_size = ctypes.sizeof(_PaddedServerV1)
+    assert padded_size > ctypes.sizeof(_info._ServerInfoV1)
+
+    arr = (_PaddedServerV1 * 2)(
+        _PaddedServerV1(
+            struct_size=padded_size,
+            index=0,
+            label=b"srv-a:15400",
+            host=b"srv-a",
+            port=15400,
+            connected=1,
+            locality=3,
+            protocol=b"http2",
+            content_encoding=b"zstd",
+            health=1,
+            future_u64=0xDEADBEEF,
+        ),
+        _PaddedServerV1(
+            struct_size=padded_size,
+            index=1,
+            label=b"srv-b:15401",
+            host=b"srv-b",
+            port=15401,
+            connected=1,
+            locality=3,
+            protocol=b"http2",
+            content_encoding=b"zstd",
+            health=1,
+            future_u64=0xCAFEBABE,
+        ),
+    )
+    snap = _info._SessionInfoV1(
+        struct_size=ctypes.sizeof(_info._SessionInfoV1),
+        abi_version=_info.SESSION_INFO_ABI_VERSION_1,
+        generation=5,
+        captured_at_unix_ms=1766900000000,
+        health=1,
+        snapshot_semantics=b"point_in_time_snapshot",
+        server_count=2,
+        device_count=0,
+        servers=ctypes.cast(arr, ctypes.POINTER(_info._ServerInfoV1)),
+        devices=None,
+    )
+    fake = _FakeNativeClient([snap])
+    monkeypatch.setattr(_native, "driver_handle", lambda: fake)
+
+    parsed = lupine_info(connect=False)
+    assert [s.label for s in parsed.servers] == ["srv-a:15400", "srv-b:15401"]
+    assert [s.port for s in parsed.servers] == [15400, 15401]

@@ -2196,7 +2196,14 @@ bool rpc_http2_get_connection_info(conn_t *conn,
     return false;
   }
   auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
+  if (pthread_mutex_lock(&transport->session_mutex) != 0) {
+    return false;
+  }
+  struct unlock_guard {
+    pthread_mutex_t *m;
+    ~unlock_guard() { pthread_mutex_unlock(m); }
+  } guard{&transport->session_mutex};
+
   out->active = !transport->transport_failed;
   out->transport_failed = transport->transport_failed;
   out->checkpoint_pending = transport->checkpoint_pending;
@@ -2207,16 +2214,14 @@ bool rpc_http2_get_connection_info(conn_t *conn,
   out->has_bulk_tunnel = !transport->bulk_tunnel.empty();
   out->has_shared_host = !transport->peer_shared_host.empty();
   out->backend_version = transport->peer_cuda_version;
+  // Derive RPC lane encoding from h2_client_encoding(conn) so same-host
+  // hairpin connections report identity even though the initial dispatch
+  // stream negotiated headers before hairpin detection completed.
+  out->zstd_enabled = h2_client_encoding(conn) == h2_encoding::zstd;
   auto found = transport->streams.find(transport->dispatch_stream_id);
-  if (found != transport->streams.end()) {
-    out->response_status =
-        found->second.response_received ? found->second.response_status : 0;
-    out->zstd_enabled = found->second.send_encoding == h2_encoding::zstd ||
-                        found->second.recv_encoding == h2_encoding::zstd;
-  } else {
-    out->zstd_enabled = !conn->hairpin;
+  if (found != transport->streams.end() && found->second.response_received) {
+    out->response_status = found->second.response_status;
   }
-  pthread_mutex_unlock(&transport->session_mutex);
   return true;
 }
 
