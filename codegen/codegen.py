@@ -12,7 +12,6 @@ from types import SimpleNamespace
 import argparse
 import io
 import os
-import cuda_ptds
 import glob
 import re
 import subprocess
@@ -1997,7 +1996,10 @@ def main():
 
     gl.write_bindings(find_header_file(gl.HEADER))
     cuda_ptds.write_bindings(
-        cuda_header, cuda_ast.namespace.functions, functions_with_annotations
+        cuda_header,
+        cuda_ast.namespace.functions,
+        functions_with_annotations,
+        UNANNOTATED_FUNCTIONS,
     )
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 

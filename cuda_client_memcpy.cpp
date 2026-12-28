@@ -6718,6 +6718,126 @@ extern "C" CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
   return lupine_memcpy3d_ptr(pCopy, hStream, lupine_memcpy3d_peer_async_api);
 }
 
+bool lupine_ptr_is_host_memory(CUdeviceptr ptr) {
+  return !lupine_is_managed_host_alias(ptr) && lupine_copy_pointer_is_host(ptr);
+}
+
+static inline CUresult lupine_ptds_finish(CUresult result, bool sync) {
+  return result == CUDA_SUCCESS && sync
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
+}
+
+template <typename CopyDesc>
+static bool lupine_copy_descriptor_touches_host(const CopyDesc *pCopy) {
+  if (pCopy == nullptr) {
+    return false;
+  }
+  auto is_host = [](CUmemorytype type, CUdeviceptr dev) {
+    return type == CU_MEMORYTYPE_HOST ||
+           (type == CU_MEMORYTYPE_UNIFIED && lupine_ptr_is_host_memory(dev));
+  };
+  return is_host(pCopy->srcMemoryType, pCopy->srcDevice) ||
+         is_host(pCopy->dstMemoryType, pCopy->dstDevice);
+}
+
+extern "C" CUresult cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src,
+                                  size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  bool sync = lupine_ptr_is_host_memory(dst) || lupine_ptr_is_host_memory(src);
+  return lupine_ptds_finish(
+      cuMemcpyAsync(dst, src, ByteCount, CU_STREAM_PER_THREAD), sync);
+}
+
+extern "C" CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  return lupine_ptds_finish(cuMemcpy2DAsync_v2(pCopy, CU_STREAM_PER_THREAD),
+                            lupine_copy_descriptor_touches_host(pCopy));
+}
+
+extern "C" CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
+  return cuMemcpy2D_v2_ptds(pCopy);
+}
+
+extern "C" CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *pCopy) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  return lupine_ptds_finish(cuMemcpy3DAsync_v2(pCopy, CU_STREAM_PER_THREAD),
+                            lupine_copy_descriptor_touches_host(pCopy));
+}
+
+extern "C" CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  return lupine_ptds_finish(cuMemcpy3DPeerAsync(pCopy, CU_STREAM_PER_THREAD),
+                            lupine_copy_descriptor_touches_host(pCopy));
+}
+
+extern "C" CUresult cuMemcpyAtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
+                                         CUarray srcArray, size_t srcOffset,
+                                         size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  CUDA_MEMCPY2D copy{};
+  copy.srcXInBytes = srcOffset;
+  copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+  copy.srcArray = srcArray;
+  copy.dstXInBytes = dstOffset;
+  copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+  copy.dstArray = dstArray;
+  copy.WidthInBytes = ByteCount;
+  copy.Height = 1;
+  return cuMemcpy2DAsync_v2(&copy, CU_STREAM_PER_THREAD);
+}
+
+extern "C" CUresult cuMemcpyAtoD_v2_ptds(CUdeviceptr dstDevice,
+                                         CUarray srcArray, size_t srcOffset,
+                                         size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  CUDA_MEMCPY2D copy{};
+  copy.srcXInBytes = srcOffset;
+  copy.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+  copy.srcArray = srcArray;
+  copy.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+  copy.dstDevice = dstDevice;
+  copy.WidthInBytes = ByteCount;
+  copy.Height = 1;
+  return cuMemcpy2DAsync_v2(&copy, CU_STREAM_PER_THREAD);
+}
+
+extern "C" CUresult cuMemcpyDtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
+                                         CUdeviceptr srcDevice,
+                                         size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  CUDA_MEMCPY2D copy{};
+  copy.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+  copy.srcDevice = srcDevice;
+  copy.dstXInBytes = dstOffset;
+  copy.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+  copy.dstArray = dstArray;
+  copy.WidthInBytes = ByteCount;
+  copy.Height = 1;
+  return cuMemcpy2DAsync_v2(&copy, CU_STREAM_PER_THREAD);
+}
+
 bool lupine_side_effect_source_is_device(const void *source) {
   auto pointer = reinterpret_cast<CUdeviceptr>(source);
   return pointer != 0 && lupine_deviceptr_is_tracked(pointer) &&

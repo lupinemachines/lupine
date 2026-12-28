@@ -13,6 +13,18 @@ CLIENT_SOURCES = (
     REPO_ROOT / "graphics" / "client.cpp",
 )
 
+# Handwritten definitions that are guarded by CUDA_VERSION and not in
+# annotations_cuda.h.
+HANDWRITTEN_GUARDS = {
+    "cuStreamGetCtx_v2": "CUDA_VERSION >= 12050",
+}
+
+# Pure device-to-device _ptds functions never synchronize the host thread.
+NO_HOST_SYNC_PTDS = {
+    "cuMemcpyDtoD_v2",
+    "cuMemcpyPeer",
+}
+
 # Matches handwritten `extern "C" CUresult cuFoo(...) {` definitions (not
 # forward declarations ending with `;`).
 _HANDWRITTEN_DEF_RE = re.compile(
@@ -28,7 +40,9 @@ def _collect_handwritten_definitions():
     return defined
 
 
-def write_bindings(cuda_header, sdk_functions, functions_with_annotations):
+def write_bindings(
+    cuda_header, sdk_functions, functions_with_annotations, unannotated
+):
     handwritten = _collect_handwritten_definitions()
     sdk_by_name = {f.name.format(): f for f in sdk_functions}
 
@@ -38,7 +52,7 @@ def write_bindings(cuda_header, sdk_functions, functions_with_annotations):
     defined = {}
     for name in handwritten:
         if name in sdk_by_name:
-            defined[name] = (sdk_by_name[name], None)
+            defined[name] = (sdk_by_name[name], HANDWRITTEN_GUARDS.get(name))
     for function, _, _, metadata in functions_with_annotations:
         name = function.name.format()
         if not metadata.disabled_client:
@@ -65,7 +79,12 @@ def write_bindings(cuda_header, sdk_functions, functions_with_annotations):
 
         for kind, name in variants:
             if name not in defined:
-                continue
+                if name in unannotated:
+                    continue
+                raise RuntimeError(
+                    f"{name}_{kind.lower()}: missing client implementation "
+                    f"and not in UNANNOTATED_FUNCTIONS"
+                )
             function, guard = defined[name]
             alias = f"{name}_{kind.lower()}"
             entries.append((name, alias, guard))
@@ -74,6 +93,7 @@ def write_bindings(cuda_header, sdk_functions, functions_with_annotations):
                 if guard:
                     f.write(f"#if {guard}\n")
                 ensure_declared(name, function)
+                ensure_declared(alias, function)
                 if guard:
                     f.write("#endif\n")
                 continue
@@ -97,16 +117,34 @@ def write_bindings(cuda_header, sdk_functions, functions_with_annotations):
             else:
                 base = name.replace("_v2", "") + "Async"
                 async_name = base + "_v2" if base + "_v2" in explicit else base
-                if async_name in explicit and async_name in defined:
-                    extra_decl = (async_name, defined[async_name][0])
-                    async_args = ", ".join(args + ["CU_STREAM_PER_THREAD"])
-                    body = f"CUresult result = {async_name}({async_args});\n"
+                if async_name not in explicit or async_name not in defined:
+                    raise RuntimeError(
+                        f"{alias}: no async counterpart ({async_name}); "
+                        f"add a handwritten wrapper"
+                    )
+                extra_decl = (async_name, defined[async_name][0])
+                async_args = ", ".join(args + ["CU_STREAM_PER_THREAD"])
+                body = (
+                    "CUresult rejected = lupine_ptds_reject_capture();\n"
+                    "if (rejected != CUDA_SUCCESS) {\n"
+                    "  return rejected;\n"
+                    "}\n"
+                )
+                if name in NO_HOST_SYNC_PTDS:
+                    call = f"{async_name}({async_args})"
+                elif name.startswith("cuMemsetD"):
+                    dst_arg = function.parameters[0].name
+                    body += f"CUresult result = {async_name}({async_args});\n"
+                    call = (
+                        f"result == CUDA_SUCCESS && lupine_ptr_is_host_memory({dst_arg}) "
+                        "? cuStreamSynchronize(CU_STREAM_PER_THREAD) : result"
+                    )
+                else:
+                    body += f"CUresult result = {async_name}({async_args});\n"
                     call = (
                         "result != CUDA_SUCCESS ? result "
                         ": cuStreamSynchronize(CU_STREAM_PER_THREAD)"
                     )
-                else:
-                    call = f"{name}({', '.join(args)})"
 
             if guard:
                 f.write(f"#if {guard}\n")

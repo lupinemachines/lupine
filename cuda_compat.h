@@ -121,10 +121,20 @@ typedef struct CUgraphExecUpdateResultInfo_st {
   CUgraphNode errorNode;
 } CUgraphExecUpdateResultInfo;
 
+typedef int CUdriverProcAddressQueryResult;
+#define CU_GET_PROC_ADDRESS_SUCCESS 0
+#define CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND 1
+#define CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT 2
+
 #ifdef LUPINE_CUDA_COMPAT_TYPES_ONLY
 #ifdef __cplusplus
 extern "C" {
 #endif
+CUresult cuStreamGetId(CUstream, unsigned long long *);
+CUresult cuGraphInstantiateWithParams(CUgraphExec *, CUgraph,
+                                      CUDA_GRAPH_INSTANTIATE_PARAMS *);
+CUresult cuGetProcAddress_v2(const char *, void **, int, cuuint64_t,
+                             CUdriverProcAddressQueryResult *);
 CUresult cuLibraryLoadData(CUlibrary *, const void *, CUjit_option *, void **,
                            unsigned int, CUlibraryOption *, void **,
                            unsigned int);
@@ -278,13 +288,6 @@ static inline CUresult cuGraphExecUpdate_v2(CUgraphExec, CUgraph,
   return CUDA_ERROR_NOT_SUPPORTED;
 }
 #endif
-#endif
-
-#if CUDA_VERSION < 12000
-typedef int CUdriverProcAddressQueryResult;
-#define CU_GET_PROC_ADDRESS_SUCCESS 0
-#define CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND 1
-#define CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT 2
 #endif
 
 // cuKernelGetLibrary was added in CUDA 12.5.

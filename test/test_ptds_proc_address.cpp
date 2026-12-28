@@ -16,6 +16,7 @@ constexpr uint64_t kFlagLegacy = 1ULL << 0;
 constexpr uint64_t kFlagPerThread = 1ULL << 1;
 
 constexpr int kStatusSuccess = 0;
+constexpr int kStatusSymbolNotFound = 1;
 constexpr int kStatusVersionNotSufficient = 2;
 
 using ProcV1 = int (*)(const char *, void **, int, uint64_t);
@@ -52,6 +53,25 @@ int main(int argc, char **argv) {
   REQUIRE(proc_v2("cuStreamSynchronize", nullptr, 7000, 0, &status) ==
           kCudaErrorInvalidValue);
 
+  // Explicit _ptsz / _ptds suffixes are rejected by cuGetProcAddress (matching
+  // native CUDA), while dlsym exports them directly.
+  for (const char *suffixed :
+       {"cuStreamSynchronize_ptsz", "cuMemcpy_ptds",
+        "cuStreamUpdateCaptureDependencies_ptsz", "cuMemPrefetchAsync_ptsz"}) {
+    REQUIRE(dlsym(client, suffixed) != nullptr);
+    fn = reinterpret_cast<void *>(0x1234);
+    status = -1;
+    REQUIRE(proc_v2(suffixed, &fn, 13010, 0, &status) == kCudaSuccess);
+    REQUIRE(fn == nullptr && status == kStatusSymbolNotFound);
+    REQUIRE(proc_v2(suffixed, &fn, 13010, kFlagPerThread, &status) ==
+            kCudaSuccess);
+    REQUIRE(fn == nullptr && status == kStatusSymbolNotFound);
+    void *sentinel = reinterpret_cast<void *>(0x5678);
+    fn = sentinel;
+    REQUIRE(proc_v1(suffixed, &fn, 13010, 0) == kCudaErrorNotFound);
+    REQUIRE(fn == sentinel);
+  }
+
   // Version < 7000 with PTDS reports VERSION_NOT_SUFFICIENT (v2) / NOT_FOUND
   // (v1, leaving *pfn untouched) for per-thread-capable symbols, while
   // non-stream symbols like cuInit still succeed.
@@ -67,6 +87,25 @@ int main(int argc, char **argv) {
     fn = sentinel;
     REQUIRE(proc_v1(sym, &fn, 3020, kFlagPerThread) == kCudaErrorNotFound);
     REQUIRE(fn == sentinel);
+  }
+
+  // Per-entry minimum versions apply to both legacy and PTDS queries.
+  struct MinVerCase {
+    const char *sym;
+    int below;
+  };
+  for (const auto &mv : {MinVerCase{"cuStreamGetCtx", 9010},
+                         MinVerCase{"cuStreamBeginCapture", 9020},
+                         MinVerCase{"cuLaunchHostFunc", 9020},
+                         MinVerCase{"cuLaunchKernelEx", 11050},
+                         MinVerCase{"cuStreamGetId", 11080},
+                         MinVerCase{"cuGraphInstantiateWithParams", 11080}}) {
+    for (uint64_t flag : {kFlagLegacy, kFlagPerThread}) {
+      fn = reinterpret_cast<void *>(0xdeadbeef);
+      status = -1;
+      REQUIRE(proc_v2(mv.sym, &fn, mv.below, flag, &status) == kCudaSuccess);
+      REQUIRE(fn == nullptr && status == kStatusVersionNotSufficient);
+    }
   }
 
   fn = nullptr;
@@ -92,6 +131,7 @@ int main(int argc, char **argv) {
     const char *expected_ptds_symbol;
   };
   const Case cases[] = {
+      {"cuStreamGetCtx", 10000, "cuStreamGetCtx_ptsz"},
       {"cuStreamBeginCapture", 10000, "cuStreamBeginCapture_ptsz"},
       {"cuStreamBeginCapture", 10010, "cuStreamBeginCapture_v2_ptsz"},
       {"cuStreamGetCaptureInfo", 10010, "cuStreamGetCaptureInfo_ptsz"},
@@ -103,7 +143,10 @@ int main(int argc, char **argv) {
        "cuStreamUpdateCaptureDependencies_v2_ptsz"},
       {"cuMemPrefetchAsync", 11000, "cuMemPrefetchAsync_ptsz"},
       {"cuStreamAddCallback", 7000, "cuStreamAddCallback_ptsz"},
-      {"cuLaunchKernelEx", 12000, "cuLaunchKernelEx_ptsz"},
+      {"cuLaunchHostFunc", 10000, "cuLaunchHostFunc_ptsz"},
+      {"cuLaunchHostFunc", 13010, "cuLaunchHostFunc_v2_ptsz"},
+      {"cuLaunchKernelEx", 11060, "cuLaunchKernelEx_ptsz"},
+      {"cuStreamGetId", 12000, "cuStreamGetId_ptsz"},
       {"cuGraphInstantiateWithParams", 12000,
        "cuGraphInstantiateWithParams_ptsz"},
       {"cuStreamBeginCaptureToGraph", 12030,
@@ -114,7 +157,15 @@ int main(int argc, char **argv) {
       {"cuMemcpyAsync", 7000, "cuMemcpyAsync_ptsz"},
       {"cuMemcpyHtoD", 7000, "cuMemcpyHtoD_v2_ptds"},
       {"cuMemcpyDtoH", 7000, "cuMemcpyDtoH_v2_ptds"},
+      {"cuMemcpyDtoD", 7000, "cuMemcpyDtoD_v2_ptds"},
       {"cuMemcpyDtoHAsync", 7000, "cuMemcpyDtoHAsync_v2_ptsz"},
+      {"cuMemcpy2D", 7000, "cuMemcpy2D_v2_ptds"},
+      {"cuMemcpy2DUnaligned", 7000, "cuMemcpy2DUnaligned_v2_ptds"},
+      {"cuMemcpy3D", 7000, "cuMemcpy3D_v2_ptds"},
+      {"cuMemcpyAtoA", 7000, "cuMemcpyAtoA_v2_ptds"},
+      {"cuMemcpyAtoD", 7000, "cuMemcpyAtoD_v2_ptds"},
+      {"cuMemcpyDtoA", 7000, "cuMemcpyDtoA_v2_ptds"},
+      {"cuMemsetD8", 7000, "cuMemsetD8_v2_ptds"},
       {"cuMemsetD16", 7000, "cuMemsetD16_v2_ptds"},
       {"cuMemsetD32", 7000, "cuMemsetD32_v2_ptds"},
       {"cuStreamCopyAttributes", 11000, "cuStreamCopyAttributes_ptsz"},
@@ -139,24 +190,17 @@ int main(int argc, char **argv) {
     }
   }
 
-  // Explicitly querying versioned *_ptsz names returns the right ABI variant.
-  void *upd_v2_ptsz =
-      dlsym(client, "cuStreamUpdateCaptureDependencies_v2_ptsz");
-  REQUIRE(upd_v2_ptsz != nullptr);
-  fn = nullptr;
-  REQUIRE(proc_v2("cuStreamUpdateCaptureDependencies_ptsz", &fn, 12030, 0,
-                  &status) == kCudaSuccess);
-  REQUIRE(fn == upd_v2_ptsz);
-
   if (void *prefetch_v2_ptsz = dlsym(client, "cuMemPrefetchAsync_v2_ptsz")) {
     fn = nullptr;
     REQUIRE(proc_v2("cuMemPrefetchAsync", &fn, 12020, kFlagPerThread,
                     &status) == kCudaSuccess);
     REQUIRE(fn == prefetch_v2_ptsz);
+  }
+  if (void *get_ctx_v2_ptsz = dlsym(client, "cuStreamGetCtx_v2_ptsz")) {
     fn = nullptr;
-    REQUIRE(proc_v2("cuMemPrefetchAsync_ptsz", &fn, 12020, 0, &status) ==
+    REQUIRE(proc_v2("cuStreamGetCtx", &fn, 12050, kFlagPerThread, &status) ==
             kCudaSuccess);
-    REQUIRE(fn == prefetch_v2_ptsz);
+    REQUIRE(fn == get_ctx_v2_ptsz);
   }
 
   std::puts("PASS: PTDS cuGetProcAddress and symbol export checks");

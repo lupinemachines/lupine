@@ -281,6 +281,109 @@ ret;
       nullptr, stream_callback, &callbacks, 0));
   CHECK(sync(nullptr));
   REQUIRE(callbacks == 2);
+  REQUIRE(symbol<AddCallback>("cuStreamAddCallback_ptsz")(
+              nullptr, stream_callback, &callbacks, 1) ==
+          CUDA_ERROR_INVALID_VALUE);
+
+#if CUDA_VERSION >= 12050
+  using GetCtxV2 = CUresult (*)(CUstream, CUcontext *, CUgreenCtx *);
+  CUcontext queried_ctx = nullptr;
+  CUgreenCtx queried_gctx = reinterpret_cast<CUgreenCtx>(1);
+  CHECK(resolve<GetCtxV2>("cuStreamGetCtx", 12050)(nullptr, &queried_ctx,
+                                                   &queried_gctx));
+  REQUIRE(queried_ctx == context && queried_gctx == nullptr);
+#endif
+
+  // Device-only _ptds operations must NOT host-sync when the thread's own
+  // per-thread default stream is blocked, and array/unaligned _ptds variants
+  // must stay on the per-thread stream (both unblocked and during capture).
+  {
+    CUdeviceptr dev_a = 0, dev_b = 0;
+    CHECK(cuMemAlloc(&dev_a, 64));
+    CHECK(cuMemAlloc(&dev_b, 64));
+    CUDA_ARRAY_DESCRIPTOR adesc{};
+    adesc.Width = 64;
+    adesc.Height = 0;
+    adesc.Format = CU_AD_FORMAT_UNSIGNED_INT8;
+    adesc.NumChannels = 1;
+    CUarray arr_a = nullptr, arr_b = nullptr;
+    CHECK(cuArrayCreate(&arr_a, &adesc));
+    CHECK(cuArrayCreate(&arr_b, &adesc));
+
+    using MemsetD8 = CUresult (*)(CUdeviceptr, unsigned char, size_t);
+    using MemsetD2D8 =
+        CUresult (*)(CUdeviceptr, size_t, unsigned char, size_t, size_t);
+    using DtoD = CUresult (*)(CUdeviceptr, CUdeviceptr, size_t);
+    using Copy2D = CUresult (*)(const CUDA_MEMCPY2D *);
+    using DtoA = CUresult (*)(CUarray, size_t, CUdeviceptr, size_t);
+    using AtoA = CUresult (*)(CUarray, size_t, CUarray, size_t, size_t);
+    using AtoD = CUresult (*)(CUdeviceptr, CUarray, size_t, size_t);
+
+    auto memset_d8_ptds = symbol<MemsetD8>("cuMemsetD8_v2_ptds");
+    auto memset_d2d8_ptds = symbol<MemsetD2D8>("cuMemsetD2D8_v2_ptds");
+    auto dtod_ptds = symbol<DtoD>("cuMemcpyDtoD_v2_ptds");
+    auto copy2d_ptds = symbol<Copy2D>("cuMemcpy2D_v2_ptds");
+    auto copy2d_unaligned_ptds = symbol<Copy2D>("cuMemcpy2DUnaligned_v2_ptds");
+    auto dtoa_ptds = symbol<DtoA>("cuMemcpyDtoA_v2_ptds");
+    auto atoa_ptds = symbol<AtoA>("cuMemcpyAtoA_v2_ptds");
+    auto atod_ptds = symbol<AtoD>("cuMemcpyAtoD_v2_ptds");
+
+    Gate ptds_gate;
+    CHECK(symbol<Host>("cuLaunchHostFunc_ptsz")(nullptr, block_stream,
+                                                &ptds_gate));
+    while (!ptds_gate.entered)
+      std::this_thread::yield();
+
+    CHECK(memset_d8_ptds(dev_a, 0x3a, 64));
+    CHECK(memset_d2d8_ptds(dev_a, 64, 0x5c, 64, 1));
+    CHECK(dtod_ptds(dev_b, dev_a, 64));
+    CHECK(memcpy_ptds(dev_a, dev_b, 64));
+    CUDA_MEMCPY2D dev2d{};
+    dev2d.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+    dev2d.srcDevice = dev_a;
+    dev2d.srcPitch = 64;
+    dev2d.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+    dev2d.dstDevice = dev_b;
+    dev2d.dstPitch = 64;
+    dev2d.WidthInBytes = 64;
+    dev2d.Height = 1;
+    CHECK(copy2d_ptds(&dev2d));
+    CHECK(copy2d_unaligned_ptds(&dev2d));
+    CHECK(dtoa_ptds(arr_a, 0, dev_b, 64));
+    CHECK(atoa_ptds(arr_b, 0, arr_a, 0, 64));
+    CHECK(atod_ptds(dev_a, arr_b, 0, 64));
+    REQUIRE(!ptds_gate.timed_out);
+    ptds_gate.release = true;
+    CHECK(sync(nullptr));
+    REQUIRE(!ptds_gate.timed_out);
+
+    unsigned char check_buf[64]{};
+    CHECK(get(check_buf, dev_a, sizeof(check_buf)));
+    for (unsigned char byte : check_buf) {
+      REQUIRE(byte == 0x5c);
+    }
+
+    // Synchronous _ptds calls during per-thread capture must return
+    // STREAM_CAPTURE_UNSUPPORTED (900), not STREAM_CAPTURE_IMPLICIT (906), and
+    // invalidate the capture.
+    auto check_capture_reject = [&](auto fn) {
+      CHECK(begin(nullptr, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+      REQUIRE(fn() == CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED);
+      CUgraph bad = nullptr;
+      REQUIRE(end(nullptr, &bad) == CUDA_ERROR_STREAM_CAPTURE_INVALIDATED);
+    };
+    check_capture_reject([&] { return dtod_ptds(dev_b, dev_a, 64); });
+    check_capture_reject([&] { return memset_d8_ptds(dev_a, 1, 64); });
+    check_capture_reject([&] { return copy2d_unaligned_ptds(&dev2d); });
+    check_capture_reject([&] { return dtoa_ptds(arr_a, 0, dev_b, 64); });
+    check_capture_reject([&] { return atoa_ptds(arr_b, 0, arr_a, 0, 64); });
+    check_capture_reject([&] { return atod_ptds(dev_a, arr_b, 0, 64); });
+
+    CHECK(cuArrayDestroy(arr_b));
+    CHECK(cuArrayDestroy(arr_a));
+    CHECK(cuMemFree(dev_b));
+    CHECK(cuMemFree(dev_a));
+  }
 
   // Concurrent large pageable DtoH copies on CU_STREAM_PER_THREAD must stay
   // ordered behind each thread's own per-thread stream (skipping bulk lanes).
@@ -337,9 +440,8 @@ ret;
     CHECK(resolve<CaptureInfo>("cuStreamGetCaptureInfo", 10010)(
         nullptr, &thread_status, &capture_ids[index]));
     REQUIRE(thread_status == CU_STREAM_CAPTURE_STATUS_ACTIVE);
-    using SetAsync = CUresult (*)(CUdeviceptr, unsigned int, size_t, CUstream);
-    CHECK(resolve<SetAsync>("cuMemsetD32Async", 7000)(devices[index],
-                                                      host[index], 1, nullptr));
+    CHECK(resolve<HtoD>("cuMemcpyHtoDAsync", 7000)(devices[index], host + index,
+                                                   sizeof(*host), nullptr));
     CHECK(symbol<DtoH>("cuMemcpyDtoHAsync_v2_ptsz")(
         host + index + 2, devices[index], sizeof(*host), nullptr));
     barrier.wait();

@@ -2,78 +2,27 @@
 
 extern "C" CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src,
                              size_t ByteCount);
-extern "C" CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src,
-                                  size_t ByteCount, CUstream hStream);
-#ifdef cuMemcpy_ptds
-#undef cuMemcpy_ptds
-#endif
 extern "C" CUresult cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src,
-                                  size_t ByteCount) {
-  CUresult result = cuMemcpyAsync(dst, src, ByteCount, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
-}
+                                  size_t ByteCount);
 extern "C" CUresult cuMemcpy2DUnaligned_v2(const CUDA_MEMCPY2D *pCopy);
-#ifdef cuMemcpy2DUnaligned_v2_ptds
-#undef cuMemcpy2DUnaligned_v2_ptds
-#endif
-extern "C" CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
-  return cuMemcpy2DUnaligned_v2(pCopy);
-}
+extern "C" CUresult cuMemcpy2DUnaligned_v2_ptds(const CUDA_MEMCPY2D *pCopy);
 extern "C" CUresult cuMemcpy2D_v2(const CUDA_MEMCPY2D *pCopy);
-extern "C" CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *pCopy,
-                                       CUstream hStream);
-#ifdef cuMemcpy2D_v2_ptds
-#undef cuMemcpy2D_v2_ptds
-#endif
-extern "C" CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *pCopy) {
-  CUresult result = cuMemcpy2DAsync_v2(pCopy, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
-}
+extern "C" CUresult cuMemcpy2D_v2_ptds(const CUDA_MEMCPY2D *pCopy);
 extern "C" CUresult cuMemcpy3DPeer(const CUDA_MEMCPY3D_PEER *pCopy);
-extern "C" CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
-                                        CUstream hStream);
-#ifdef cuMemcpy3DPeer_ptds
-#undef cuMemcpy3DPeer_ptds
-#endif
-extern "C" CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
-  CUresult result = cuMemcpy3DPeerAsync(pCopy, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
-}
+extern "C" CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy);
 extern "C" CUresult cuMemcpy3D_v2(const CUDA_MEMCPY3D *pCopy);
-extern "C" CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *pCopy,
-                                       CUstream hStream);
-#ifdef cuMemcpy3D_v2_ptds
-#undef cuMemcpy3D_v2_ptds
-#endif
-extern "C" CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *pCopy) {
-  CUresult result = cuMemcpy3DAsync_v2(pCopy, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
-}
+extern "C" CUresult cuMemcpy3D_v2_ptds(const CUDA_MEMCPY3D *pCopy);
 extern "C" CUresult cuMemcpyAtoA_v2(CUarray dstArray, size_t dstOffset,
                                     CUarray srcArray, size_t srcOffset,
                                     size_t ByteCount);
-#ifdef cuMemcpyAtoA_v2_ptds
-#undef cuMemcpyAtoA_v2_ptds
-#endif
 extern "C" CUresult cuMemcpyAtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                                          CUarray srcArray, size_t srcOffset,
-                                         size_t ByteCount) {
-  return cuMemcpyAtoA_v2(dstArray, dstOffset, srcArray, srcOffset, ByteCount);
-}
+                                         size_t ByteCount);
 extern "C" CUresult cuMemcpyAtoD_v2(CUdeviceptr dstDevice, CUarray srcArray,
                                     size_t srcOffset, size_t ByteCount);
-#ifdef cuMemcpyAtoD_v2_ptds
-#undef cuMemcpyAtoD_v2_ptds
-#endif
 extern "C" CUresult cuMemcpyAtoD_v2_ptds(CUdeviceptr dstDevice,
                                          CUarray srcArray, size_t srcOffset,
-                                         size_t ByteCount) {
-  return cuMemcpyAtoD_v2(dstDevice, srcArray, srcOffset, ByteCount);
-}
+                                         size_t ByteCount);
 extern "C" CUresult cuMemcpyAtoH_v2(void *dstHost, CUarray srcArray,
                                     size_t srcOffset, size_t ByteCount);
 extern "C" CUresult cuMemcpyAtoHAsync_v2(void *dstHost, CUarray srcArray,
@@ -84,6 +33,10 @@ extern "C" CUresult cuMemcpyAtoHAsync_v2(void *dstHost, CUarray srcArray,
 #endif
 extern "C" CUresult cuMemcpyAtoH_v2_ptds(void *dstHost, CUarray srcArray,
                                          size_t srcOffset, size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset,
                                          ByteCount, CU_STREAM_PER_THREAD);
   return result != CUDA_SUCCESS ? result
@@ -91,14 +44,9 @@ extern "C" CUresult cuMemcpyAtoH_v2_ptds(void *dstHost, CUarray srcArray,
 }
 extern "C" CUresult cuMemcpyDtoA_v2(CUarray dstArray, size_t dstOffset,
                                     CUdeviceptr srcDevice, size_t ByteCount);
-#ifdef cuMemcpyDtoA_v2_ptds
-#undef cuMemcpyDtoA_v2_ptds
-#endif
 extern "C" CUresult cuMemcpyDtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                                          CUdeviceptr srcDevice,
-                                         size_t ByteCount) {
-  return cuMemcpyDtoA_v2(dstArray, dstOffset, srcDevice, ByteCount);
-}
+                                         size_t ByteCount);
 extern "C" CUresult cuMemcpyDtoD_v2(CUdeviceptr dstDevice,
                                     CUdeviceptr srcDevice, size_t ByteCount);
 extern "C" CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice,
@@ -110,10 +58,12 @@ extern "C" CUresult cuMemcpyDtoDAsync_v2(CUdeviceptr dstDevice,
 extern "C" CUresult cuMemcpyDtoD_v2_ptds(CUdeviceptr dstDevice,
                                          CUdeviceptr srcDevice,
                                          size_t ByteCount) {
-  CUresult result = cuMemcpyDtoDAsync_v2(dstDevice, srcDevice, ByteCount,
-                                         CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  return cuMemcpyDtoDAsync_v2(dstDevice, srcDevice, ByteCount,
+                              CU_STREAM_PER_THREAD);
 }
 extern "C" CUresult cuMemcpyDtoH_v2(void *dstHost, CUdeviceptr srcDevice,
                                     size_t ByteCount);
@@ -124,6 +74,10 @@ extern "C" CUresult cuMemcpyDtoHAsync_v2(void *dstHost, CUdeviceptr srcDevice,
 #endif
 extern "C" CUresult cuMemcpyDtoH_v2_ptds(void *dstHost, CUdeviceptr srcDevice,
                                          size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result =
       cuMemcpyDtoHAsync_v2(dstHost, srcDevice, ByteCount, CU_STREAM_PER_THREAD);
   return result != CUDA_SUCCESS ? result
@@ -140,6 +94,10 @@ extern "C" CUresult cuMemcpyHtoAAsync_v2(CUarray dstArray, size_t dstOffset,
 extern "C" CUresult cuMemcpyHtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
                                          const void *srcHost,
                                          size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost,
                                          ByteCount, CU_STREAM_PER_THREAD);
   return result != CUDA_SUCCESS ? result
@@ -156,6 +114,10 @@ extern "C" CUresult cuMemcpyHtoDAsync_v2(CUdeviceptr dstDevice,
 extern "C" CUresult cuMemcpyHtoD_v2_ptds(CUdeviceptr dstDevice,
                                          const void *srcHost,
                                          size_t ByteCount) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result =
       cuMemcpyHtoDAsync_v2(dstDevice, srcHost, ByteCount, CU_STREAM_PER_THREAD);
   return result != CUDA_SUCCESS ? result
@@ -176,11 +138,12 @@ extern "C" CUresult cuMemcpyPeer_ptds(CUdeviceptr dstDevice,
                                       CUcontext dstContext,
                                       CUdeviceptr srcDevice,
                                       CUcontext srcContext, size_t ByteCount) {
-  CUresult result =
-      cuMemcpyPeerAsync(dstDevice, dstContext, srcDevice, srcContext, ByteCount,
-                        CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
+  return cuMemcpyPeerAsync(dstDevice, dstContext, srcDevice, srcContext,
+                           ByteCount, CU_STREAM_PER_THREAD);
 }
 extern "C" CUresult cuMemsetD16_v2(CUdeviceptr dstDevice, unsigned short us,
                                    size_t N);
@@ -191,9 +154,14 @@ extern "C" CUresult cuMemsetD16Async(CUdeviceptr dstDevice, unsigned short us,
 #endif
 extern "C" CUresult cuMemsetD16_v2_ptds(CUdeviceptr dstDevice,
                                         unsigned short us, size_t N) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD16Async(dstDevice, us, N, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuMemsetD2D16_v2(CUdeviceptr dstDevice, size_t dstPitch,
                                      unsigned short us, size_t Width,
@@ -207,10 +175,15 @@ extern "C" CUresult cuMemsetD2D16Async(CUdeviceptr dstDevice, size_t dstPitch,
 extern "C" CUresult cuMemsetD2D16_v2_ptds(CUdeviceptr dstDevice,
                                           size_t dstPitch, unsigned short us,
                                           size_t Width, size_t Height) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD2D16Async(dstDevice, dstPitch, us, Width, Height,
                                        CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuMemsetD2D32_v2(CUdeviceptr dstDevice, size_t dstPitch,
                                      unsigned int ui, size_t Width,
@@ -224,10 +197,15 @@ extern "C" CUresult cuMemsetD2D32Async(CUdeviceptr dstDevice, size_t dstPitch,
 extern "C" CUresult cuMemsetD2D32_v2_ptds(CUdeviceptr dstDevice,
                                           size_t dstPitch, unsigned int ui,
                                           size_t Width, size_t Height) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD2D32Async(dstDevice, dstPitch, ui, Width, Height,
                                        CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuMemsetD2D8_v2(CUdeviceptr dstDevice, size_t dstPitch,
                                     unsigned char uc, size_t Width,
@@ -241,10 +219,15 @@ extern "C" CUresult cuMemsetD2D8Async(CUdeviceptr dstDevice, size_t dstPitch,
 extern "C" CUresult cuMemsetD2D8_v2_ptds(CUdeviceptr dstDevice, size_t dstPitch,
                                          unsigned char uc, size_t Width,
                                          size_t Height) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD2D8Async(dstDevice, dstPitch, uc, Width, Height,
                                       CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuMemsetD32_v2(CUdeviceptr dstDevice, unsigned int ui,
                                    size_t N);
@@ -255,9 +238,14 @@ extern "C" CUresult cuMemsetD32Async(CUdeviceptr dstDevice, unsigned int ui,
 #endif
 extern "C" CUresult cuMemsetD32_v2_ptds(CUdeviceptr dstDevice, unsigned int ui,
                                         size_t N) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD32Async(dstDevice, ui, N, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuMemsetD8_v2(CUdeviceptr dstDevice, unsigned char uc,
                                   size_t N);
@@ -268,9 +256,14 @@ extern "C" CUresult cuMemsetD8Async(CUdeviceptr dstDevice, unsigned char uc,
 #endif
 extern "C" CUresult cuMemsetD8_v2_ptds(CUdeviceptr dstDevice, unsigned char uc,
                                        size_t N) {
+  CUresult rejected = lupine_ptds_reject_capture();
+  if (rejected != CUDA_SUCCESS) {
+    return rejected;
+  }
   CUresult result = cuMemsetD8Async(dstDevice, uc, N, CU_STREAM_PER_THREAD);
-  return result != CUDA_SUCCESS ? result
-                                : cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  return result == CUDA_SUCCESS && lupine_ptr_is_host_memory(dstDevice)
+             ? cuStreamSynchronize(CU_STREAM_PER_THREAD)
+             : result;
 }
 extern "C" CUresult cuEventRecord(CUevent hEvent, CUstream hStream);
 #ifdef cuEventRecord_ptsz
@@ -293,6 +286,9 @@ extern "C" CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent,
 extern "C" CUresult
 cuGraphInstantiateWithParams(CUgraphExec *phGraphExec, CUgraph hGraph,
                              CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams);
+extern "C" CUresult cuGraphInstantiateWithParams_ptsz(
+    CUgraphExec *phGraphExec, CUgraph hGraph,
+    CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams);
 extern "C" CUresult cuGraphLaunch(CUgraphExec hGraphExec, CUstream hStream);
 #ifdef cuGraphLaunch_ptsz
 #undef cuGraphLaunch_ptsz
@@ -361,6 +357,17 @@ extern "C" CUresult cuLaunchHostFunc_ptsz(CUstream hStream, CUhostFn fn,
   return cuLaunchHostFunc(hStream ? hStream : CU_STREAM_PER_THREAD, fn,
                           userData);
 }
+extern "C" CUresult cuLaunchHostFunc_v2(CUstream hStream, CUhostFn fn,
+                                        void *userData, unsigned int syncMode);
+#ifdef cuLaunchHostFunc_v2_ptsz
+#undef cuLaunchHostFunc_v2_ptsz
+#endif
+extern "C" CUresult cuLaunchHostFunc_v2_ptsz(CUstream hStream, CUhostFn fn,
+                                             void *userData,
+                                             unsigned int syncMode) {
+  return cuLaunchHostFunc_v2(hStream ? hStream : CU_STREAM_PER_THREAD, fn,
+                             userData, syncMode);
+}
 extern "C" CUresult
 cuLaunchKernel(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
                unsigned int gridDimZ, unsigned int blockDimX,
@@ -383,6 +390,9 @@ cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
 }
 extern "C" CUresult cuLaunchKernelEx(const CUlaunchConfig *config, CUfunction f,
                                      void **kernelParams, void **extra);
+extern "C" CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig *config,
+                                          CUfunction f, void **kernelParams,
+                                          void **extra);
 extern "C" CUresult cuMemAllocAsync(CUdeviceptr *dptr, size_t bytesize,
                                     CUstream hStream);
 #ifdef cuMemAllocAsync_ptsz
@@ -439,6 +449,8 @@ extern "C" CUresult cuMemPrefetchAsync_v2_ptsz(CUdeviceptr devPtr, size_t count,
                                hStream ? hStream : CU_STREAM_PER_THREAD);
 }
 #endif
+extern "C" CUresult cuMemcpy2DAsync_v2(const CUDA_MEMCPY2D *pCopy,
+                                       CUstream hStream);
 #ifdef cuMemcpy2DAsync_v2_ptsz
 #undef cuMemcpy2DAsync_v2_ptsz
 #endif
@@ -446,6 +458,8 @@ extern "C" CUresult cuMemcpy2DAsync_v2_ptsz(const CUDA_MEMCPY2D *pCopy,
                                             CUstream hStream) {
   return cuMemcpy2DAsync_v2(pCopy, hStream ? hStream : CU_STREAM_PER_THREAD);
 }
+extern "C" CUresult cuMemcpy3DAsync_v2(const CUDA_MEMCPY3D *pCopy,
+                                       CUstream hStream);
 #ifdef cuMemcpy3DAsync_v2_ptsz
 #undef cuMemcpy3DAsync_v2_ptsz
 #endif
@@ -453,6 +467,8 @@ extern "C" CUresult cuMemcpy3DAsync_v2_ptsz(const CUDA_MEMCPY3D *pCopy,
                                             CUstream hStream) {
   return cuMemcpy3DAsync_v2(pCopy, hStream ? hStream : CU_STREAM_PER_THREAD);
 }
+extern "C" CUresult cuMemcpy3DPeerAsync(const CUDA_MEMCPY3D_PEER *pCopy,
+                                        CUstream hStream);
 #ifdef cuMemcpy3DPeerAsync_ptsz
 #undef cuMemcpy3DPeerAsync_ptsz
 #endif
@@ -460,6 +476,8 @@ extern "C" CUresult cuMemcpy3DPeerAsync_ptsz(const CUDA_MEMCPY3D_PEER *pCopy,
                                              CUstream hStream) {
   return cuMemcpy3DPeerAsync(pCopy, hStream ? hStream : CU_STREAM_PER_THREAD);
 }
+extern "C" CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src,
+                                  size_t ByteCount, CUstream hStream);
 #ifdef cuMemcpyAsync_ptsz
 #undef cuMemcpyAsync_ptsz
 #endif
@@ -605,6 +623,10 @@ extern "C" CUresult cuSignalExternalSemaphoresAsync_ptsz(
 extern "C" CUresult cuStreamAddCallback(CUstream hStream,
                                         CUstreamCallback callback,
                                         void *userData, unsigned int flags);
+extern "C" CUresult cuStreamAddCallback_ptsz(CUstream hStream,
+                                             CUstreamCallback callback,
+                                             void *userData,
+                                             unsigned int flags);
 extern "C" CUresult cuStreamAttachMemAsync(CUstream hStream, CUdeviceptr dptr,
                                            size_t length, unsigned int flags);
 #ifdef cuStreamAttachMemAsync_ptsz
@@ -706,6 +728,18 @@ extern "C" CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx);
 extern "C" CUresult cuStreamGetCtx_ptsz(CUstream hStream, CUcontext *pctx) {
   return cuStreamGetCtx(hStream ? hStream : CU_STREAM_PER_THREAD, pctx);
 }
+#if CUDA_VERSION >= 12050
+extern "C" CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx,
+                                      CUgreenCtx *pGreenCtx);
+#ifdef cuStreamGetCtx_v2_ptsz
+#undef cuStreamGetCtx_v2_ptsz
+#endif
+extern "C" CUresult cuStreamGetCtx_v2_ptsz(CUstream hStream, CUcontext *pCtx,
+                                           CUgreenCtx *pGreenCtx) {
+  return cuStreamGetCtx_v2(hStream ? hStream : CU_STREAM_PER_THREAD, pCtx,
+                           pGreenCtx);
+}
+#endif
 #if CUDA_VERSION >= 13010
 extern "C" CUresult cuStreamGetDevResource(CUstream hStream,
                                            CUdevResource *resource,
@@ -900,6 +934,8 @@ const lupine_ptds_symbol_entry kPerThreadSymbolMap[] = {
     {"cuLaunchCooperativeKernel_ptsz",
      reinterpret_cast<void *>(&cuLaunchCooperativeKernel_ptsz)},
     {"cuLaunchHostFunc_ptsz", reinterpret_cast<void *>(&cuLaunchHostFunc_ptsz)},
+    {"cuLaunchHostFunc_v2_ptsz",
+     reinterpret_cast<void *>(&cuLaunchHostFunc_v2_ptsz)},
     {"cuLaunchKernelEx_ptsz", reinterpret_cast<void *>(&cuLaunchKernelEx_ptsz)},
     {"cuLaunchKernel_ptsz", reinterpret_cast<void *>(&cuLaunchKernel_ptsz)},
     {"cuMemAllocAsync_ptsz", reinterpret_cast<void *>(&cuMemAllocAsync_ptsz)},
@@ -982,6 +1018,10 @@ const lupine_ptds_symbol_entry kPerThreadSymbolMap[] = {
     {"cuStreamGetCaptureInfo_v3_ptsz",
      reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3_ptsz)},
     {"cuStreamGetCtx_ptsz", reinterpret_cast<void *>(&cuStreamGetCtx_ptsz)},
+#if CUDA_VERSION >= 12050
+    {"cuStreamGetCtx_v2_ptsz",
+     reinterpret_cast<void *>(&cuStreamGetCtx_v2_ptsz)},
+#endif
 #if CUDA_VERSION >= 13010
     {"cuStreamGetDevResource_ptsz",
      reinterpret_cast<void *>(&cuStreamGetDevResource_ptsz)},
@@ -1078,6 +1118,8 @@ const lupine_ptds_pair kPerThreadFunctionMap[] = {
      reinterpret_cast<void *>(&cuLaunchCooperativeKernel_ptsz)},
     {reinterpret_cast<void *>(&cuLaunchHostFunc),
      reinterpret_cast<void *>(&cuLaunchHostFunc_ptsz)},
+    {reinterpret_cast<void *>(&cuLaunchHostFunc_v2),
+     reinterpret_cast<void *>(&cuLaunchHostFunc_v2_ptsz)},
     {reinterpret_cast<void *>(&cuLaunchKernel),
      reinterpret_cast<void *>(&cuLaunchKernel_ptsz)},
     {reinterpret_cast<void *>(&cuLaunchKernelEx),
@@ -1148,6 +1190,10 @@ const lupine_ptds_pair kPerThreadFunctionMap[] = {
      reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3_ptsz)},
     {reinterpret_cast<void *>(&cuStreamGetCtx),
      reinterpret_cast<void *>(&cuStreamGetCtx_ptsz)},
+#if CUDA_VERSION >= 12050
+    {reinterpret_cast<void *>(&cuStreamGetCtx_v2),
+     reinterpret_cast<void *>(&cuStreamGetCtx_v2_ptsz)},
+#endif
 #if CUDA_VERSION >= 13010
     {reinterpret_cast<void *>(&cuStreamGetDevResource),
      reinterpret_cast<void *>(&cuStreamGetDevResource_ptsz)},

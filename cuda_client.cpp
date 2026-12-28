@@ -6547,6 +6547,20 @@ extern "C" CUresult cuStreamGetCaptureInfo_v2_ptsz(
                                    dependencies_out, numDependencies_out);
 }
 
+extern "C" CUresult lupine_ptds_reject_capture() {
+  if (lupine_active_stream_captures.load(std::memory_order_relaxed) == 0) {
+    return CUDA_SUCCESS;
+  }
+  CUstreamCaptureStatus status = CU_STREAM_CAPTURE_STATUS_NONE;
+  if (cuStreamIsCapturing(CU_STREAM_PER_THREAD, &status) == CUDA_SUCCESS &&
+      status != CU_STREAM_CAPTURE_STATUS_NONE) {
+    // Synchronizing a capturing stream returns STREAM_CAPTURE_UNSUPPORTED and
+    // invalidates the capture on the driver, matching native _ptds APIs.
+    return cuStreamSynchronize(CU_STREAM_PER_THREAD);
+  }
+  return CUDA_SUCCESS;
+}
+
 #ifdef cuStreamBeginCapture
 #undef cuStreamBeginCapture
 #endif
@@ -6557,6 +6571,29 @@ extern "C" CUresult cuStreamBeginCapture(CUstream hStream) {
 
 extern "C" CUresult cuStreamBeginCapture_ptsz(CUstream hStream) {
   return cuStreamBeginCapture(hStream ? hStream : CU_STREAM_PER_THREAD);
+}
+
+#if CUDA_VERSION >= 12050
+extern "C" CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx,
+                                      CUgreenCtx *pGreenCtx) {
+  if (pCtx == nullptr && pGreenCtx == nullptr) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  CUcontext ctx = nullptr;
+  CUresult result = cuStreamGetCtx(hStream, pCtx != nullptr ? pCtx : &ctx);
+  if (result == CUDA_SUCCESS && pGreenCtx != nullptr) {
+    result = cuStreamGetGreenCtx(hStream, pGreenCtx);
+  }
+  return result;
+}
+#endif
+
+extern "C" CUresult cuLaunchHostFunc_v2(CUstream hStream, CUhostFn fn,
+                                        void *userData, unsigned int syncMode) {
+  if (syncMode != 0) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  return cuLaunchHostFunc(hStream, fn, userData);
 }
 
 struct lupine_per_thread_callback {
@@ -6578,6 +6615,28 @@ extern "C" CUresult cuStreamAddCallback_ptsz(CUstream hStream,
                                              unsigned int flags) {
   if (hStream != nullptr || callback == nullptr) {
     return cuStreamAddCallback(hStream, callback, userData, flags);
+  }
+  lupine_route route = lupine_route_for_default();
+  if (lupine_route_is_local(route)) {
+    return lupine_call_real_cuda_fn("cuStreamAddCallback_ptsz", hStream,
+                                    callback, userData, flags);
+  }
+  if (flags != 0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  // Avoid allocating a wrapper when the server would reject registration
+  // asynchronously (no current context or stream currently capturing).
+  CUcontext ctx = nullptr;
+  if (cuCtxGetCurrent(&ctx) != CUDA_SUCCESS || ctx == nullptr) {
+    return cuStreamAddCallback(CU_STREAM_PER_THREAD, callback, userData, flags);
+  }
+  if (lupine_active_stream_captures.load(std::memory_order_relaxed) != 0) {
+    CUstreamCaptureStatus status = CU_STREAM_CAPTURE_STATUS_NONE;
+    if (cuStreamIsCapturing(CU_STREAM_PER_THREAD, &status) == CUDA_SUCCESS &&
+        status != CU_STREAM_CAPTURE_STATUS_NONE) {
+      return cuStreamAddCallback(CU_STREAM_PER_THREAD, callback, userData,
+                                 flags);
+    }
   }
   auto *data = new lupine_per_thread_callback{callback, userData};
   CUresult result = cuStreamAddCallback(
@@ -7773,12 +7832,21 @@ extern "C" CUresult cuGetProcAddress(const char *symbol, void **pfn,
 static const std::unordered_map<std::string, void *> &
 lupine_manual_function_map();
 
-static void *lupine_lookup_shim_symbol(const char *symbol) {
+static bool lupine_has_ptds_suffix(const char *symbol) {
+  size_t len = symbol == nullptr ? 0 : strlen(symbol);
+  return len > 5 && (strcmp(symbol + len - 5, "_ptsz") == 0 ||
+                     strcmp(symbol + len - 5, "_ptds") == 0);
+}
+
+static void *lupine_lookup_shim_symbol(const char *symbol,
+                                       bool allow_ptds_suffix = true) {
   if (void *fn = get_function_pointer(symbol)) {
     return fn;
   }
-  if (void *fn = lupine_lookup_ptds_symbol(symbol)) {
-    return fn;
+  if (allow_ptds_suffix) {
+    if (void *fn = lupine_lookup_ptds_symbol(symbol)) {
+      return fn;
+    }
   }
   const auto &manual_map = lupine_manual_function_map();
   if (auto it = manual_map.find(symbol); it != manual_map.end()) {
@@ -7787,9 +7855,10 @@ static void *lupine_lookup_shim_symbol(const char *symbol) {
   return lupine_get_unsupported_stub(symbol);
 }
 
-CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
-                             cuuint64_t flags,
-                             CUdriverProcAddressQueryResult *symbolStatus);
+extern "C" CUresult
+cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
+                    cuuint64_t flags,
+                    CUdriverProcAddressQueryResult *symbolStatus);
 
 // Most wrappers route purely by symbol name. A few CUDA APIs changed ABI
 // without changing the name and must also use the requested API version.
@@ -7798,11 +7867,11 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
                         CUdriverProcAddressQueryResult *symbolStatus) {
   LUPINE_TRACE_LOG("cuGetProcAddress getting symbol: " << symbol);
 
-  auto finish = [&](void *fn) {
+  auto finish = [&](void *fn, CUdriverProcAddressQueryResult missing =
+                                  CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND) {
     *pfn = fn;
     if (symbolStatus != nullptr) {
-      *symbolStatus = fn != nullptr ? CU_GET_PROC_ADDRESS_SUCCESS
-                                    : CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND;
+      *symbolStatus = fn != nullptr ? CU_GET_PROC_ADDRESS_SUCCESS : missing;
     }
     return CUDA_SUCCESS;
   };
@@ -7810,8 +7879,65 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
     return symbol != nullptr && strcmp(symbol, name) == 0;
   };
 
+  // Native cuGetProcAddress rejects explicit _ptsz/_ptds names; callers must
+  // pass the un-suffixed symbol with
+  // CU_GET_PROC_ADDRESS_PER_THREAD_DEFAULT_STREAM.
+  if (lupine_has_ptds_suffix(symbol)) {
+    return finish(nullptr);
+  }
+
+  struct min_version_entry {
+    const char *name;
+    int min_version;
+  };
+  static const min_version_entry kMinVersions[] = {
+      {"cuStreamGetCtx", 9020},
+      {"cuStreamBeginCapture", 10000},
+      {"cuStreamEndCapture", 10000},
+      {"cuStreamIsCapturing", 10000},
+      {"cuLaunchHostFunc", 10000},
+      {"cuGraphLaunch", 10000},
+      {"cuGraphUpload", 10000},
+      {"cuStreamGetCaptureInfo", 10010},
+      {"cuStreamCopyAttributes", 11000},
+      {"cuStreamGetAttribute", 11000},
+      {"cuStreamSetAttribute", 11000},
+      {"cuEventRecordWithFlags", 11010},
+      {"cuMemMapArrayAsync", 11010},
+      {"cuMemAllocAsync", 11020},
+      {"cuMemFreeAsync", 11020},
+      {"cuMemAllocFromPoolAsync", 11020},
+      {"cuStreamUpdateCaptureDependencies", 11030},
+      {"cuLaunchKernelEx", 11060},
+      {"cuStreamGetId", 12000},
+      {"cuGraphInstantiateWithParams", 12000},
+      {"cuStreamBeginCaptureToGraph", 12030},
+      {"cuStreamGetDevice", 12080},
+      {"cuStreamGetDevResource", 13010},
+  };
+  for (const auto &entry : kMinVersions) {
+    if (strcmp(symbol, entry.name) == 0) {
+      if (cudaVersion < entry.min_version) {
+        return finish(nullptr, CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT);
+      }
+      break;
+    }
+  }
+
   if (cudaVersion >= 10010 && match("cuStreamBeginCapture")) {
     return finish(reinterpret_cast<void *>(&cuStreamBeginCapture_v2));
+  }
+
+  if (match("cuStreamGetCtx") && cudaVersion >= 12050) {
+#if CUDA_VERSION >= 12050
+    return finish(reinterpret_cast<void *>(&cuStreamGetCtx_v2));
+#else
+    return finish(nullptr);
+#endif
+  }
+
+  if (match("cuLaunchHostFunc") && cudaVersion >= 13010) {
+    return finish(reinterpret_cast<void *>(&cuLaunchHostFunc_v2));
   }
 
   if (strcmp(symbol, "cuStreamGetCaptureInfo") == 0) {
@@ -7846,9 +7972,6 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
       {"cuStreamUpdateCaptureDependencies",
        reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies),
        reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_v2)},
-      {"cuStreamUpdateCaptureDependencies_ptsz",
-       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_ptsz),
-       reinterpret_cast<void *>(&cuStreamUpdateCaptureDependencies_v2_ptsz)},
   };
   for (const auto &entry : kGraphQueries) {
     if (strcmp(symbol, entry.name) == 0) {
@@ -7883,15 +8006,12 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
   if (cudaVersion >= 12020 && match("cuMemPrefetchAsync")) {
     return finish(reinterpret_cast<void *>(&cuMemPrefetchAsync_v2));
   }
-  if (cudaVersion >= 12020 && match("cuMemPrefetchAsync_ptsz")) {
-    return finish(reinterpret_cast<void *>(&cuMemPrefetchAsync_v2_ptsz));
-  }
   if (cudaVersion >= 12020 && match("cuMemAdvise")) {
     return finish(reinterpret_cast<void *>(&cuMemAdvise_v2));
   }
 #endif
 
-  if (void *it = lupine_lookup_shim_symbol(symbol)) {
+  if (void *it = lupine_lookup_shim_symbol(symbol, false)) {
     LUPINE_TRACE_LOG("cuGetProcAddress: Mapped symbol '"
                      << symbol << "' to function: " << it);
     return finish(it);
@@ -7937,9 +8057,10 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
                     : nullptr);
 }
 
-CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
-                             cuuint64_t flags,
-                             CUdriverProcAddressQueryResult *symbolStatus) {
+extern "C" CUresult
+cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
+                    cuuint64_t flags,
+                    CUdriverProcAddressQueryResult *symbolStatus) {
   if (symbol == nullptr || pfn == nullptr ||
       (flags & ~static_cast<cuuint64_t>(
                    CU_GET_PROC_ADDRESS_LEGACY_STREAM |
@@ -8054,6 +8175,10 @@ lupine_manual_function_map() {
       {"cuMemPrefetchAsync_ptsz", (void *)cuMemPrefetchAsync_ptsz},
       {"cuStreamBeginCapture", (void *)cuStreamBeginCapture},
       {"cuStreamBeginCapture_ptsz", (void *)cuStreamBeginCapture_ptsz},
+#if CUDA_VERSION >= 12050
+      {"cuStreamGetCtx_v2", (void *)cuStreamGetCtx_v2},
+#endif
+      {"cuLaunchHostFunc_v2", (void *)cuLaunchHostFunc_v2},
       {"cuStreamGetCaptureInfo", (void *)cuStreamGetCaptureInfo},
       {"cuStreamGetCaptureInfo_ptsz", (void *)cuStreamGetCaptureInfo_ptsz},
       {"cuStreamGetCaptureInfo_v2", (void *)cuStreamGetCaptureInfo_v2},
