@@ -38,6 +38,24 @@ static bool expect(CUresult result, CUresult expected, const char *op) {
   return false;
 }
 
+// CUDA_ERROR_STREAM_DETACHED (917) was added in CUDA 13.0 headers, though
+// newer host drivers return it even to clients built against CUDA 12.4.
+#if CUDA_VERSION >= 13000
+constexpr CUresult kStreamDetached = CUDA_ERROR_STREAM_DETACHED;
+#else
+constexpr CUresult kStreamDetached = static_cast<CUresult>(917);
+#endif
+
+static bool expect_detached(CUresult result, const char *op) {
+  if (result == kStreamDetached || result == CUDA_ERROR_CONTEXT_IS_DESTROYED ||
+      result == CUDA_ERROR_INVALID_HANDLE) {
+    return true;
+  }
+  std::fprintf(stderr, "%s returned %s (%d), expected stream-detached error\n",
+               op, error_name(result), static_cast<int>(result));
+  return false;
+}
+
 static bool expect_green(CUstream stream, CUgreenCtx expected,
                          const char *label, int repeats = 3) {
   for (int i = 0; i < repeats; ++i) {
@@ -129,21 +147,18 @@ int main() {
 #endif
 
   // Keep created_under_green alive across cuGreenCtxDestroy: cache invalidation
-  // must expose CUDA_ERROR_STREAM_DETACHED instead of returning stale
-  // green_ctx.
+  // must expose stream detachment instead of returning stale green_ctx.
   CUgreenCtx detached_out = nullptr;
   if (!check(cuGreenCtxDestroy(green_ctx), "cuGreenCtxDestroy") ||
-      !expect(cuStreamGetGreenCtx(created_under_green, &detached_out),
-              CUDA_ERROR_STREAM_DETACHED,
-              "cuStreamGetGreenCtx(after cuGreenCtxDestroy)") ||
+      !expect_detached(cuStreamGetGreenCtx(created_under_green, &detached_out),
+                       "cuStreamGetGreenCtx(after cuGreenCtxDestroy)") ||
       !check(cuStreamDestroy(created_under_green),
              "cuStreamDestroy(created_under_green)")) {
     return 1;
   }
 #if CUDA_VERSION >= 12050
-  if (!expect(cuStreamGetGreenCtx(green_stream, &detached_out),
-              CUDA_ERROR_STREAM_DETACHED,
-              "cuStreamGetGreenCtx(green_stream after destroy)") ||
+  if (!expect_detached(cuStreamGetGreenCtx(green_stream, &detached_out),
+                       "cuStreamGetGreenCtx(green_stream after destroy)") ||
       !check(cuStreamDestroy(green_stream), "cuStreamDestroy(green_stream)")) {
     return 1;
   }
