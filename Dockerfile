@@ -201,9 +201,13 @@ LABEL org.opencontainers.image.description="LUPINE CUDA and ROCm server runtime"
 LABEL org.opencontainers.image.source="https://github.com/lupinemachines/lupine"
 LABEL org.opencontainers.image.version="${CUDA_VERSION}-rocm-${ROCM_VERSION}-ubuntu${UBUNTU_VERSION}"
 
-# NVIDIA's container runtime supplies the host driver ahead of the compatibility
-# library in LD_LIBRARY_PATH. The compatibility package also lets the unified
-# binary start on AMD-only hosts, where no NVIDIA driver is mounted.
+# Register /usr/local/cuda/compat as the lowest-priority ldconfig fallback
+# instead of putting it in LD_LIBRARY_PATH. When NVIDIA Container Toolkit
+# injects the host driver into /usr/lib/<multiarch> (or a legacy runtime mounts
+# /usr/local/nvidia/lib64), the host driver wins by default; NCT's
+# enable-cuda-compat hook (00-compat-*.conf) can still promote compat on older
+# host drivers; and the unified binary still starts on AMD-only hosts where no
+# NVIDIA driver is mounted.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     bash \
     ca-certificates \
@@ -240,6 +244,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
          apt-get install -y --no-install-recommends hip-runtime-amd; \
          apt-get purge -y amdgpu-install; \
        fi \
+    && printf '%s\n' '/usr/local/cuda/compat' > /etc/ld.so.conf.d/zz-cuda-compat.conf \
+    && ldconfig \
     && apt-get purge -y wget \
     && apt-get autoremove -y \
     && rm -rf /var/lib/apt/lists/* /tmp/*.deb
@@ -248,7 +254,7 @@ COPY --from=server-build /opt/lupine/build/lupine_driver_server /opt/lupine/bin/
 COPY --from=server-build /opt/lupine/build/liblupine-server.so /opt/lupine/lib/liblupine-server.so
 COPY server_api.h checkpoint_provider.h /opt/lupine/include/
 
-ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/compat:/usr/local/cuda/lib64:/opt/rocm/lib
+ENV LD_LIBRARY_PATH=/usr/local/nvidia/lib:/usr/local/nvidia/lib64:/usr/local/cuda/lib64:/opt/rocm/lib
 ENV LUPINE_PORT=14833
 ENV NVIDIA_VISIBLE_DEVICES=all
 ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
