@@ -132,6 +132,7 @@ int main(int argc, char **argv) {
   };
   const Case cases[] = {
       {"cuStreamGetCtx", 10000, "cuStreamGetCtx_ptsz"},
+      {"cuStreamGetCtx", 12050, "cuStreamGetCtx_v2_ptsz"},
       {"cuStreamBeginCapture", 10000, "cuStreamBeginCapture_ptsz"},
       {"cuStreamBeginCapture", 10010, "cuStreamBeginCapture_v2_ptsz"},
       {"cuStreamGetCaptureInfo", 10010, "cuStreamGetCaptureInfo_ptsz"},
@@ -195,12 +196,6 @@ int main(int argc, char **argv) {
     REQUIRE(proc_v2("cuMemPrefetchAsync", &fn, 12020, kFlagPerThread,
                     &status) == kCudaSuccess);
     REQUIRE(fn == prefetch_v2_ptsz);
-  }
-  if (void *get_ctx_v2_ptsz = dlsym(client, "cuStreamGetCtx_v2_ptsz")) {
-    fn = nullptr;
-    REQUIRE(proc_v2("cuStreamGetCtx", &fn, 12050, kFlagPerThread, &status) ==
-            kCudaSuccess);
-    REQUIRE(fn == get_ctx_v2_ptsz);
   }
 
   std::puts("PASS: PTDS cuGetProcAddress and symbol export checks");

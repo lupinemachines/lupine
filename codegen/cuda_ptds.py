@@ -13,12 +13,6 @@ CLIENT_SOURCES = (
     REPO_ROOT / "graphics" / "client.cpp",
 )
 
-# Handwritten definitions that are guarded by CUDA_VERSION and not in
-# annotations_cuda.h.
-HANDWRITTEN_GUARDS = {
-    "cuStreamGetCtx_v2": "CUDA_VERSION >= 12050",
-}
-
 # Pure device-to-device _ptds functions never synchronize the host thread.
 NO_HOST_SYNC_PTDS = {
     "cuMemcpyDtoD_v2",
@@ -52,7 +46,7 @@ def write_bindings(
     defined = {}
     for name in handwritten:
         if name in sdk_by_name:
-            defined[name] = (sdk_by_name[name], HANDWRITTEN_GUARDS.get(name))
+            defined[name] = (sdk_by_name[name], None)
     for function, _, _, metadata in functions_with_annotations:
         name = function.name.format()
         if not metadata.disabled_client:

@@ -728,7 +728,6 @@ extern "C" CUresult cuStreamGetCtx(CUstream hStream, CUcontext *pctx);
 extern "C" CUresult cuStreamGetCtx_ptsz(CUstream hStream, CUcontext *pctx) {
   return cuStreamGetCtx(hStream ? hStream : CU_STREAM_PER_THREAD, pctx);
 }
-#if CUDA_VERSION >= 12050
 extern "C" CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx,
                                       CUgreenCtx *pGreenCtx);
 #ifdef cuStreamGetCtx_v2_ptsz
@@ -739,7 +738,6 @@ extern "C" CUresult cuStreamGetCtx_v2_ptsz(CUstream hStream, CUcontext *pCtx,
   return cuStreamGetCtx_v2(hStream ? hStream : CU_STREAM_PER_THREAD, pCtx,
                            pGreenCtx);
 }
-#endif
 #if CUDA_VERSION >= 13010
 extern "C" CUresult cuStreamGetDevResource(CUstream hStream,
                                            CUdevResource *resource,
@@ -1018,10 +1016,8 @@ const lupine_ptds_symbol_entry kPerThreadSymbolMap[] = {
     {"cuStreamGetCaptureInfo_v3_ptsz",
      reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3_ptsz)},
     {"cuStreamGetCtx_ptsz", reinterpret_cast<void *>(&cuStreamGetCtx_ptsz)},
-#if CUDA_VERSION >= 12050
     {"cuStreamGetCtx_v2_ptsz",
      reinterpret_cast<void *>(&cuStreamGetCtx_v2_ptsz)},
-#endif
 #if CUDA_VERSION >= 13010
     {"cuStreamGetDevResource_ptsz",
      reinterpret_cast<void *>(&cuStreamGetDevResource_ptsz)},
@@ -1190,10 +1186,8 @@ const lupine_ptds_pair kPerThreadFunctionMap[] = {
      reinterpret_cast<void *>(&cuStreamGetCaptureInfo_v3_ptsz)},
     {reinterpret_cast<void *>(&cuStreamGetCtx),
      reinterpret_cast<void *>(&cuStreamGetCtx_ptsz)},
-#if CUDA_VERSION >= 12050
     {reinterpret_cast<void *>(&cuStreamGetCtx_v2),
      reinterpret_cast<void *>(&cuStreamGetCtx_v2_ptsz)},
-#endif
 #if CUDA_VERSION >= 13010
     {reinterpret_cast<void *>(&cuStreamGetDevResource),
      reinterpret_cast<void *>(&cuStreamGetDevResource_ptsz)},

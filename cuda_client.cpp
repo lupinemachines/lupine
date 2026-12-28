@@ -6573,7 +6573,6 @@ extern "C" CUresult cuStreamBeginCapture_ptsz(CUstream hStream) {
   return cuStreamBeginCapture(hStream ? hStream : CU_STREAM_PER_THREAD);
 }
 
-#if CUDA_VERSION >= 12050
 extern "C" CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx,
                                       CUgreenCtx *pGreenCtx) {
   if (pCtx == nullptr && pGreenCtx == nullptr) {
@@ -6582,11 +6581,14 @@ extern "C" CUresult cuStreamGetCtx_v2(CUstream hStream, CUcontext *pCtx,
   CUcontext ctx = nullptr;
   CUresult result = cuStreamGetCtx(hStream, pCtx != nullptr ? pCtx : &ctx);
   if (result == CUDA_SUCCESS && pGreenCtx != nullptr) {
+#if CUDA_VERSION >= 12040
     result = cuStreamGetGreenCtx(hStream, pGreenCtx);
+#else
+    *pGreenCtx = nullptr;
+#endif
   }
   return result;
 }
-#endif
 
 extern "C" CUresult cuLaunchHostFunc_v2(CUstream hStream, CUhostFn fn,
                                         void *userData, unsigned int syncMode) {
@@ -7929,11 +7931,7 @@ lupine_get_proc_address(const char *symbol, void **pfn, int cudaVersion,
   }
 
   if (match("cuStreamGetCtx") && cudaVersion >= 12050) {
-#if CUDA_VERSION >= 12050
     return finish(reinterpret_cast<void *>(&cuStreamGetCtx_v2));
-#else
-    return finish(nullptr);
-#endif
   }
 
   if (match("cuLaunchHostFunc") && cudaVersion >= 13010) {
@@ -8175,9 +8173,7 @@ lupine_manual_function_map() {
       {"cuMemPrefetchAsync_ptsz", (void *)cuMemPrefetchAsync_ptsz},
       {"cuStreamBeginCapture", (void *)cuStreamBeginCapture},
       {"cuStreamBeginCapture_ptsz", (void *)cuStreamBeginCapture_ptsz},
-#if CUDA_VERSION >= 12050
       {"cuStreamGetCtx_v2", (void *)cuStreamGetCtx_v2},
-#endif
       {"cuLaunchHostFunc_v2", (void *)cuLaunchHostFunc_v2},
       {"cuStreamGetCaptureInfo", (void *)cuStreamGetCaptureInfo},
       {"cuStreamGetCaptureInfo_ptsz", (void *)cuStreamGetCaptureInfo_ptsz},

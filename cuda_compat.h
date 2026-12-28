@@ -290,6 +290,11 @@ static inline CUresult cuGraphExecUpdate_v2(CUgraphExec, CUgraph,
 #endif
 #endif
 
+// CUgreenCtx was added in CUDA 12.4.
+#if CUDA_VERSION < 12040
+typedef struct CUgreenCtx_st *CUgreenCtx;
+#endif
+
 // cuKernelGetLibrary was added in CUDA 12.5.
 #if CUDA_VERSION < 12050
 #ifdef LUPINE_CUDA_COMPAT_TYPES_ONLY
