@@ -1,15 +1,17 @@
 // Covers the single-port protocol dispatch: an HTTP/2 preface must reach the
 // RPC path with nothing consumed, and anything else must be answered as one
-// HTTP/1.x request. Uses socketpair(), so this test is Unix-only like h2_test.
+// HTTP/1.x request. Uses loopback TCP via test_platform.h so it runs on every
+// shipped platform, including Windows.
 
 #include "dispatch.h"
+#include "test_platform.h"
 
+#include <chrono>
 #include <cstring>
+#include <future>
 #include <stdio.h>
 #include <string>
-#include <sys/socket.h>
 #include <thread>
-#include <unistd.h>
 
 namespace {
 
@@ -28,19 +30,30 @@ const rpc_http2_server_metadata kMetadata = {"13.0-test"};
 
 std::string test_metrics() { return "test_metric 1\n"; }
 
-bool send_all(int fd, const void *data, size_t size) {
-  return write(fd, data, size) == static_cast<ssize_t>(size);
+bool send_all(lupine_socket_t fd, const void *data, size_t size) {
+  size_t offset = 0;
+  while (offset < size) {
+    struct iovec iov = {const_cast<char *>(static_cast<const char *>(data)) +
+                            offset,
+                        size - offset};
+    ssize_t sent = lupine_socket_sendv(fd, &iov, 1);
+    if (sent <= 0) {
+      return false;
+    }
+    offset += static_cast<size_t>(sent);
+  }
+  return true;
 }
 
-bool make_pair(int fds[2]) {
-  return socketpair(AF_UNIX, SOCK_STREAM, 0, fds) == 0;
+bool make_pair(lupine_socket_t fds[2]) {
+  return lupine_test_connected_pair(fds);
 }
 
-std::string read_response(int fd) {
+std::string read_response(lupine_socket_t fd) {
   std::string response;
   char chunk[1024];
   for (;;) {
-    ssize_t received = read(fd, chunk, sizeof(chunk));
+    ssize_t received = lupine_socket_recv(fd, chunk, sizeof(chunk));
     if (received <= 0) {
       break;
     }
@@ -67,30 +80,35 @@ void test_preface_check() {
 }
 
 void test_preface_reaches_rpc_with_nothing_consumed() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   std::string sent = std::string(kPreface) + "SETTINGS-bytes";
-  check(write(fds[1], sent.data(), sent.size()) ==
-            static_cast<ssize_t>(sent.size()),
-        "client writes preface");
+  check(send_all(fds[1], sent.data(), sent.size()), "client writes preface");
   check(lupine_connection_dispatch(fds[0], &kMetadata) == 0,
         "preface dispatches to rpc");
   char data[64] = {};
-  ssize_t received = read(fds[0], data, sent.size());
-  check(received == static_cast<ssize_t>(sent.size()) &&
-            memcmp(data, sent.data(), sent.size()) == 0,
+  size_t total = 0;
+  while (total < sent.size()) {
+    ssize_t received =
+        lupine_socket_recv(fds[0], data + total, sent.size() - total);
+    if (received <= 0) {
+      break;
+    }
+    total += static_cast<size_t>(received);
+  }
+  check(total == sent.size() && memcmp(data, sent.data(), sent.size()) == 0,
         "dispatch consumed nothing");
-  close(fds[0]);
-  close(fds[1]);
+  lupine_socket_close(fds[0]);
+  lupine_socket_close(fds[1]);
 }
 
 void test_split_preface_still_dispatches_to_rpc() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   bool sent = false;
@@ -103,14 +121,44 @@ void test_split_preface_still_dispatches_to_rpc() {
         "split preface dispatches to rpc");
   client.join();
   check(sent, "client writes split preface");
-  close(fds[0]);
-  close(fds[1]);
+  lupine_socket_close(fds[0]);
+  lupine_socket_close(fds[1]);
+}
+
+void test_truncated_preface_close_fails_promptly() {
+  for (bool abortive : {false, true}) {
+    lupine_socket_t fds[2];
+    if (!make_pair(fds)) {
+      check(false, "connected socket pair");
+      return;
+    }
+    check(send_all(fds[1], kPreface, 10), "client writes truncated preface");
+    if (abortive) {
+      struct linger lg = {};
+      lg.l_onoff = 1;
+      lg.l_linger = 0;
+      (void)setsockopt(fds[1], SOL_SOCKET, SO_LINGER,
+                       reinterpret_cast<const char *>(&lg), sizeof(lg));
+    } else {
+      (void)shutdown(fds[1], LUPINE_TEST_SHUT_WR);
+    }
+    lupine_socket_close(fds[1]);
+    auto result = std::async(std::launch::async, [&]() {
+      return lupine_connection_dispatch(fds[0], &kMetadata);
+    });
+    bool finished =
+        result.wait_for(std::chrono::seconds(10)) == std::future_status::ready;
+    check(finished && result.get() == -1,
+          abortive ? "truncated preface with RST fails dispatch"
+                   : "truncated preface with FIN fails dispatch");
+    lupine_socket_close(fds[0]);
+  }
 }
 
 void test_http1_get_root() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   const char request[] = "GET / HTTP/1.1\r\nhost: lupine\r\n\r\n";
@@ -118,7 +166,7 @@ void test_http1_get_root() {
         "client writes request");
   check(lupine_connection_dispatch(fds[0], &kMetadata) == 1,
         "http/1.1 request is served here");
-  close(fds[0]);
+  lupine_socket_close(fds[0]);
   std::string response = read_response(fds[1]);
   check(response.rfind("HTTP/1.1 200 OK\r\n", 0) == 0, "GET / returns 200");
   check(response.find("x-lupine-cuda-version: 13.0-test\r\n") !=
@@ -126,13 +174,13 @@ void test_http1_get_root() {
         "GET / reports the backend version");
   check(response.find("\r\n\r\nlupine\n") != std::string::npos,
         "GET / has a body");
-  close(fds[1]);
+  lupine_socket_close(fds[1]);
 }
 
 void test_http1_head_root_has_no_body() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   const char request[] = "HEAD / HTTP/1.1\r\n\r\n";
@@ -140,17 +188,17 @@ void test_http1_head_root_has_no_body() {
         "client writes request");
   check(lupine_connection_dispatch(fds[0], &kMetadata) == 1,
         "HEAD / is served here");
-  close(fds[0]);
+  lupine_socket_close(fds[0]);
   std::string response = read_response(fds[1]);
   check(response.rfind("HTTP/1.1 200 OK\r\n", 0) == 0, "HEAD / returns 200");
   check(response.find("\r\n\r\n") == response.size() - 4, "HEAD / has no body");
-  close(fds[1]);
+  lupine_socket_close(fds[1]);
 }
 
 void test_http1_unknown_path_is_404() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   const char request[] = "GET /metrics HTTP/1.1\r\n\r\n";
@@ -158,17 +206,17 @@ void test_http1_unknown_path_is_404() {
         "client writes request");
   check(lupine_connection_dispatch(fds[0], &kMetadata) == 1,
         "unknown path is served here");
-  close(fds[0]);
+  lupine_socket_close(fds[0]);
   std::string response = read_response(fds[1]);
   check(response.rfind("HTTP/1.1 404 Not Found\r\n", 0) == 0,
         "unknown path returns 404");
-  close(fds[1]);
+  lupine_socket_close(fds[1]);
 }
 
 void test_http1_metrics_handler() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
   const char request[] = "GET /metrics?source=test HTTP/1.1\r\n\r\n";
@@ -176,7 +224,7 @@ void test_http1_metrics_handler() {
         "client writes request");
   check(lupine_connection_dispatch(fds[0], &kMetadata, test_metrics) == 1,
         "metrics request is served here");
-  close(fds[0]);
+  lupine_socket_close(fds[0]);
   std::string response = read_response(fds[1]);
   check(response.rfind("HTTP/1.1 200 OK\r\n", 0) == 0,
         "GET /metrics returns 200");
@@ -186,19 +234,19 @@ void test_http1_metrics_handler() {
       "GET /metrics has Prometheus content type");
   check(response.find("\r\n\r\ntest_metric 1\n") != std::string::npos,
         "GET /metrics has metrics body");
-  close(fds[1]);
+  lupine_socket_close(fds[1]);
 }
 
 void test_closed_peer_fails_dispatch() {
-  int fds[2];
+  lupine_socket_t fds[2];
   if (!make_pair(fds)) {
-    check(false, "socketpair");
+    check(false, "connected socket pair");
     return;
   }
-  close(fds[1]);
+  lupine_socket_close(fds[1]);
   check(lupine_connection_dispatch(fds[0], &kMetadata) == -1,
         "closed peer fails dispatch");
-  close(fds[0]);
+  lupine_socket_close(fds[0]);
 }
 
 } // namespace
@@ -207,6 +255,7 @@ int main() {
   test_preface_check();
   test_preface_reaches_rpc_with_nothing_consumed();
   test_split_preface_still_dispatches_to_rpc();
+  test_truncated_preface_close_fails_promptly();
   test_http1_get_root();
   test_http1_head_root_has_no_body();
   test_http1_unknown_path_is_404();

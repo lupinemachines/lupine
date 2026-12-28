@@ -186,7 +186,7 @@ struct h2_transport {
   bool write_failed = false;
   int response_waiters = 0;
   bool transport_failed = false;
-  bool read_stop = false;
+  std::atomic<bool> read_stop{false};
   bool checkpoint_pending = false;
   std::atomic<bool> requests_paused{false};
   // OpenSSL does not allow concurrent calls on one SSL object, and the reader
@@ -718,7 +718,6 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
   if (transport->server && frame->hd.type == NGHTTP2_HEADERS &&
       frame->headers.cat == NGHTTP2_HCAT_REQUEST) {
     h2_stream &stream = h2_get_stream(transport, frame->hd.stream_id);
-    transport->request_received = true;
     bool probe = (frame->hd.flags & NGHTTP2_FLAG_END_STREAM) != 0;
     int status = 200;
     bool has_va_base = !stream.requested_va_base.empty();
@@ -737,8 +736,11 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     }
     bool dispatch =
         status == 200 && !probe && transport->dispatch_stream_id < 0;
-    transport->request_handled = probe || (status != 200 && status != 409);
-    transport->request_status = status;
+    if (transport->dispatch_stream_id < 0) {
+      transport->request_received = true;
+      transport->request_handled = probe || (status != 200 && status != 409);
+      transport->request_status = status;
+    }
     if (dispatch) {
       transport->dispatch_stream_id = frame->hd.stream_id;
     } else if (status == 200 && !probe) {
@@ -1414,9 +1416,12 @@ void *h2_read_main(void *arg) {
   auto *transport = static_cast<h2_transport *>(arg);
   unsigned char buffer[64 * 1024];
   for (;;) {
+    if (transport->read_stop.load(std::memory_order_acquire)) {
+      return nullptr;
+    }
     ssize_t received = h2_read_socket(transport, buffer, sizeof(buffer));
     pthread_mutex_lock(&transport->session_mutex);
-    if (transport->read_stop) {
+    if (transport->read_stop.load(std::memory_order_acquire)) {
       pthread_mutex_unlock(&transport->session_mutex);
       return nullptr;
     }
@@ -2329,7 +2334,7 @@ static void h2_shutdown(conn_t *conn, bool abandon) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
   transport->tls_read_stop.store(true, std::memory_order_release);
   pthread_mutex_lock(&transport->session_mutex);
-  transport->read_stop = true;
+  transport->read_stop.store(true, std::memory_order_release);
   transport->writer_paused = false;
   pthread_cond_broadcast(&transport->writer_ready);
   transport->response_waiters = -1;
@@ -2365,16 +2370,25 @@ void rpc_http2_destroy(conn_t *conn) {
     h2_stop_write_thread(transport);
   }
 #ifdef _WIN32
-  // SD_RECEIVE rejects future receives but leaves an already pending recv
-  // blocked. Cancel it before joining the reader and before the socket can be
-  // closed or reused. Drain and stop the writer first because this
-  // cancellation also covers pending sends.
-  (void)CancelIoEx(reinterpret_cast<HANDLE>(transport->netfd), nullptr);
-#endif
+  if (transport->read_thread != 0) {
+    // SD_RECEIVE rejects future receives, but a recv that was already starting
+    // can stay blocked or post its IRP after a single CancelIoEx. Repeat
+    // cancellation until the reader exits, before the socket is closed.
+    for (;;) {
+      (void)CancelIoEx(reinterpret_cast<HANDLE>(transport->netfd), nullptr);
+      if (WaitForSingleObject(transport->read_thread, 10) == WAIT_OBJECT_0) {
+        break;
+      }
+    }
+    CloseHandle(transport->read_thread);
+    transport->read_thread = 0;
+  }
+#else
   if (transport->read_thread != 0) {
     pthread_join(transport->read_thread, nullptr);
     transport->read_thread = 0;
   }
+#endif
   h2_own_tls_socket(transport, false);
   if (transport->session != nullptr) {
     nghttp2_session_del(transport->session);
