@@ -15,6 +15,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <new>
@@ -2540,6 +2541,11 @@ int handle_cuGraphDestroy(conn_t *conn) {
   return 0;
 }
 
+#if defined(_WIN32)
+static int lupine_windows_read_managed_flush(conn_t *conn, void *pointer,
+                                             size_t size);
+#endif
+
 // Unanswered: the bytes land before the ticket is released, so later
 // requests from every lane see them.
 int handle_lupineManagedHostFlush(conn_t *conn) {
@@ -2552,12 +2558,26 @@ int handle_lupineManagedHostFlush(conn_t *conn) {
   for (uint32_t i = 0; i < count; ++i) {
     void *server_host_ptr = nullptr;
     size_t bytes = 0;
+    if (rpc_read(conn, &server_host_ptr, sizeof(server_host_ptr)) < 0 ||
+        rpc_read(conn, &bytes, sizeof(bytes)) < 0) {
+      return -1;
+    }
+#if defined(_WIN32)
+    // A Windows arena holds device memory, so these bytes cannot be written
+    // straight into it the way a CPU-accessible mapping takes them.
+    int managed_flush =
+        lupine_windows_read_managed_flush(conn, server_host_ptr, bytes);
+    if (managed_flush < 0) {
+      return -1;
+    }
+    if (managed_flush > 0) {
+      continue;
+    }
+#endif
     // Host mappings and native identity-VA managed allocations are both CPU
     // accessible. Reading directly avoids a context-dependent pinned
     // allocation in the flush handler.
-    if (rpc_read(conn, &server_host_ptr, sizeof(server_host_ptr)) < 0 ||
-        rpc_read(conn, &bytes, sizeof(bytes)) < 0 ||
-        rpc_read(conn, server_host_ptr, bytes) < 0) {
+    if (rpc_read(conn, server_host_ptr, bytes) < 0) {
       return -1;
     }
   }
@@ -2735,6 +2755,382 @@ bool lupine_record_server_allocation(
   return lupine_server_state.allocations.emplace(address, allocation).second;
 }
 
+#if defined(_WIN32)
+// WDDM cannot be steered the way the Linux allocator is: there is no symbol to
+// interpose, and the managed CPU address is assigned in kernel mode. Instead
+// the arena is a CUDA VA reservation and each allocation is physical memory
+// mapped into it, which puts the pointer at an address we chose. Nothing native
+// is lost: WDDM reports concurrentManagedAccess=0 and no pageable access, so
+// migration, advice, and prefetch were never available here.
+//
+// Fixed-address hints are honored only in a low band [64 GiB, 512 GiB); above
+// roughly 1 TiB the driver fails, and higher still cuMemAddressReserve does not
+// return at all, so the window [128 GiB, 384 GiB) (8 x 32 GiB) is stated rather
+// than discovered, and out-of-window requests are rejected before calling CUDA.
+static constexpr uintptr_t LUPINE_WIN_VA_BASE = UINT64_C(0x2000000000);
+static constexpr size_t LUPINE_WIN_VA_SIZE = UINT64_C(0x4000000000);
+
+bool lupine_windows_va_window(lupine_va_window *window) {
+  *window = {LUPINE_WIN_VA_BASE, LUPINE_WIN_VA_SIZE};
+  return true;
+}
+
+// The arena is claimed during the HTTP/2 handshake, before any RPC has run, so
+// the server has not touched CUDA yet. Bring up a primary context here rather
+// than reordering server startup around a platform-specific need, and reuse it
+// across connection threads without leaking primary-context reference counts.
+bool lupine_windows_ensure_context() {
+  static std::mutex init_mutex;
+  static std::atomic<bool> cu_inited{false};
+  static CUcontext bootstrap_context = nullptr;
+
+  CUcontext current = nullptr;
+  if (cu_inited.load(std::memory_order_acquire) &&
+      cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != nullptr) {
+    return true;
+  }
+
+  std::lock_guard<std::mutex> lock(init_mutex);
+  if (!cu_inited.load(std::memory_order_relaxed)) {
+    if (cuInit(0) != CUDA_SUCCESS) {
+      return false;
+    }
+    cu_inited.store(true, std::memory_order_release);
+  }
+  if (cuCtxGetCurrent(&current) == CUDA_SUCCESS && current != nullptr) {
+    return true;
+  }
+  if (bootstrap_context != nullptr &&
+      cuCtxSetCurrent(bootstrap_context) == CUDA_SUCCESS) {
+    return true;
+  }
+  CUdevice device = 0;
+  CUcontext context = nullptr;
+  if (cuDeviceGet(&device, 0) != CUDA_SUCCESS ||
+      cuDevicePrimaryCtxRetain(&context, device) != CUDA_SUCCESS ||
+      cuCtxSetCurrent(context) != CUDA_SUCCESS) {
+    return false;
+  }
+  bootstrap_context = context;
+  return true;
+}
+
+int lupine_windows_va_reserve(conn_t *conn, uintptr_t base, size_t size) {
+  (void)conn;
+  // Never pass an out-of-window hint to WDDM: fixed hints >= 2 TiB can wedge
+  // cuMemAddressReserve. Rejecting here immediately lets a Linux client learn
+  // our advertised window on its initial optimistic handshake and retry.
+  if (size == 0 || size > LUPINE_WIN_VA_SIZE || base < LUPINE_WIN_VA_BASE ||
+      base - LUPINE_WIN_VA_BASE > LUPINE_WIN_VA_SIZE - size) {
+    return -1;
+  }
+  if (!lupine_windows_ensure_context()) {
+    return -1;
+  }
+  CUdeviceptr reserved = 0;
+  if (cuMemAddressReserve(&reserved, size, 0, base, 0) != CUDA_SUCCESS) {
+    return -1;
+  }
+  // The address is a hint. A driver that placed the range elsewhere has not
+  // given us identity, so hand it back and let the peer try another slot.
+  if (reserved != base) {
+    (void)cuMemAddressFree(reserved, size);
+    return -1;
+  }
+  return 0;
+}
+
+void lupine_windows_va_release(conn_t *conn) {
+  if (conn == nullptr || conn->va_size == 0) {
+    return;
+  }
+  (void)cuMemAddressFree(static_cast<CUdeviceptr>(conn->va_base),
+                         conn->va_size);
+}
+
+const rpc_va_provider lupine_windows_va_provider = {
+    lupine_windows_va_window,
+    lupine_windows_va_reserve,
+    lupine_windows_va_release,
+};
+
+// Installed at load time: the first connection's handshake already needs it,
+// which is earlier than any server entry point runs.
+[[maybe_unused]] const int lupine_windows_va_provider_installed =
+    rpc_set_va_provider(&lupine_windows_va_provider);
+
+size_t lupine_windows_vmm_granularity(CUdevice device) {
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+  size_t value = 0;
+  if (cuMemGetAllocationGranularity(&value, &prop,
+                                    CU_MEM_ALLOC_GRANULARITY_RECOMMENDED) !=
+          CUDA_SUCCESS ||
+      value == 0 || (value & (value - 1)) != 0) {
+    value = 2 * 1024 * 1024;
+  }
+  return value;
+}
+
+// Created before a managed range is exposed so flushing that range never has
+// to allocate CUDA resources while another stream is being captured.
+class lupine_windows_flush_resources {
+public:
+  lupine_windows_flush_resources(CUcontext context, CUdevice device)
+      : context_(context), device_(device) {}
+
+  ~lupine_windows_flush_resources() {
+    if (context_ != nullptr && cuCtxPushCurrent_v2(context_) == CUDA_SUCCESS) {
+      if (stream_ != nullptr) {
+        (void)cuStreamDestroy_v2(stream_);
+      }
+      if (staging_ != nullptr) {
+        (void)cuMemFreeHost(staging_);
+      }
+      CUcontext popped = nullptr;
+      (void)cuCtxPopCurrent_v2(&popped);
+    }
+  }
+
+  CUdevice device() const { return device_; }
+
+  CUresult prepare() {
+    CUresult result = cuMemAllocHost(&staging_, staging_bytes);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    result = cuStreamCreate(&stream_, CU_STREAM_NON_BLOCKING);
+    if (result != CUDA_SUCCESS) {
+      (void)cuMemFreeHost(staging_);
+      staging_ = nullptr;
+    }
+    return result;
+  }
+
+  bool read_and_copy(conn_t *conn, CUdeviceptr destination, size_t bytes) {
+    if (bytes == 0) {
+      return true;
+    }
+    // Managed flushes arrive on the dedicated RPC_SCOPE_HOST_WRITES lane,
+    // which has no current CUDA context of its own. Push the allocation's
+    // owning context for the copy and pop it on exit.
+    CUcontext current = nullptr;
+    if (cuCtxGetCurrent(&current) != CUDA_SUCCESS) {
+      return false;
+    }
+    bool pushed = false;
+    if (current != context_) {
+      if (cuCtxPushCurrent_v2(context_) != CUDA_SUCCESS) {
+        return false;
+      }
+      pushed = true;
+    }
+    struct ctx_pop_guard {
+      bool active;
+      ~ctx_pop_guard() {
+        if (active) {
+          CUcontext popped = nullptr;
+          (void)cuCtxPopCurrent_v2(&popped);
+        }
+      }
+    } pop_guard{pushed};
+
+    CUstreamCaptureMode capture_mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+    bool exchanged_capture =
+        cuThreadExchangeStreamCaptureMode(&capture_mode) == CUDA_SUCCESS;
+    struct capture_guard {
+      bool active;
+      CUstreamCaptureMode previous;
+      ~capture_guard() {
+        if (active) {
+          (void)cuThreadExchangeStreamCaptureMode(&previous);
+        }
+      }
+    } restore_capture{exchanged_capture, capture_mode};
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (size_t offset = 0; offset < bytes;) {
+      const size_t chunk = std::min(bytes - offset, staging_bytes);
+      if (rpc_read(conn, staging_, chunk) < 0 ||
+          cuMemcpyHtoDAsync_v2(destination + offset, staging_, chunk,
+                               stream_) != CUDA_SUCCESS ||
+          cuStreamSynchronize(stream_) != CUDA_SUCCESS) {
+        return false;
+      }
+      offset += chunk;
+    }
+    return true;
+  }
+
+private:
+  static constexpr size_t staging_bytes = LUPINE_RPC_TRANSFER_CHUNK_BYTES;
+
+  CUcontext context_ = nullptr;
+  CUdevice device_ = 0;
+  void *staging_ = nullptr;
+  CUstream stream_ = nullptr;
+  std::mutex mutex_;
+};
+
+// Physical memory mapped at an address the arena picked. Kept per allocation so
+// a free can unmap and release exactly what it created.
+struct lupine_windows_vmm_mapping {
+  CUmemGenericAllocationHandle handle = 0;
+  size_t mapped_size = 0;
+  size_t allocation_size = 0;
+  std::shared_ptr<lupine_windows_flush_resources> flush_resources;
+};
+std::mutex lupine_windows_vmm_mutex;
+std::map<uintptr_t, lupine_windows_vmm_mapping> lupine_windows_vmm;
+std::unordered_map<CUcontext, std::weak_ptr<lupine_windows_flush_resources>>
+    lupine_windows_flush_resources_by_context;
+
+void lupine_windows_forget_flush_resources(CUcontext context) {
+  std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+  lupine_windows_flush_resources_by_context.erase(context);
+}
+
+void lupine_windows_forget_device_flush_resources(CUdevice device) {
+  std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+  for (auto it = lupine_windows_flush_resources_by_context.begin();
+       it != lupine_windows_flush_resources_by_context.end();) {
+    auto resources = it->second.lock();
+    if (resources == nullptr || resources->device() == device) {
+      it = lupine_windows_flush_resources_by_context.erase(it);
+    } else {
+      ++it;
+    }
+  }
+}
+
+std::shared_ptr<lupine_windows_flush_resources>
+lupine_windows_prepare_flush_resources(CUcontext context, CUdevice device,
+                                       CUresult *result) {
+  std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+  auto existing = lupine_windows_flush_resources_by_context.find(context);
+  if (existing != lupine_windows_flush_resources_by_context.end()) {
+    auto resources = existing->second.lock();
+    if (resources != nullptr) {
+      *result = CUDA_SUCCESS;
+      return resources;
+    }
+    lupine_windows_flush_resources_by_context.erase(existing);
+  }
+
+  std::shared_ptr<lupine_windows_flush_resources> resources;
+  try {
+    resources =
+        std::make_shared<lupine_windows_flush_resources>(context, device);
+  } catch (const std::bad_alloc &) {
+    *result = CUDA_ERROR_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  *result = resources->prepare();
+  if (*result != CUDA_SUCCESS) {
+    return nullptr;
+  }
+  try {
+    lupine_windows_flush_resources_by_context.emplace(context, resources);
+  } catch (const std::bad_alloc &) {
+    *result = CUDA_ERROR_OUT_OF_MEMORY;
+    return nullptr;
+  }
+  return resources;
+}
+
+CUresult lupine_windows_managed_alloc(conn_t *conn, CUdeviceptr *pointer,
+                                      size_t bytes) {
+  if (bytes == 0) {
+    return CUDA_ERROR_INVALID_VALUE;
+  }
+  if (!lupine_windows_ensure_context()) {
+    return CUDA_ERROR_NOT_INITIALIZED;
+  }
+  CUdevice device = 0;
+  if (cuCtxGetDevice(&device) != CUDA_SUCCESS) {
+    device = 0;
+  }
+  CUcontext context = nullptr;
+  CUresult result = cuCtxGetCurrent(&context);
+  if (result != CUDA_SUCCESS || context == nullptr) {
+    return result == CUDA_SUCCESS ? CUDA_ERROR_INVALID_CONTEXT : result;
+  }
+  auto flush_resources =
+      lupine_windows_prepare_flush_resources(context, device, &result);
+  if (flush_resources == nullptr) {
+    return result;
+  }
+  size_t granularity = lupine_windows_vmm_granularity(device);
+  if (bytes > SIZE_MAX - (granularity - 1)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  size_t mapped = (bytes + granularity - 1) & ~(granularity - 1);
+  uintptr_t claimed = 0;
+  if (!lupine_va_claim(conn, mapped, granularity, &claimed)) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+
+  CUmemAllocationProp prop = {};
+  prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+  prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+  prop.location.id = device;
+  CUmemGenericAllocationHandle handle = 0;
+  result = cuMemCreate(&handle, mapped, &prop, 0);
+  if (result != CUDA_SUCCESS) {
+    return result;
+  }
+  result = cuMemMap(static_cast<CUdeviceptr>(claimed), mapped, 0, handle, 0);
+  if (result == CUDA_SUCCESS) {
+    CUmemAccessDesc access = {};
+    access.location = prop.location;
+    access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+    result =
+        cuMemSetAccess(static_cast<CUdeviceptr>(claimed), mapped, &access, 1);
+    if (result != CUDA_SUCCESS) {
+      (void)cuMemUnmap(static_cast<CUdeviceptr>(claimed), mapped);
+    }
+  }
+  if (result != CUDA_SUCCESS) {
+    (void)cuMemRelease(handle);
+    return result;
+  }
+  {
+    std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+    try {
+      lupine_windows_vmm.emplace(
+          claimed, lupine_windows_vmm_mapping{handle, mapped, bytes,
+                                              std::move(flush_resources)});
+    } catch (const std::bad_alloc &) {
+      (void)cuMemUnmap(static_cast<CUdeviceptr>(claimed), mapped);
+      (void)cuMemRelease(handle);
+      return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
+  *pointer = static_cast<CUdeviceptr>(claimed);
+  return CUDA_SUCCESS;
+}
+
+CUresult lupine_windows_managed_free(uintptr_t address) {
+  lupine_windows_vmm_mapping mapping = {};
+  {
+    std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+    auto it = lupine_windows_vmm.find(address);
+    if (it == lupine_windows_vmm.end()) {
+      return CUDA_ERROR_INVALID_VALUE;
+    }
+    mapping = std::move(it->second);
+    lupine_windows_vmm.erase(it);
+  }
+  CUresult unmap =
+      cuMemUnmap(static_cast<CUdeviceptr>(address), mapping.mapped_size);
+  CUresult release = cuMemRelease(mapping.handle);
+  return unmap != CUDA_SUCCESS ? unmap : release;
+}
+
+#endif
+
 CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
                                            CUdeviceptr *device_pointer,
                                            size_t bytes, unsigned int flags,
@@ -2822,12 +3218,39 @@ CUresult lupine_server_host_alloc(conn_t *conn, void **pointer,
     }
     return result;
   }
+#if defined(_WIN32)
+  // cuMemHostRegister always maps into the driver's pinned aperture on WDDM, so
+  // a caller-chosen host address can never be the device address. Reject
+  // fixed-address requests so cuMemHostRegister falls back cleanly, and let
+  // unhinted cuMemHostAlloc return memory that already satisfies identity.
+  if (*pointer != nullptr) {
+    return CUDA_ERROR_NOT_SUPPORTED;
+  }
+  {
+    CUresult result = cuMemHostAlloc(pointer, bytes, flags);
+    if (result != CUDA_SUCCESS) {
+      return result;
+    }
+    if ((flags & CU_MEMHOSTALLOC_DEVICEMAP) != 0) {
+      CUdeviceptr mapped = 0;
+      if (cuMemHostGetDevicePointer(&mapped, *pointer, 0) != CUDA_SUCCESS ||
+          mapped != reinterpret_cast<uintptr_t>(*pointer)) {
+        (void)cuMemFreeHost(*pointer);
+        *pointer = nullptr;
+        return CUDA_ERROR_NOT_SUPPORTED;
+      }
+      *device_pointer = mapped;
+    }
+    return CUDA_SUCCESS;
+  }
+#else
   unsigned int register_flags = CU_MEMHOSTREGISTER_DEVICEMAP;
   if ((flags & CU_MEMHOSTALLOC_PORTABLE) != 0) {
     register_flags |= CU_MEMHOSTREGISTER_PORTABLE;
   }
   return lupine_server_map_host_allocation(conn, pointer, device_pointer, bytes,
                                            flags, register_flags);
+#endif
 }
 
 CUresult lupine_server_managed_alloc(conn_t *conn, CUdeviceptr *pointer,
@@ -2835,7 +3258,20 @@ CUresult lupine_server_managed_alloc(conn_t *conn, CUdeviceptr *pointer,
   if (conn->va_size == 0) {
     return cuMemAllocManaged(pointer, bytes, flags);
   }
-#if !defined(__linux__)
+#if defined(_WIN32)
+  CUresult windows_result = lupine_windows_managed_alloc(conn, pointer, bytes);
+  if (windows_result != CUDA_SUCCESS) {
+    return windows_result;
+  }
+  if (!lupine_record_server_allocation(
+          *pointer,
+          {conn, bytes, flags, lupine_server_allocation_kind::managed})) {
+    (void)lupine_windows_managed_free(*pointer);
+    *pointer = 0;
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
+  return CUDA_SUCCESS;
+#elif !defined(__linux__)
   return CUDA_ERROR_NOT_SUPPORTED;
 #else
   CUresult result = lupine_in_va_arena(
@@ -2872,7 +3308,11 @@ lupine_free_server_allocation(uintptr_t address,
     }
 #endif
   } else {
+#if defined(_WIN32)
+    result = lupine_windows_managed_free(address);
+#else
     result = cuMemFree_v2(address);
+#endif
   }
   return result;
 }
@@ -2936,6 +3376,40 @@ mmap64(void *address, size_t size, int protection, int flags, int fd,
        off64_t offset) {
   static_assert(sizeof(off_t) == sizeof(off64_t));
   return mmap(address, size, protection, flags, fd, static_cast<off_t>(offset));
+}
+#endif
+
+#if defined(_WIN32)
+// Returns one when the payload was consumed for a Windows device-backed arena
+// range, zero for a CPU-accessible host mapping, and minus one on failure.
+static int lupine_windows_read_managed_flush(conn_t *conn, void *pointer,
+                                             size_t size) {
+  uintptr_t address = reinterpret_cast<uintptr_t>(pointer);
+  std::shared_ptr<lupine_windows_flush_resources> resources;
+  {
+    std::lock_guard<std::mutex> lock(lupine_windows_vmm_mutex);
+    auto it = lupine_windows_vmm.upper_bound(address);
+    if (it != lupine_windows_vmm.begin()) {
+      --it;
+      if (size <= it->second.allocation_size && address >= it->first &&
+          address - it->first <= it->second.allocation_size - size) {
+        resources = it->second.flush_resources;
+      }
+    }
+  }
+  if (resources == nullptr) {
+    return 0;
+  }
+
+  // This stream and its pinned staging block were created with the managed
+  // allocation, before capture could observe the range. A nonblocking stream
+  // has no legacy-stream dependency, and synchronizing only this private
+  // stream cannot wait for the captured stream or its eventual EndCapture.
+  if (!resources->read_and_copy(conn, static_cast<CUdeviceptr>(address),
+                                size)) {
+    return -1;
+  }
+  return 1;
 }
 #endif
 
@@ -3230,6 +3704,17 @@ static int handle_cuDevicePrimaryCtxTeardown(conn_t *conn, bool reset) {
   lupine_server_prepare_primary_context(conn, device);
   CUresult result = reset ? cuDevicePrimaryCtxReset_v2(device)
                           : cuDevicePrimaryCtxRelease_v2(device);
+#if defined(_WIN32)
+  {
+    unsigned int flags = 0;
+    int active = 0;
+    if (reset || result != CUDA_SUCCESS ||
+        cuDevicePrimaryCtxGetState(device, &flags, &active) != CUDA_SUCCESS ||
+        active == 0) {
+      lupine_windows_forget_device_flush_resources(device);
+    }
+  }
+#endif
   lupine_server_finish_primary_context(conn, device, reset, result);
   lupine_server_end_lifecycle_transaction(conn);
   return lupine_write_lifecycle_response(conn, request_id, result);
@@ -3275,10 +3760,14 @@ static int handle_cuCtxTeardown(conn_t *conn, bool detach) {
   lupine_server_prepare_context_destroy(conn, context);
   CUresult result = detach ? cuCtxDetach(context) : cuCtxDestroy_v2(context);
   unsigned int version = 0;
-  lupine_server_finish_context_teardown(
-      conn, context,
-      !detach || result != CUDA_SUCCESS ||
-          cuCtxGetApiVersion(context, &version) != CUDA_SUCCESS);
+  bool forget_context = !detach || result != CUDA_SUCCESS ||
+                        cuCtxGetApiVersion(context, &version) != CUDA_SUCCESS;
+#if defined(_WIN32)
+  if (forget_context) {
+    lupine_windows_forget_flush_resources(context);
+  }
+#endif
+  lupine_server_finish_context_teardown(conn, context, forget_context);
   lupine_server_end_lifecycle_transaction(conn);
   return lupine_write_lifecycle_response(conn, request_id, result);
 }

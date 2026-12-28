@@ -1253,6 +1253,175 @@ void test_va_window_and_aliases_are_disjoint() {
           "writable aliases overlap the arena window");
 }
 
+// A backend that must reserve arenas through its own driver replaces both the
+// stated window and the reservation itself, so the core has to defer to it
+// rather than to its own fixed mapping. Installation is one-shot.
+constexpr uintptr_t kMockWinVaBase = UINT64_C(0x2000000000);
+constexpr size_t kMockWinVaSize = UINT64_C(0x4000000000);
+constexpr size_t kMockWinArenaSize = kMockWinVaSize / LUPINE_VA_ARENA_COUNT;
+
+lupine_va_window provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+bool provider_window_called = false;
+bool provider_allow_reserve = false;
+uintptr_t provider_colliding_base = 0;
+std::vector<std::pair<uintptr_t, size_t>> provider_reserve_attempts;
+std::vector<std::pair<uintptr_t, size_t>> provider_releases;
+
+bool provider_window(lupine_va_window *window) {
+  provider_window_called = true;
+  *window = provider_window_value;
+  return provider_window_value.size != 0;
+}
+
+int provider_reserve(conn_t *, uintptr_t base, size_t size) {
+  provider_reserve_attempts.emplace_back(base, size);
+  if (!provider_allow_reserve || size == 0 ||
+      size > provider_window_value.size || base < provider_window_value.base ||
+      base - provider_window_value.base > provider_window_value.size - size ||
+      base == provider_colliding_base) {
+    return -1;
+  }
+  return 0;
+}
+
+void provider_release(conn_t *conn) {
+  require(conn != nullptr && conn->va_provider_owned,
+          "a non-provider arena was released through the provider");
+  provider_releases.emplace_back(conn->va_base, conn->va_size);
+}
+
+// Installing a provider is process-wide and one-shot, so these run last.
+void test_va_provider_supplies_window() {
+  const lupine_va_window builtin = lupine_va_local_window();
+  static const rpc_va_provider provider = {provider_window, provider_reserve,
+                                           provider_release};
+  require(rpc_set_va_provider(nullptr) == -1, "null provider was not rejected");
+  require(rpc_set_va_provider(&provider) == 0, "provider install failed");
+  require(rpc_set_va_provider(&provider) == -1,
+          "provider install was not one-shot");
+
+  provider_window_called = false;
+  provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+  const lupine_va_window stated = lupine_va_local_window();
+  require(provider_window_called, "core did not consult the provider");
+  require(stated.base == provider_window_value.base &&
+              stated.size == provider_window_value.size,
+          "core did not adopt the provider's window");
+  require(stated.base != builtin.base || stated.size != builtin.size,
+          "provider window was indistinguishable from the built-in one");
+  require(LUPINE_VA_WRITE_BASE >= stated.base + stated.size ||
+              LUPINE_VA_WRITE_BASE + stated.size <= stated.base,
+          "provider window overlaps the client writable alias region");
+
+  // A provider that states no window must not leak the built-in range, or the
+  // core would advertise arenas the backend cannot hand out.
+  provider_window_value = {};
+  require(lupine_va_local_window().size == 0,
+          "an empty provider window leaked a non-empty local window");
+}
+
+// Simulates a Linux client negotiating with a Windows WDDM server: initial
+// out-of-window slot -> 409 carrying the Windows window -> slot 0 collision ->
+// 409 -> slot 1 accepted on the same HTTP/2 connection -> aligned claims ->
+// provider release on connection teardown.
+void test_va_provider_negotiation_collision_claim_and_release() {
+  provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+  provider_allow_reserve = true;
+  provider_colliding_base = kMockWinVaBase;
+  provider_reserve_attempts.clear();
+  provider_releases.clear();
+
+  {
+    h2_pair pair;
+    init_pair_sockets(&pair);
+
+    // Attempt 1: optimistic Linux high-window slot outside the WDDM window.
+    pair.client.va_base = LUPINE_VA_FIRST_BASE;
+    pair.client.va_size = LUPINE_VA_ARENA_SIZE;
+    lupine_socket_t socket = pair.client.connfd;
+
+    int server_result = -1;
+    std::thread server([&] {
+      server_result =
+          rpc_http2_server_init_with_metadata(&pair.server, nullptr);
+    });
+
+    require(rpc_http2_client_init(&pair.client) == LUPINE_RPC_HTTP2_VA_CONFLICT,
+            "server did not reject an out-of-window arena");
+    lupine_va_window peer = {};
+    require(rpc_http2_peer_va_window(&pair.client, &peer) &&
+                peer.base == kMockWinVaBase && peer.size == kMockWinVaSize,
+            "409 response did not advertise the provider window");
+
+    // Attempt 2: slot 0 inside the advertised window collides on the server.
+    const size_t arena = peer.size / LUPINE_VA_ARENA_COUNT;
+    require(arena == kMockWinArenaSize, "unexpected arena slot size");
+    pair.client.va_base = peer.base;
+    pair.client.va_size = arena;
+    pair.client.va_next = 0;
+    require(rpc_http2_client_retry_handshake(&pair.client) ==
+                LUPINE_RPC_HTTP2_VA_CONFLICT,
+            "server did not report collision on slot 0");
+
+    // Attempt 3: slot 1 inside the advertised window succeeds on the same H2.
+    pair.client.va_base = peer.base + arena;
+    pair.client.va_size = arena;
+    pair.client.va_next = 0;
+    require(rpc_http2_client_retry_handshake(&pair.client) == 0,
+            "server did not accept slot 1 after collision retry");
+    server.join();
+
+    require(server_result == 0, "server handshake did not succeed");
+    require(pair.client.connfd == socket,
+            "window adoption and collision retry replaced the connection");
+    require(provider_reserve_attempts.size() == 3,
+            "unexpected number of provider reserve attempts");
+    require(pair.server.va_base == kMockWinVaBase + arena &&
+                pair.server.va_size == arena &&
+                pair.server.va_next == kMockWinVaBase + arena &&
+                pair.server.va_provider_owned,
+            "server arena state did not match the accepted slot");
+
+    // Reject duplicate reservation and zero-sized reservation.
+    require(lupine_va_reserve_server(&pair.server, kMockWinVaBase + 2 * arena,
+                                     arena) == -1,
+            "duplicate server reservation was accepted");
+    conn_t empty = {};
+    require(lupine_va_reserve_server(&empty, kMockWinVaBase + 2 * arena, 0) ==
+                -1,
+            "zero-sized server reservation was accepted");
+
+    // Verify 2 MiB VMM-granularity claims inside the provider-owned arena.
+    constexpr size_t kVmmGranularity = 2 * 1024 * 1024;
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    require(lupine_va_claim(&pair.server, kVmmGranularity, kVmmGranularity,
+                            &first) &&
+                first == pair.server.va_base,
+            "first claim in provider arena did not land at va_base");
+    require(lupine_va_claim(&pair.server, kVmmGranularity, kVmmGranularity,
+                            &second) &&
+                second == first + kVmmGranularity,
+            "second claim in provider arena did not advance by granularity");
+    require(!lupine_va_claim(&pair.server, arena, kVmmGranularity, &second),
+            "oversized claim in provider arena was accepted");
+
+    // Clear the synthetic client-side fields so pair teardown does not unmap
+    // unreserved addresses; leave pair.server intact to verify rpc_conn_destroy
+    // releases through the provider.
+    pair.client.va_base = 0;
+    pair.client.va_size = 0;
+    pair.client.va_next = 0;
+  }
+
+  require(provider_releases.size() == 1 &&
+              provider_releases[0].first ==
+                  kMockWinVaBase + kMockWinArenaSize &&
+              provider_releases[0].second == kMockWinArenaSize,
+          "connection destroy did not release the provider arena exactly once");
+  provider_allow_reserve = false;
+}
+
 void test_fragmented_cursors() {
   h2_pair pair;
   init_pair(&pair);
@@ -3230,6 +3399,8 @@ int main() {
   RUN_CASE(test_read_larger_than_int_max());
 #endif
   RUN_CASE(test_reset_wakes_flow_controlled_writer());
+  RUN_CASE(test_va_provider_supplies_window());
+  RUN_CASE(test_va_provider_negotiation_collision_claim_and_release());
   std::cout << "h2_test: PASS" << std::endl;
   return 0;
 }
