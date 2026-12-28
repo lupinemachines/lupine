@@ -4,6 +4,8 @@ ARG CUDA_IMAGE_FLAVOR=devel
 ARG ROCM_VERSION=7.2.4
 ARG ROCM_SDK_IMAGE=rocm/dev-ubuntu-24.04:7.2.4@sha256:bdc8e61026cbb844ede93d44d2c50055f51ebb2041906b60182bf3bee3139054
 ARG ROCM_SDK_PLATFORM=linux/amd64
+ARG MANYLINUX_AMD64_IMAGE=quay.io/pypa/manylinux_2_28_x86_64@sha256:531d7aa844bbb0c131d4ab011d3db741c4abc8d498cd5ccc86121046f62303b4
+ARG MANYLINUX_ARM64_IMAGE=quay.io/pypa/manylinux_2_28_aarch64@sha256:bbb43f784ce78a454a9e3351b862a12e7ad5c30972e8aeba092da678918bbba9
 
 FROM nvidia/cuda:${CUDA_VERSION}-${CUDA_IMAGE_FLAVOR}-ubuntu${UBUNTU_VERSION} AS cuda-sdk
 
@@ -101,7 +103,36 @@ RUN cmake -S /opt/lupine -B /opt/lupine/build \
       -DLUPINE_NVSHMEM_INCLUDE_DIR=/opt/nvshmem/include \
       -DLUPINE_PRECOMPILED_OPS=/opt/lupine-precompiled-ops
 
-FROM builder AS client-build
+# Build the client shims against manylinux_2_28 (glibc 2.28, statically linked
+# C++, OpenSSL, and nghttp2) so /opt/lupine/lib can be injected into arbitrary
+# older and newer Linux containers without host library conflicts.
+FROM --platform=linux/amd64 ${MANYLINUX_AMD64_IMAGE} AS manylinux-amd64
+FROM --platform=linux/arm64 ${MANYLINUX_ARM64_IMAGE} AS manylinux-arm64
+
+FROM manylinux-${TARGETARCH} AS client-build
+
+ARG CMAKE_BUILD_TYPE=Release
+ARG CUDA_VERSION
+
+RUN dnf -q install -y perl-core \
+    && dnf clean all \
+    && rm -rf /var/cache/dnf
+
+COPY --from=cuda-sdk /usr/local/cuda/include/ /usr/local/cuda/include/
+COPY --from=nccl-headers /opt/nccl/include/ /usr/local/cuda/include/
+COPY --from=nvshmem-headers /opt/nvshmem/include/ /opt/nvshmem/include/
+COPY --from=rocm-sdk /opt/rocm/include/ /opt/rocm/include/
+
+ENV CUDA_HOME=/usr/local/cuda
+
+WORKDIR /opt/lupine
+
+COPY . /opt/lupine
+
+RUN cmake -S /opt/lupine -B /opt/lupine/build \
+      -DCMAKE_BUILD_TYPE="${CMAKE_BUILD_TYPE}" \
+      -DLUPINE_BUILD_SERVER=OFF \
+      -DLUPINE_NVSHMEM_INCLUDE_DIR=/opt/nvshmem/include
 
 # nvSHMEM is header-gated, so its target exists only where the CUDA major
 # carries the package.
@@ -175,9 +206,9 @@ COPY --from=client-build /opt/lupine/build/libnvshmem_hos[t].so* /opt/lupine/lib
 COPY --from=client-build /opt/lupine/build/libnvidia-ml.so.1 /opt/lupine/lib/libnvidia-ml.so.1
 COPY --from=client-build /opt/lupine/build/libamdhip64.so* /opt/lupine/lib/
 
-RUN ln -sf /opt/lupine/lib/libcuda.so.1 /opt/lupine/lib/libcuda.so \
-    && ln -sf /opt/lupine/lib/libnvidia-ml.so.1 /opt/lupine/lib/libnvidia-ml.so \
-    && ln -sf /opt/lupine/lib/libamdhip64.so.1 /opt/lupine/lib/libamdhip64.so
+RUN ln -sf libcuda.so.1 /opt/lupine/lib/libcuda.so \
+    && ln -sf libnvidia-ml.so.1 /opt/lupine/lib/libnvidia-ml.so \
+    && ln -sf libamdhip64.so.1 /opt/lupine/lib/libamdhip64.so
 
 ENV LUPINE_LIBCUDA=/opt/lupine/lib/libcuda.so.1
 ENV LUPINE_LIB=/opt/lupine/lib/libcuda.so.1

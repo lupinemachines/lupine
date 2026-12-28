@@ -49,7 +49,10 @@ struct lupine_nvml_remote_device {
   std::string server_label;
 };
 
-std::vector<lupine_nvml_remote_device> devices;
+std::vector<lupine_nvml_remote_device> &devices() {
+  static auto *table = new std::vector<lupine_nvml_remote_device>();
+  return *table;
+}
 bool devices_ready = false;
 std::mutex devices_mutex;
 std::mutex lifecycle_mutex;
@@ -114,21 +117,22 @@ void close_connections() {
   lupine_client_transport_close();
   std::lock_guard<std::mutex> lock(devices_mutex);
   devices_ready = false;
-  devices.clear();
+  devices().clear();
 }
 
 lupine_nvml_remote_device *mapped_device(nvmlDevice_t device) {
-  if (device == nullptr || devices.empty()) {
+  auto &table = devices();
+  if (device == nullptr || table.empty()) {
     return nullptr;
   }
-  uintptr_t begin = reinterpret_cast<uintptr_t>(devices.data());
-  uintptr_t end = begin + devices.size() * sizeof(lupine_nvml_remote_device);
+  uintptr_t begin = reinterpret_cast<uintptr_t>(table.data());
+  uintptr_t end = begin + table.size() * sizeof(lupine_nvml_remote_device);
   uintptr_t value = reinterpret_cast<uintptr_t>(device);
   if (value < begin || value >= end ||
       (value - begin) % sizeof(lupine_nvml_remote_device) != 0) {
     return nullptr;
   }
-  return &devices[(value - begin) / sizeof(lupine_nvml_remote_device)];
+  return &table[(value - begin) / sizeof(lupine_nvml_remote_device)];
 }
 
 nvmlReturn_t ensure_devices() {
@@ -140,26 +144,27 @@ nvmlReturn_t ensure_devices() {
     return NVML_SUCCESS;
   }
 
-  devices.clear();
+  auto &table = devices();
+  table.clear();
   unsigned int connection_count = lupine_client_transport_size();
   for (unsigned int i = 0; i < connection_count; ++i) {
     conn_t *conn = lupine_client_transport_connection(i);
     unsigned int count = 0;
     nvmlReturn_t result = lupine_rpc_nvmlDeviceGetCount_v2(conn, &count);
     if (result != NVML_SUCCESS) {
-      devices.clear();
+      table.clear();
       return result;
     }
     for (unsigned int ordinal = 0; ordinal < count; ++ordinal) {
       nvmlDevice_t remote = nullptr;
       result = lupine_rpc_nvmlDeviceGetHandleByIndex_v2(conn, ordinal, &remote);
       if (result != NVML_SUCCESS) {
-        devices.clear();
+        table.clear();
         return result;
       }
       const lupine_client_endpoint *endpoint =
           lupine_client_transport_endpoint(i);
-      devices.push_back(lupine_nvml_remote_device{
+      table.push_back(lupine_nvml_remote_device{
           i, ordinal, remote, endpoint == nullptr ? "" : endpoint->label});
     }
   }
@@ -180,6 +185,7 @@ nvmlReturn_t lookup_device_on_all_connections(nvmlDevice_t *device,
   }
 
   nvmlReturn_t first_error = NVML_ERROR_NOT_FOUND;
+  auto &table = devices();
   unsigned int connection_count = lupine_client_transport_size();
   for (unsigned int i = 0; i < connection_count; ++i) {
     nvmlDevice_t remote = nullptr;
@@ -192,11 +198,11 @@ nvmlReturn_t lookup_device_on_all_connections(nvmlDevice_t *device,
       continue;
     }
 
-    auto mapped = std::find_if(
-        devices.begin(), devices.end(), [&](const auto &candidate) {
+    auto mapped =
+        std::find_if(table.begin(), table.end(), [&](const auto &candidate) {
           return candidate.conn_index == i && candidate.remote_device == remote;
         });
-    if (mapped == devices.end()) {
+    if (mapped == table.end()) {
       // The server returned a handle that was not part of the device table
       // built from nvmlDeviceGetCount/GetHandleByIndex. Never expose that raw
       // process-local pointer to the caller.
@@ -216,7 +222,7 @@ conn_t *connection_for_device(nvmlDevice_t *device) {
   if (device == nullptr || ensure_devices() != NVML_SUCCESS) {
     return nullptr;
   }
-  if (devices.empty()) {
+  if (devices().empty()) {
     return nullptr;
   }
   auto *mapped = mapped_device(*device);
@@ -406,7 +412,7 @@ extern "C" nvmlReturn_t nvmlDeviceGetCount_v2(unsigned int *deviceCount) {
   if (deviceCount == nullptr) {
     return NVML_ERROR_INVALID_ARGUMENT;
   }
-  *deviceCount = static_cast<unsigned int>(devices.size());
+  *deviceCount = static_cast<unsigned int>(devices().size());
   return NVML_SUCCESS;
 }
 
@@ -423,10 +429,11 @@ extern "C" nvmlReturn_t nvmlDeviceGetHandleByIndex_v2(unsigned int index,
   if (device == nullptr) {
     return NVML_ERROR_INVALID_ARGUMENT;
   }
-  if (index >= devices.size()) {
+  auto &table = devices();
+  if (index >= table.size()) {
     return NVML_ERROR_INVALID_ARGUMENT;
   }
-  *device = reinterpret_cast<nvmlDevice_t>(&devices[index]);
+  *device = reinterpret_cast<nvmlDevice_t>(&table[index]);
   return NVML_SUCCESS;
 }
 
@@ -473,7 +480,8 @@ extern "C" nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device,
   if (result != NVML_SUCCESS) {
     return result;
   }
-  if (devices.empty() || index == nullptr) {
+  auto &table = devices();
+  if (table.empty() || index == nullptr) {
     return NVML_ERROR_INVALID_ARGUMENT;
   }
   // Deliberate divergence: the fan-out index is fabricated client-side, so it
@@ -482,7 +490,7 @@ extern "C" nvmlReturn_t nvmlDeviceGetIndex(nvmlDevice_t device,
   if (mapped == nullptr) {
     return NVML_ERROR_INVALID_ARGUMENT;
   }
-  *index = static_cast<unsigned int>(mapped - devices.data());
+  *index = static_cast<unsigned int>(mapped - table.data());
   return NVML_SUCCESS;
 }
 

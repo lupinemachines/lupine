@@ -30,7 +30,10 @@ struct lupine_hip_remote_device {
 };
 
 std::mutex devices_mutex;
-std::vector<lupine_hip_remote_device> devices;
+std::vector<lupine_hip_remote_device> &devices() {
+  static auto *table = new std::vector<lupine_hip_remote_device>();
+  return *table;
+}
 bool devices_ready = false;
 uint64_t devices_generation = 0;
 std::atomic<uint64_t> connection_generation{1};
@@ -119,7 +122,7 @@ hipError_t ensure_devices_locked() {
   if (connection_generation.load(std::memory_order_acquire) != generation) {
     return rpc_error();
   }
-  devices = std::move(discovered);
+  devices() = std::move(discovered);
   devices_generation = generation;
   devices_ready = true;
   return hipSuccess;
@@ -135,15 +138,16 @@ conn_t *connection_for_device(int *device) {
   }
 
   std::lock_guard<std::mutex> lock(devices_mutex);
-  if (ensure_devices_locked() != hipSuccess || devices.empty()) {
+  auto &table = devices();
+  if (ensure_devices_locked() != hipSuccess || table.empty()) {
     return nullptr;
   }
   int virtual_ordinal = *device;
   if (virtual_ordinal < 0 ||
-      virtual_ordinal >= static_cast<int>(devices.size())) {
+      virtual_ordinal >= static_cast<int>(table.size())) {
     return nullptr;
   }
-  lupine_hip_remote_device mapped = devices[virtual_ordinal];
+  lupine_hip_remote_device mapped = table[virtual_ordinal];
   *device = mapped.remote_ordinal;
   return lupine_client_transport_connection(mapped.conn_index);
 }
@@ -174,7 +178,7 @@ extern "C" hipError_t hipInit(unsigned int flags) {
   }
 
   devices_ready = false;
-  devices.clear();
+  devices().clear();
   return first_error;
 }
 
@@ -187,7 +191,7 @@ extern "C" hipError_t hipGetDeviceCount(int *count) {
   if (result != hipSuccess) {
     return result;
   }
-  *count = static_cast<int>(devices.size());
+  *count = static_cast<int>(devices().size());
   return hipSuccess;
 }
 
@@ -200,7 +204,7 @@ extern "C" hipError_t hipDeviceGet(int *device, int ordinal) {
   if (result != hipSuccess) {
     return result;
   }
-  if (ordinal < 0 || ordinal >= static_cast<int>(devices.size())) {
+  if (ordinal < 0 || ordinal >= static_cast<int>(devices().size())) {
     return hipErrorInvalidDevice;
   }
   *device = ordinal;

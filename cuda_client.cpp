@@ -368,7 +368,9 @@ enum class lupine_attribute_cache {
 // Cache successful remote encodings by every input, including the route.
 // Serialize insertion and eviction to keep the bound strict across threads.
 static std::mutex lupine_tensor_map_mutex;
-static std::unordered_map<std::string, CUtensorMap> lupine_tensor_maps;
+static std::unordered_map<std::string, CUtensorMap> &lupine_tensor_maps() {
+  return lupine_leaked<std::unordered_map<std::string, CUtensorMap>>([] {});
+}
 static constexpr size_t kLupineTensorMapCacheLimit = 4096;
 static uint64_t lupine_tensor_map_generation = 0;
 #endif
@@ -5113,7 +5115,7 @@ extern "C" void lupine_invalidate_function_caches() {
 #if CUDA_VERSION >= 12000
   {
     std::lock_guard<std::mutex> lock(lupine_tensor_map_mutex);
-    lupine_tensor_maps.clear();
+    lupine_tensor_maps().clear();
     ++lupine_tensor_map_generation;
   }
 #endif
@@ -5324,22 +5326,31 @@ struct lupine_deep_cache_slot {
   std::vector<unsigned char> bytes;
 };
 static std::mutex g_deep_cache_mutex;
-static std::unordered_map<CUgraphNode, std::vector<lupine_deep_cache_slot>>
-    g_deep_cache;
+static std::unordered_map<CUgraphNode, std::vector<lupine_deep_cache_slot>> &
+lupine_deep_cache() {
+  return lupine_leaked<
+      std::unordered_map<CUgraphNode, std::vector<lupine_deep_cache_slot>>>(
+      [] {});
+}
 // Release paths acquire the handle-association mutex and this mutex together;
 // no path acquires them separately in the opposite order.
 static std::mutex g_retained_string_mutex;
-static std::unordered_map<const void *, std::vector<char *>> g_retained_strings;
+static std::unordered_map<const void *, std::vector<char *>> &
+lupine_retained_strings() {
+  return lupine_leaked<std::unordered_map<const void *, std::vector<char *>>>(
+      [] {});
+}
 
 static void lupine_release_retained_strings_locked(const void *handle) {
-  auto retained = g_retained_strings.find(handle);
-  if (retained == g_retained_strings.end()) {
+  auto &retained_strings = lupine_retained_strings();
+  auto retained = retained_strings.find(handle);
+  if (retained == retained_strings.end()) {
     return;
   }
   for (char *string : retained->second) {
     free(string);
   }
-  g_retained_strings.erase(retained);
+  retained_strings.erase(retained);
 }
 
 extern "C" const char *lupine_retain_returned_string(const void *handle,
@@ -5360,7 +5371,7 @@ extern "C" const char *lupine_retain_returned_string(const void *handle,
 
   std::lock_guard<std::mutex> guard(g_retained_string_mutex);
   try {
-    g_retained_strings[handle].push_back(stored);
+    lupine_retained_strings()[handle].push_back(stored);
   } catch (const std::bad_alloc &) {
     free(stored);
     return nullptr;
@@ -5503,7 +5514,7 @@ extern "C" void lupine_release_library_retained_strings(CUlibrary library) {
 
 static void *lupine_deep_node_cache_get_locked(CUgraphNode node, size_t slot,
                                                size_t bytes) {
-  auto &slots = g_deep_cache[node];
+  auto &slots = lupine_deep_cache()[node];
   for (auto &entry : slots) {
     if (entry.slot == slot) {
       // Repeated queries must reuse storage, including queries into different
@@ -5532,13 +5543,13 @@ extern "C" void *lupine_deep_node_cache_get(CUgraphNode node, size_t slot,
 
 extern "C" void lupine_deep_node_cache_reset(CUgraphNode node) {
   std::lock_guard<std::mutex> guard(g_deep_cache_mutex);
-  g_deep_cache.erase(node);
+  lupine_deep_cache().erase(node);
 }
 
 std::vector<CUgraphNode> lupine_deep_cache_graph_nodes(CUgraph graph) {
   {
     std::lock_guard<std::mutex> guard(g_deep_cache_mutex);
-    if (g_deep_cache.empty())
+    if (lupine_deep_cache().empty())
       return {};
   }
   // Enumerate before destruction: this also covers allocation nodes created
@@ -7636,8 +7647,9 @@ bool lupine_tensor_map_cache_lookup(
   append(oobFill);
 
   std::lock_guard<std::mutex> lock(lupine_tensor_map_mutex);
-  auto cached = lupine_tensor_maps.find(*key);
-  if (cached != lupine_tensor_maps.end()) {
+  auto &maps = lupine_tensor_maps();
+  auto cached = maps.find(*key);
+  if (cached != maps.end()) {
     *tensorMap = cached->second;
     return true;
   }
@@ -7651,9 +7663,10 @@ void lupine_tensor_map_cache_insert(std::string key, uint64_t generation,
   // Do not repopulate a cache cleared while this RPC was in flight.
   if (generation != lupine_tensor_map_generation)
     return;
-  if (lupine_tensor_maps.size() >= kLupineTensorMapCacheLimit)
-    lupine_tensor_maps.clear();
-  lupine_tensor_maps.insert_or_assign(std::move(key), tensorMap);
+  auto &maps = lupine_tensor_maps();
+  if (maps.size() >= kLupineTensorMapCacheLimit)
+    maps.clear();
+  maps.insert_or_assign(std::move(key), tensorMap);
 }
 #endif
 

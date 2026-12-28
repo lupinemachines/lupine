@@ -74,10 +74,17 @@ jobs:
               test -e /opt/lupine/lib/libnvidia-ml.so.1
               test -e /opt/lupine/lib/libamdhip64.so.1
               test -x /usr/bin/nvidia-smi
+              ldconfig -p | grep -q "libnghttp2\.so\.14"
               test "${LD_LIBRARY_PATH%%:*}" = /opt/lupine/lib
               test ! -d /usr/local/cuda
               test ! -d /opt/rocm
             '
+            verify_dir="$(mktemp -d)"
+            container="$(docker create "$image")"
+            trap 'docker rm -f "$container" >/dev/null 2>&1 || true; rm -rf "$verify_dir"' EXIT
+            docker cp "$container:/opt/lupine/lib/." "$verify_dir/"
+            python3 test/verify_manylinux_client_libs.py "$verify_dir"
+            python3 test/test_preload_startup.py "$verify_dir/libcuda.so.1"
           else
             docker run --rm --entrypoint bash "$image" -lc '
               set -euo pipefail

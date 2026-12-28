@@ -46,12 +46,18 @@ struct staged_resource {
   std::vector<level_extent> levels;
 };
 
-std::unordered_map<CUgraphicsResource, std::unique_ptr<staged_resource>>
-    staged_resources;
+std::unordered_map<CUgraphicsResource, std::unique_ptr<staged_resource>> &
+staged_resources() {
+  static auto *resources =
+      new std::unordered_map<CUgraphicsResource,
+                             std::unique_ptr<staged_resource>>();
+  return *resources;
+}
 
 staged_resource *find_staged(CUgraphicsResource resource) {
-  auto it = staged_resources.find(resource);
-  return it != staged_resources.end() ? it->second.get() : nullptr;
+  auto &resources = staged_resources();
+  auto it = resources.find(resource);
+  return it != resources.end() ? it->second.get() : nullptr;
 }
 
 void release_storage(staged_resource &staged) {
@@ -400,19 +406,20 @@ CUresult Register(CUgraphicsResource *out, unsigned int name,
     return result;
   std::lock_guard<std::mutex> lock(staged_mutex);
   *out = reinterpret_cast<CUgraphicsResource>(r.get());
-  staged_resources.emplace(*out, std::move(r));
+  staged_resources().emplace(*out, std::move(r));
   return CUDA_SUCCESS;
 }
 
 CUresult UnregisterResource(CUgraphicsResource resource) {
   std::unique_lock<std::mutex> lock(staged_mutex);
-  auto it = staged_resources.find(resource);
-  if (it == staged_resources.end())
+  auto &resources = staged_resources();
+  auto it = resources.find(resource);
+  if (it == resources.end())
     return CUDA_ERROR_INVALID_HANDLE;
   if (it->second->mapped || it->second->transferring)
     return CUDA_ERROR_ALREADY_MAPPED;
   auto staged = std::move(it->second);
-  staged_resources.erase(it);
+  resources.erase(it);
   lock.unlock();
   release_storage(*staged);
   return CUDA_SUCCESS;

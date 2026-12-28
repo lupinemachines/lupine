@@ -579,6 +579,7 @@ if(NOT WIN32 AND LUPINE_BUILD_HIP)
         OUTPUT_NAME amdhip64
         VERSION 1
         SOVERSION 1)
+    lupine_manylinux_client(lupine_hip_client)
     # Retain Lupine's .so.1 name while satisfying binaries linked against the
     # installed ROCm SDK (for example, DT_NEEDED libamdhip64.so.7).
     file(STRINGS "${LUPINE_HIP_INCLUDE_DIR}/hip/hip_version.h"
@@ -920,6 +921,11 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             $<TARGET_FILE:lupine_cuda_client>)
         set_tests_properties(self_local_libcuda_test PROPERTIES
             TIMEOUT 10)
+        add_test(NAME preload_startup_test COMMAND python3
+            ${CMAKE_CURRENT_SOURCE_DIR}/test/test_preload_startup.py
+            $<TARGET_FILE:lupine_cuda_client>)
+        set_tests_properties(preload_startup_test PROPERTIES
+            TIMEOUT 30)
     endif()
 
     if(TARGET lupine_driver_server AND LUPINE_BUILD_CUDA)

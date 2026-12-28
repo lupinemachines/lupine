@@ -532,7 +532,6 @@ struct lupine_dirty_host_range {
 };
 
 struct lupine_dirty_host_range_queue {
-  std::mutex mutex;
   lupine_dirty_host_range ranges[LUPINE_MAX_MANAGED_HOST_DIRTY_RANGES];
   unsigned char ready[LUPINE_MAX_MANAGED_HOST_DIRTY_RANGES];
   uint32_t next = 0;
@@ -540,8 +539,36 @@ struct lupine_dirty_host_range_queue {
   volatile sig_atomic_t full_dirty_pending = 0;
 };
 
-static lupine_dirty_host_range_queue
+// Allocate each route's 1.5 MiB dirty-range queue lazily when dirty tracking
+// is enabled for that route, so preloading libcuda.so.1 into non-CUDA
+// processes neither runs a static initializer nor faults 25 MiB of .bss.
+static std::mutex
+    lupine_dirty_host_route_mutexes[LUPINE_MAX_MANAGED_HOST_FLUSH_ROUTES];
+static std::atomic<lupine_dirty_host_range_queue *>
     lupine_dirty_host_range_queues[LUPINE_MAX_MANAGED_HOST_FLUSH_ROUTES];
+static std::mutex lupine_dirty_host_range_queues_mutex;
+
+static lupine_dirty_host_range_queue *
+lupine_ensure_dirty_host_range_queue(int route_id) {
+  if (route_id < 0 ||
+      route_id >= static_cast<int>(LUPINE_MAX_MANAGED_HOST_FLUSH_ROUTES)) {
+    return nullptr;
+  }
+  auto &slot = lupine_dirty_host_range_queues[route_id];
+  auto *queue = slot.load(std::memory_order_acquire);
+  if (queue != nullptr) {
+    return queue;
+  }
+  std::lock_guard<std::mutex> lock(lupine_dirty_host_range_queues_mutex);
+  queue = slot.load(std::memory_order_relaxed);
+  if (queue == nullptr) {
+    queue = new (std::nothrow) lupine_dirty_host_range_queue{};
+    if (queue != nullptr) {
+      slot.store(queue, std::memory_order_release);
+    }
+  }
+  return queue;
+}
 // Dirty publications receive globally ordered tickets, and every RPC waits for
 // the latest one. A host write is ordered before another thread's CUDA call by
 // whatever synchronization the application uses between those threads, which
@@ -918,7 +945,12 @@ static void lupine_queue_dirty_host_range(lupine_host_allocation *allocation,
     return;
   }
 
-  auto &queue = lupine_dirty_host_range_queues[route_id];
+  auto *queue_ptr =
+      lupine_dirty_host_range_queues[route_id].load(std::memory_order_acquire);
+  if (queue_ptr == nullptr) {
+    return;
+  }
+  auto &queue = *queue_ptr;
   uint32_t slot = 0;
   __atomic_add_fetch(&allocation->pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
   if (lupine_reserve_dirty_host_range(queue, &slot)) {
@@ -1180,6 +1212,14 @@ lupine_enable_dirty_tracking_locked(void *host,
 
   allocation->tracking_enabled = true;
   allocation->host_base = base;
+
+  if (allocation->route_id >= 0 &&
+      allocation->route_id <
+          static_cast<int>(LUPINE_MAX_MANAGED_HOST_FLUSH_ROUTES) &&
+      lupine_ensure_dirty_host_range_queue(allocation->route_id) == nullptr) {
+    allocation->tracking_enabled = false;
+    return false;
+  }
 
   allocation->fresh_chunk_count =
       lupine_round_up(allocation->storage_size,
@@ -2151,55 +2191,62 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
     }
   }
 
-  auto &queue = lupine_dirty_host_range_queues[route_id];
-  std::lock_guard<std::mutex> route_lock(queue.mutex);
-
-  uint32_t reserved = __atomic_load_n(&queue.next, __ATOMIC_ACQUIRE);
-  uint32_t end = queue.start;
-  while (end < reserved) {
-    // A signal handler reserves its lock-free slot before publishing it. A
-    // later slot can therefore carry an epoch included in our completion
-    // watermark while this earlier producer is still filling its range. Do
-    // not advance the watermark past that hole.
-    while (__atomic_load_n(&queue.ready[end], __ATOMIC_ACQUIRE) == 0) {
-      sched_yield();
-    }
-    ++end;
-  }
-  bool has_full_dirty =
-      __atomic_load_n(&queue.full_dirty_pending, __ATOMIC_ACQUIRE) != 0;
+  std::lock_guard<std::mutex> route_lock(
+      lupine_dirty_host_route_mutexes[route_id]);
 
   std::vector<lupine_dirty_host_range> ranges;
-  ranges.reserve(end - queue.start);
-  for (uint32_t slot = queue.start; slot < end; ++slot) {
-    ranges.push_back(queue.ranges[slot]);
-    __atomic_store_n(&queue.ready[slot], 0, __ATOMIC_RELEASE);
-  }
-  queue.start = end;
-  uint32_t expected = end;
-  if (__atomic_compare_exchange_n(&queue.next, &expected, 0, false,
-                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-    queue.start = 0;
-  }
-
   std::vector<lupine_host_allocation *> stale_full_dirty_fetches;
-  if (has_full_dirty && __atomic_exchange_n(&queue.full_dirty_pending, 0,
-                                            __ATOMIC_ACQ_REL) != 0) {
-    std::lock_guard<std::mutex> allocation_lock(lupine_host_allocation_mutex());
-    for (auto &entry : lupine_mutable_host_allocations_locked()) {
-      auto &allocation = entry.second;
-      if (!allocation.tracking_enabled ||
-          allocation.route_id != static_cast<int>(route_id) ||
-          __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) != 0 ||
-          __atomic_exchange_n(&allocation.full_dirty, 0, __ATOMIC_ACQ_REL) ==
-              0) {
-        continue;
+  auto *queue_ptr =
+      lupine_dirty_host_range_queues[route_id].load(std::memory_order_acquire);
+  if (queue_ptr != nullptr) {
+    auto &queue = *queue_ptr;
+    uint32_t reserved = __atomic_load_n(&queue.next, __ATOMIC_ACQUIRE);
+    uint32_t end = queue.start;
+    while (end < reserved) {
+      // A signal handler reserves its lock-free slot before publishing it. A
+      // later slot can therefore carry an epoch included in our completion
+      // watermark while this earlier producer is still filling its range. Do
+      // not advance the watermark past that hole.
+      while (__atomic_load_n(&queue.ready[end], __ATOMIC_ACQUIRE) == 0) {
+        sched_yield();
       }
-      __atomic_add_fetch(&allocation.pending_dirty_ranges, 1, __ATOMIC_ACQ_REL);
-      ranges.push_back({&allocation, allocation.host_base,
-                        allocation.host_base + allocation.storage_size});
-      if (__atomic_load_n(&allocation.device_stale, __ATOMIC_ACQUIRE) != 0) {
-        stale_full_dirty_fetches.push_back(&allocation);
+      ++end;
+    }
+    bool has_full_dirty =
+        __atomic_load_n(&queue.full_dirty_pending, __ATOMIC_ACQUIRE) != 0;
+
+    ranges.reserve(end - queue.start);
+    for (uint32_t slot = queue.start; slot < end; ++slot) {
+      ranges.push_back(queue.ranges[slot]);
+      __atomic_store_n(&queue.ready[slot], 0, __ATOMIC_RELEASE);
+    }
+    queue.start = end;
+    uint32_t expected = end;
+    if (__atomic_compare_exchange_n(&queue.next, &expected, 0, false,
+                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+      queue.start = 0;
+    }
+
+    if (has_full_dirty && __atomic_exchange_n(&queue.full_dirty_pending, 0,
+                                              __ATOMIC_ACQ_REL) != 0) {
+      std::lock_guard<std::mutex> allocation_lock(
+          lupine_host_allocation_mutex());
+      for (auto &entry : lupine_mutable_host_allocations_locked()) {
+        auto &allocation = entry.second;
+        if (!allocation.tracking_enabled ||
+            allocation.route_id != static_cast<int>(route_id) ||
+            __atomic_load_n(&allocation.retiring, __ATOMIC_ACQUIRE) != 0 ||
+            __atomic_exchange_n(&allocation.full_dirty, 0, __ATOMIC_ACQ_REL) ==
+                0) {
+          continue;
+        }
+        __atomic_add_fetch(&allocation.pending_dirty_ranges, 1,
+                           __ATOMIC_ACQ_REL);
+        ranges.push_back({&allocation, allocation.host_base,
+                          allocation.host_base + allocation.storage_size});
+        if (__atomic_load_n(&allocation.device_stale, __ATOMIC_ACQUIRE) != 0) {
+          stale_full_dirty_fetches.push_back(&allocation);
+        }
       }
     }
   }
@@ -2269,7 +2316,9 @@ static CUresult lupine_flush_dirty_host_pages_to_route(size_t route_id) {
       if (restore && range.allocation->tracking_enabled &&
           __atomic_load_n(&range.allocation->retiring, __ATOMIC_ACQUIRE) == 0) {
         __atomic_store_n(&range.allocation->full_dirty, 1, __ATOMIC_RELEASE);
-        __atomic_store_n(&queue.full_dirty_pending, 1, __ATOMIC_RELEASE);
+        if (queue_ptr != nullptr) {
+          __atomic_store_n(&queue_ptr->full_dirty_pending, 1, __ATOMIC_RELEASE);
+        }
       }
       __atomic_sub_fetch(&range.allocation->pending_dirty_ranges, 1,
                          __ATOMIC_RELEASE);
