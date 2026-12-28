@@ -31,6 +31,8 @@ struct lupine_device_entry {
 struct lupine_owner_record {
   int route_id = -2;
   bool is_green_context = false;
+  bool has_green_ctx = false;
+  void *green_ctx = nullptr;
   CUcontext pointer_context = nullptr;
 };
 
@@ -417,6 +419,12 @@ static void lupine_note_owner_route(Handle handle, lupine_route route) {
   }
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
   auto &owner = lupine_owners<Handle>()[handle];
+  if constexpr (std::is_same_v<Handle, CUstream>) {
+    if (owner.route_id != route_id) {
+      owner.has_green_ctx = false;
+      owner.green_ctx = nullptr;
+    }
+  }
   owner.route_id = route_id;
   if constexpr (std::is_same_v<Handle, CUdeviceptr>) {
     owner.pointer_context = lupine_current_context_hint();
@@ -499,7 +507,16 @@ extern "C" void lupine_forget_deviceptr_owner(CUdeviceptr ptr) {
 
 extern "C" void lupine_forget_context_owner(CUcontext ctx) {
   std::lock_guard<std::mutex> lock(lupine_routing_mutex());
-  lupine_owners<CUcontext>().erase(ctx);
+  auto &owners = lupine_owners<CUcontext>();
+  owners.erase(ctx);
+  void *green_ctx = reinterpret_cast<void *>(ctx);
+  for (auto it = owners.begin(); it != owners.end();) {
+    if (it->second.has_green_ctx && it->second.green_ctx == green_ctx) {
+      it = owners.erase(it);
+    } else {
+      ++it;
+    }
+  }
 }
 
 extern "C" void lupine_mark_context_green(CUcontext ctx) {
@@ -510,6 +527,17 @@ extern "C" void lupine_mark_context_green(CUcontext ctx) {
   lupine_owners<CUcontext>()[ctx].is_green_context = true;
 }
 
+extern "C" void lupine_mark_context_green_ctx(CUcontext ctx, void *green_ctx) {
+  if (ctx == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &owner = lupine_owners<CUcontext>()[ctx];
+  owner.is_green_context = true;
+  owner.has_green_ctx = true;
+  owner.green_ctx = green_ctx;
+}
+
 extern "C" bool lupine_context_is_green(CUcontext ctx) {
   if (ctx == nullptr) {
     return false;
@@ -518,6 +546,69 @@ extern "C" bool lupine_context_is_green(CUcontext ctx) {
   auto &owners = lupine_owners<CUcontext>();
   auto owner = owners.find(ctx);
   return owner != owners.end() && owner->second.is_green_context;
+}
+
+extern "C" bool lupine_context_green_ctx(CUcontext ctx, void **green_ctx) {
+  if (ctx == nullptr || green_ctx == nullptr) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &owners = lupine_owners<CUcontext>();
+  auto owner = owners.find(ctx);
+  if (owner == owners.end()) {
+    return false;
+  }
+  if (owner->second.is_green_context) {
+    if (!owner->second.has_green_ctx) {
+      return false;
+    }
+    *green_ctx = owner->second.green_ctx;
+    return true;
+  }
+  *green_ctx = nullptr;
+  return true;
+}
+
+static bool lupine_stream_is_explicit(CUstream stream) {
+  return stream != nullptr && stream != CU_STREAM_LEGACY &&
+         stream != CU_STREAM_PER_THREAD;
+}
+
+extern "C" void lupine_note_stream_green_ctx(int route_id, CUstream stream,
+                                             void *green_ctx) {
+  if (!lupine_stream_is_explicit(stream) || route_id < -1) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &owner = lupine_owners<CUstream>()[stream];
+  owner.route_id = route_id;
+  owner.has_green_ctx = true;
+  owner.green_ctx = green_ctx;
+}
+
+extern "C" bool lupine_stream_green_ctx_lookup(int route_id, CUstream stream,
+                                               void **green_ctx) {
+  if (!lupine_stream_is_explicit(stream) || green_ctx == nullptr ||
+      route_id < -1) {
+    return false;
+  }
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  auto &owners = lupine_owners<CUstream>();
+  auto owner = owners.find(stream);
+  if (owner == owners.end() || owner->second.route_id != route_id ||
+      !owner->second.has_green_ctx) {
+    return false;
+  }
+  *green_ctx = owner->second.green_ctx;
+  return true;
+}
+
+extern "C" void lupine_clear_stream_green_ctx_cache() {
+  std::lock_guard<std::mutex> lock(lupine_routing_mutex());
+  for (auto &entry : lupine_owners<CUstream>()) {
+    entry.second.has_green_ctx = false;
+    entry.second.green_ctx = nullptr;
+  }
 }
 
 namespace {

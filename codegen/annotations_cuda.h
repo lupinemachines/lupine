@@ -1916,7 +1916,20 @@ CUresult cuStreamGetDevResource(CUstream hStream, CUdevResource *resource,
  * @param hStream SEND_ONLY
  * @param phCtx RECV_ONLY
  */
-CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx);
+CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
+  void *cached = nullptr;
+  if (phCtx != nullptr && !lupine_route_is_local(route) &&
+      lupine_stream_green_ctx_lookup(lupine_route_identity(route), hStream,
+                                     &cached)) {
+    *phCtx = reinterpret_cast<CUgreenCtx>(cached);
+    return CUDA_SUCCESS;
+  }
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && phCtx != nullptr &&
+      !lupine_route_is_local(route))
+    lupine_note_stream_green_ctx(lupine_route_identity(route), hStream, *phCtx);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 12040
  * @routingkey CURRENT_CONTEXT
@@ -2000,7 +2013,7 @@ CUresult cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
 CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && pContext != nullptr)
-    lupine_mark_context_green(*pContext);
+    lupine_mark_context_green_ctx(*pContext, hCtx);
   return return_value;
 }
 /**
@@ -2027,7 +2040,14 @@ CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
  * @param priority SEND_ONLY
  */
 CUresult cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
-                                unsigned int flags, int priority);
+                                unsigned int flags, int priority) {
+  CUresult return_value = LUPINE_GENERATED_CALL();
+  if (return_value == CUDA_SUCCESS && phStream != nullptr &&
+      !lupine_route_is_local(route))
+    lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
+                                 greenCtx);
+  return return_value;
+}
 /**
  * @guard CUDA_VERSION >= 13000
  * @routingkey CURRENT_CONTEXT

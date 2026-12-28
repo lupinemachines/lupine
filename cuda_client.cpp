@@ -3097,6 +3097,11 @@ static CUresult lupine_stream_create_remote(lupine_route route,
       lupine_note_stream_owner_route(pooled, route);
       lupine_note_stream_blocking(pooled,
                                   (flags & CU_STREAM_NON_BLOCKING) == 0);
+      void *green_ctx = nullptr;
+      if (lupine_context_green_ctx(ctx, &green_ctx)) {
+        lupine_note_stream_green_ctx(lupine_route_identity(route), pooled,
+                                     green_ctx);
+      }
       return CUDA_SUCCESS;
     }
   }
@@ -3117,6 +3122,11 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     lupine_note_stream_owner_route(*phStream, route);
     lupine_note_stream_blocking(*phStream,
                                 (flags & CU_STREAM_NON_BLOCKING) == 0);
+    void *green_ctx = nullptr;
+    if (lupine_context_green_ctx(ctx, &green_ctx)) {
+      lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
+                                   green_ctx);
+    }
   }
   return return_value;
 }
@@ -5132,6 +5142,7 @@ extern "C" void lupine_invalidate_function_caches() {
   get_cache<lupine_attribute_cache::kernel_set>().clear();
   get_cache<lupine_attribute_cache::function>().clear();
   get_cache<lupine_attribute_cache::function_set>().clear();
+  lupine_clear_stream_green_ctx_cache();
 }
 
 static CUresult lupine_resolve_launch_function_for_route(

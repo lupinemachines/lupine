@@ -9303,7 +9303,7 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
       lupine_note_context_owner_route(*pContext, route);
     }
     if (return_value == CUDA_SUCCESS && pContext != nullptr)
-      lupine_mark_context_green(*pContext);
+      lupine_mark_context_green_ctx(*pContext, hCtx);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -9323,7 +9323,7 @@ CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
     lupine_note_context_owner_route(*pContext, route);
   }
   if (return_value == CUDA_SUCCESS && pContext != nullptr)
-    lupine_mark_context_green(*pContext);
+    lupine_mark_context_green_ctx(*pContext, hCtx);
   return return_value;
 }
 
@@ -9607,10 +9607,23 @@ CUresult cuGreenCtxWaitEvent(CUgreenCtx hCtx, CUevent hEvent) {
 CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
   lupine_route route = (hStream != nullptr ? lupine_route_for_stream(hStream)
                                            : lupine_route_for_default());
+  void *cached = nullptr;
+  if (phCtx != nullptr && !lupine_route_is_local(route) &&
+      lupine_stream_green_ctx_lookup(lupine_route_identity(route), hStream,
+                                     &cached)) {
+    *phCtx = reinterpret_cast<CUgreenCtx>(cached);
+    return CUDA_SUCCESS;
+  }
   CUresult return_value;
-  if (lupine_route_is_local(route))
-    return lupine_call_real_cuda_fn(
+  if (lupine_route_is_local(route)) {
+    return_value = lupine_call_real_cuda_fn(
         LUPINE_REAL_CUDA_SYMBOL("cuStreamGetGreenCtx"), hStream, phCtx);
+    if (return_value == CUDA_SUCCESS && phCtx != nullptr &&
+        !lupine_route_is_local(route))
+      lupine_note_stream_green_ctx(lupine_route_identity(route), hStream,
+                                   *phCtx);
+    return return_value;
+  }
   conn_t *conn = lupine_route_remote_conn(route);
   uint8_t phCtx_present = phCtx != nullptr;
   if (lupine_prepare_rpc(conn) < 0 ||
@@ -9623,6 +9636,9 @@ CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
       rpc_read(conn, &return_value, sizeof(CUresult)) < 0 ||
       rpc_read_end(conn) < 0)
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
+  if (return_value == CUDA_SUCCESS && phCtx != nullptr &&
+      !lupine_route_is_local(route))
+    lupine_note_stream_green_ctx(lupine_route_identity(route), hStream, *phCtx);
   return return_value;
 }
 
@@ -9640,6 +9656,10 @@ CUresult cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
     if (return_value == CUDA_SUCCESS && phStream != nullptr) {
       lupine_note_stream_owner_route(*phStream, route);
     }
+    if (return_value == CUDA_SUCCESS && phStream != nullptr &&
+        !lupine_route_is_local(route))
+      lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
+                                   greenCtx);
     return return_value;
   }
   conn_t *conn = lupine_route_remote_conn(route);
@@ -9660,6 +9680,10 @@ CUresult cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
   if (return_value == CUDA_SUCCESS && phStream != nullptr) {
     lupine_note_stream_owner_route(*phStream, route);
   }
+  if (return_value == CUDA_SUCCESS && phStream != nullptr &&
+      !lupine_route_is_local(route))
+    lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
+                                 greenCtx);
   return return_value;
 }
 

@@ -149,7 +149,14 @@ extern "C" void lupine_note_deviceptr_allocation(CUdeviceptr ptr, size_t size,
 extern "C" void lupine_forget_deviceptr_owner(CUdeviceptr ptr);
 extern "C" void lupine_forget_context_owner(CUcontext ctx);
 extern "C" void lupine_mark_context_green(CUcontext ctx);
+extern "C" void lupine_mark_context_green_ctx(CUcontext ctx, void *green_ctx);
 extern "C" bool lupine_context_is_green(CUcontext ctx);
+extern "C" bool lupine_context_green_ctx(CUcontext ctx, void **green_ctx);
+extern "C" void lupine_note_stream_green_ctx(int route_id, CUstream stream,
+                                             void *green_ctx);
+extern "C" bool lupine_stream_green_ctx_lookup(int route_id, CUstream stream,
+                                               void **green_ctx);
+extern "C" void lupine_clear_stream_green_ctx_cache();
 extern "C" void lupine_forget_stream_owner(CUstream stream);
 extern "C" void lupine_retire_stale_fetch_stream(CUstream stream);
 extern "C" void lupine_shared_staging_before_stream_destroy(conn_t *conn,
