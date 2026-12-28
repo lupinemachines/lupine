@@ -1917,6 +1917,7 @@ extern "C" CUresult cuDevicePrimaryCtxRelease_v2(CUdevice dev) {
   // After the server teardown: a batch requested before it is discarded too.
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
+  lupine_clear_stream_green_ctx_cache();
   return result;
 }
 
@@ -1951,6 +1952,7 @@ extern "C" CUresult cuDevicePrimaryCtxReset_v2(CUdevice dev) {
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   lupine_stream_pool_discard(lupine_route_identity(route), dev, nullptr);
   lupine_event_pool_discard(lupine_route_identity(route), remote_dev, nullptr);
+  lupine_clear_stream_green_ctx_cache();
   // Destructive resets can take effect while reporting a deferred error.
   lupine_invalidate_current_context_cache();
   if (return_value == CUDA_SUCCESS) {
@@ -3097,11 +3099,6 @@ static CUresult lupine_stream_create_remote(lupine_route route,
       lupine_note_stream_owner_route(pooled, route);
       lupine_note_stream_blocking(pooled,
                                   (flags & CU_STREAM_NON_BLOCKING) == 0);
-      void *green_ctx = nullptr;
-      if (lupine_context_green_ctx(ctx, &green_ctx)) {
-        lupine_note_stream_green_ctx(lupine_route_identity(route), pooled,
-                                     green_ctx);
-      }
       return CUDA_SUCCESS;
     }
   }
@@ -3122,11 +3119,6 @@ static CUresult lupine_stream_create_remote(lupine_route route,
     lupine_note_stream_owner_route(*phStream, route);
     lupine_note_stream_blocking(*phStream,
                                 (flags & CU_STREAM_NON_BLOCKING) == 0);
-    void *green_ctx = nullptr;
-    if (lupine_context_green_ctx(ctx, &green_ctx)) {
-      lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
-                                   green_ctx);
-    }
   }
   return return_value;
 }

@@ -397,6 +397,7 @@ CUresult cuCtxAttach(CUcontext *pctx, unsigned int flags);
 CUresult cuCtxDetach(CUcontext ctx) {
   lupine_invalidate_current_context_cache();
   CUresult return_value = LUPINE_GENERATED_CALL();
+  lupine_clear_stream_green_ctx_cache();
   lupine_invalidate_current_context_cache();
   return return_value;
 }
@@ -1918,16 +1919,15 @@ CUresult cuStreamGetDevResource(CUstream hStream, CUdevResource *resource,
  */
 CUresult cuStreamGetGreenCtx(CUstream hStream, CUgreenCtx *phCtx) {
   void *cached = nullptr;
+  uint64_t generation = 0;
   if (phCtx != nullptr && !lupine_route_is_local(route) &&
-      lupine_stream_green_ctx_lookup(lupine_route_identity(route), hStream,
-                                     &cached)) {
+      lupine_stream_green_ctx_lookup(hStream, &cached, &generation)) {
     *phCtx = reinterpret_cast<CUgreenCtx>(cached);
     return CUDA_SUCCESS;
   }
   CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && phCtx != nullptr &&
-      !lupine_route_is_local(route))
-    lupine_note_stream_green_ctx(lupine_route_identity(route), hStream, *phCtx);
+  if (return_value == CUDA_SUCCESS && phCtx != nullptr)
+    lupine_note_stream_green_ctx(hStream, *phCtx, generation);
   return return_value;
 }
 /**
@@ -2013,7 +2013,7 @@ CUresult cuGreenCtxCreate(CUgreenCtx *phCtx, CUdevResourceDesc desc,
 CUresult cuCtxFromGreenCtx(CUcontext *pContext, CUgreenCtx hCtx) {
   CUresult return_value = LUPINE_GENERATED_CALL();
   if (return_value == CUDA_SUCCESS && pContext != nullptr)
-    lupine_mark_context_green_ctx(*pContext, hCtx);
+    lupine_mark_context_green(*pContext);
   return return_value;
 }
 /**
@@ -2040,14 +2040,7 @@ CUresult cuGreenCtxDestroy(CUgreenCtx hCtx) {
  * @param priority SEND_ONLY
  */
 CUresult cuGreenCtxStreamCreate(CUstream *phStream, CUgreenCtx greenCtx,
-                                unsigned int flags, int priority) {
-  CUresult return_value = LUPINE_GENERATED_CALL();
-  if (return_value == CUDA_SUCCESS && phStream != nullptr &&
-      !lupine_route_is_local(route))
-    lupine_note_stream_green_ctx(lupine_route_identity(route), *phStream,
-                                 greenCtx);
-  return return_value;
-}
+                                unsigned int flags, int priority);
 /**
  * @guard CUDA_VERSION >= 13000
  * @routingkey CURRENT_CONTEXT
