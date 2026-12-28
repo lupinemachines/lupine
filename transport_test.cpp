@@ -298,6 +298,22 @@ void test_fleet_publication_and_bulk_lanes() {
   check(rc == 0 && !lupine_client_transport_bulk_lanes(conn),
         "concurrent bulk_lanes and shutdown_bulk settle cleanly");
   lupine_client_transport_close();
+
+  bool close_during_dial_ok = true;
+  for (int i = 0; i < 4; ++i) {
+    mock_server race_srv(kTok);
+    int open_rc = dial("127.0.0.1:" + race_srv.sock.port);
+    conn_t *race_conn = lupine_client_transport_connection(0);
+    std::thread dialer(
+        [&] { (void)lupine_client_transport_bulk_lanes(race_conn); });
+    std::thread closer([&] { lupine_client_transport_close(); });
+    dialer.join();
+    closer.join();
+    close_during_dial_ok = close_during_dial_ok && open_rc == 0 &&
+                           lupine_client_transport_size() == 0;
+  }
+  check(close_during_dial_ok,
+        "concurrent bulk_lanes and transport_close settle cleanly");
   lupine_test_unsetenv("LUPINE_BULK_CONNECTIONS");
 }
 
@@ -520,6 +536,12 @@ void test_connection_library() {
 } // namespace
 
 int main() {
+  // Mirror cuda_client's lane-retirement hook so dialing bulk lanes exercises
+  // thread-exit lane retirement concurrently with transport state locking.
+  const rpc_lifecycle_hooks hooks = {
+      nullptr, lupine_client_transport_retire_lane, nullptr, nullptr};
+  check(rpc_set_lifecycle_hooks(&hooks) == 0,
+        "lifecycle lane-retirement hook installs cleanly");
   test_client_dial_starts_the_socket_layer();
   test_teardown_completes_after_an_abrupt_peer_close();
   test_fleet_publication_and_bulk_lanes();

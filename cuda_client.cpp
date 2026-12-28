@@ -7079,6 +7079,9 @@ extern "C" CUresult cuGetExportTable(const void **ppExportTable,
                                      const CUuuid *pExportTableId) {
   auto fp = [](auto *f) { return reinterpret_cast<const void *>(f); };
   auto sz = [](size_t n) { return reinterpret_cast<const void *>(n); };
+  static const void *kErrorLog[3] = {sz(sizeof(kErrorLog)),
+                                     fp(&lupine_stub_return_zero_2),
+                                     fp(&lupine_stub_return_zero_1)};
   static const void *kToolsTls[4] = {
       sz(sizeof(kToolsTls)), fp(&lupine_stub_return_zero),
       fp(&lupine_stub_return_zero_1), fp(&lupine_stub_return_zero_1)};
@@ -7141,6 +7144,9 @@ extern "C" CUresult cuGetExportTable(const void **ppExportTable,
       {{0x26, 0x3e, 0x88, 0x60, 0x7c, 0xd2, 0x61, 0x43, 0x92, 0xf6, 0xbb, 0xd5,
         0x00, 0x6d, 0xfa, 0x7e},
        kCtxChecks.data()},
+      {{0xf8, 0xcf, 0xf9, 0x51, 0x21, 0x46, 0x8b, 0x4e, 0xb9, 0xe2, 0xfb, 0x46,
+        0x9e, 0x7c, 0x0d, 0xd9},
+       kErrorLog},
   };
 
   if (pExportTableId != nullptr) {
@@ -7287,13 +7293,9 @@ static void *lupine_get_unsupported_stub(const char *symbol) {
 
 void rpc_close(conn_t *conn) { lupine_client_transport_close_connection(conn); }
 
+#ifndef _WIN32
 static void lupine_rpc_shutdown() { lupine_client_transport_close(); }
 
-#ifdef _WIN32
-static void lupine_rpc_destructor() { lupine_rpc_shutdown(); }
-static const int lupine_rpc_destructor_registration =
-    std::atexit(lupine_rpc_destructor);
-#else
 __attribute__((destructor)) static void lupine_rpc_destructor() {
   lupine_rpc_shutdown();
 }

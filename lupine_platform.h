@@ -214,6 +214,25 @@ inline int pthread_once(pthread_once_t *once, void (*init)()) {
 inline DWORD lupine_thread_id() { return GetCurrentThreadId(); }
 inline DWORD lupine_process_id() { return GetCurrentProcessId(); }
 
+inline bool lupine_windows_dll_shutdown_in_progress() {
+  using rtl_bool_fn = BOOLEAN(NTAPI *)();
+  HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+  auto fn = ntdll != nullptr ? reinterpret_cast<rtl_bool_fn>(GetProcAddress(
+                                   ntdll, "RtlDllShutdownInProgress"))
+                             : nullptr;
+  return fn != nullptr && fn() != 0;
+}
+
+inline bool lupine_windows_in_loader_callout() {
+  using rtl_bool_fn = BOOLEAN(NTAPI *)();
+  HMODULE ntdll = GetModuleHandleA("ntdll.dll");
+  auto fn = ntdll != nullptr ? reinterpret_cast<rtl_bool_fn>(GetProcAddress(
+                                   ntdll, "RtlIsThreadWithinLoaderCallout"))
+                             : nullptr;
+  return (fn != nullptr && fn() != 0) ||
+         lupine_windows_dll_shutdown_in_progress();
+}
+
 #ifdef LUPINE_WINDOWS_POSIX_SHIMS
 using off_t = __int64;
 using lupine_file_stat = struct _stat64;
