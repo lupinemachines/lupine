@@ -14,9 +14,9 @@ build_dir="${BUILD_DIR:-$repo_root/build-sanitize-${sanitizer//,/-}}"
 jobs="${JOBS:-$(nproc)}"
 
 # Sanitized CPU test targets and the ctest names they register.
-targets=(h2_test checkpoint_test ipc_test server_checkpoint_test
+targets=(h2_test checkpoint_test ipc_test quota_test server_checkpoint_test
          test_lupinecr_provider)
-test_regex='^(h2_test|checkpoint_test|ipc_test|server_checkpoint_test|server_checkpoint_missing_provider_test)$'
+test_regex='^(h2_test|checkpoint_test|ipc_test|quota_test|server_checkpoint_test|server_checkpoint_missing_provider_test)$'
 
 cmake_args=(-DLUPINE_SANITIZE="$sanitizer")
 

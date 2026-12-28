@@ -32,6 +32,7 @@
 
 #include "lupine_log.h"
 #include "nvml_runtime.h"
+#include "quota.h"
 
 #define LUPINE_STRINGIFY_INNER(value) #value
 #define LUPINE_STRINGIFY(value) LUPINE_STRINGIFY_INNER(value)
@@ -726,6 +727,9 @@ int handle_lupine_client_metadata(conn_t *conn) {
       terminate_strings(&metadata);
       std::string address = peer_address(conn->connfd);
       store_metadata(child_slot, metadata, address.c_str(), workload_id);
+      if (workload_id[0] != '\0') {
+        lupine_quota_update_session_identity(conn, workload_id);
+      }
     }
   }
   return rpc_read_end(conn) < 0 ? -1 : 0;
@@ -928,6 +932,7 @@ std::string lupine_monitoring_render_metrics() {
           << entry.second.sm_percent << "\n";
     }
   }
+  out << lupine_quota_render_metrics();
   return out.str();
 }
 

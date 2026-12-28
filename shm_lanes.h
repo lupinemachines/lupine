@@ -46,5 +46,7 @@ int lupine_shm_lane_write(conn_t *conn, int32_t stream_id,
                           rpc_write_cursor *cursors, size_t count);
 // Server: ends the answer stream and frees the slot for reuse.
 int lupine_shm_lane_end(conn_t *conn, int32_t stream_id);
+// Server: rejects the lane (e.g. quota exceeded) and frees the slot for reuse.
+int lupine_shm_lane_reject(conn_t *conn, int32_t stream_id);
 
 #endif

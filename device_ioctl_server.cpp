@@ -1,4 +1,5 @@
 #include "device_ioctl.h"
+#include "quota.h"
 #include "rpc.h"
 
 #include <array>
@@ -41,7 +42,13 @@ std::unordered_map<uint64_t, std::shared_ptr<descriptor>> descriptors;
 uint64_t next_token = 1;
 std::atomic<int> cached_fd[2]{-1, -1};
 
-uint64_t retain(int fd, bool uvm) {
+uint64_t retain(conn_t *conn, int fd, bool uvm) {
+  auto sidecar_guard =
+      lupine_quota_acquire_guard(conn, LUPINE_QUOTA_SIDECAR_OBJECTS, 1);
+  if (!sidecar_guard) {
+    errno = EMFILE;
+    return 0;
+  }
   int duplicate = fcntl(fd, F_DUPFD_CLOEXEC, 0);
   if (duplicate < 0)
     return 0;
@@ -54,15 +61,24 @@ uint64_t retain(int fd, bool uvm) {
   uint64_t token = next_token++;
   descriptors.emplace(
       token, std::shared_ptr<descriptor>(new descriptor{duplicate, uvm}));
+  sidecar_guard.commit();
+  lupine_quota_track_sidecar(conn, lupine_sidecar_kind::device_ioctl_fd, token);
   return token;
 }
 std::shared_ptr<descriptor> lookup(uint64_t token) {
   auto found = descriptors.find(token);
   return found == descriptors.end() ? nullptr : found->second;
 }
-void release(uint64_t token) {
-  std::lock_guard<std::mutex> lock(descriptors_mutex);
-  descriptors.erase(token);
+void release(conn_t *conn, uint64_t token) {
+  bool erased = false;
+  {
+    std::lock_guard<std::mutex> lock(descriptors_mutex);
+    erased = descriptors.erase(token) != 0;
+  }
+  if (erased) {
+    (void)lupine_quota_untrack_sidecar(
+        conn, lupine_sidecar_kind::device_ioctl_fd, token);
+  }
 }
 bool is_target_fd(int fd, const char *expected) {
   char path[64];
@@ -116,7 +132,7 @@ int handle_lupineDeviceOpen(conn_t *conn) {
   if (kind <= 1) {
     int fd = find_native_fd(kind == 1);
     if (fd >= 0)
-      token = retain(fd, kind == 1);
+      token = retain(conn, fd, kind == 1);
     error = token ? 0 : errno;
   }
   return rpc_write_start_response(conn, request) < 0 ||
@@ -133,7 +149,7 @@ int handle_lupineDeviceClose(conn_t *conn) {
   int request = rpc_read_end(conn);
   if (request < 0)
     return -1;
-  release(token);
+  release(conn, token);
   int32_t result = 0;
   return rpc_write_start_response(conn, request) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||

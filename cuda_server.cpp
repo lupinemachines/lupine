@@ -49,6 +49,7 @@
 #include "lupine_fatbin.h"
 #include "lupine_log.h"
 #include "monitoring.h"
+#include "quota.h"
 #include "rpc.h"
 #include "server_checkpoint.h"
 #include "shared_host.h"
@@ -329,6 +330,7 @@ struct lupine_logs_callback_data {
   std::atomic<conn_t *> conn;
   CUlogsCallback callback = nullptr;
   void *user_data = nullptr;
+  bool quota_held = false;
 };
 
 static std::mutex &lupine_logs_callback_mutex() {
@@ -563,13 +565,21 @@ struct lupine_server_graph_deps {
   size_t size() const { return count; }
 };
 
-static void *lupine_alloc_process_host_buffer(size_t bytes) {
+static void *lupine_alloc_process_host_buffer(conn_t *conn, size_t bytes) {
   void *ptr = nullptr;
   if (bytes == 0) {
     return nullptr;
   }
+  auto host_guard =
+      lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, bytes);
+  if (!host_guard) {
+    return nullptr;
+  }
   if (cuMemAllocHost(&ptr, bytes) != CUDA_SUCCESS) {
-    return malloc(bytes);
+    ptr = malloc(bytes);
+  }
+  if (ptr != nullptr) {
+    host_guard.commit();
   }
   return ptr;
 }
@@ -757,24 +767,34 @@ static int lupine_handle_module_load(conn_t *conn, bool has_kind,
     return -1;
   }
 
-  CUresult result = lupine_in_va_arena(conn, [&] {
-    if (has_jit) {
-      // The client always unwraps fat binary containers, and
-      // cuModuleLoadDataEx takes a cubin, fatbin, or PTX image, so the kind
-      // tag makes no difference here.
-      return cuModuleLoadDataEx(&module, image.get(), jit.num_options,
-                                jit.options, jit.option_values);
-    }
-    if (kind == LUPINE_MODULE_IMAGE_FATBINC_V1 ||
-        kind == LUPINE_MODULE_IMAGE_FATBINC_V2) {
-      return cuModuleLoadFatBinary(&module, image.get());
-    }
-    if (kind == LUPINE_MODULE_IMAGE_FATBIN_RAW) {
-      return cuModuleLoadData(&module, image.get());
-    }
-    return CUDA_ERROR_NOT_SUPPORTED;
-  });
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (handle_guard) {
+    result = lupine_in_va_arena(conn, [&] {
+      if (has_jit) {
+        // The client always unwraps fat binary containers, and
+        // cuModuleLoadDataEx takes a cubin, fatbin, or PTX image, so the kind
+        // tag makes no difference here.
+        return cuModuleLoadDataEx(&module, image.get(), jit.num_options,
+                                  jit.options, jit.option_values);
+      }
+      if (kind == LUPINE_MODULE_IMAGE_FATBINC_V1 ||
+          kind == LUPINE_MODULE_IMAGE_FATBINC_V2) {
+        return cuModuleLoadFatBinary(&module, image.get());
+      }
+      if (kind == LUPINE_MODULE_IMAGE_FATBIN_RAW) {
+        return cuModuleLoadData(&module, image.get());
+      }
+      return CUDA_ERROR_NOT_SUPPORTED;
+    });
+  }
   if (result == CUDA_SUCCESS) {
+    handle_guard.commit();
+    CUcontext ctx = nullptr;
+    (void)cuCtxGetCurrent(&ctx);
+    lupine_quota_track_handle(conn, lupine_handle_kind::module,
+                              reinterpret_cast<uint64_t>(module),
+                              reinterpret_cast<uint64_t>(ctx));
     lupine_note_device_stdout_image(image.get(), image_size);
   }
   auto snapshot =
@@ -1000,6 +1020,10 @@ static CUresult lupine_load_library(conn_t *conn, CUlibrary *library,
       kind != LUPINE_MODULE_IMAGE_FATBIN_RAW) {
     return CUDA_ERROR_NOT_SUPPORTED;
   }
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  if (!handle_guard) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
   CUresult result = lupine_in_va_arena(conn, [&] {
     return cuLibraryLoadData(library, code, jit.options, jit.option_values,
                              jit.num_options, options.options(),
@@ -1007,6 +1031,9 @@ static CUresult lupine_load_library(conn_t *conn, CUlibrary *library,
                              options.count);
   });
   if (result == CUDA_SUCCESS) {
+    handle_guard.commit();
+    lupine_quota_track_handle(conn, lupine_handle_kind::library,
+                              reinterpret_cast<uint64_t>(*library));
     lupine_note_device_stdout_image(image, image_size);
   }
   return result;
@@ -1317,11 +1344,21 @@ int handle_cuLinkCreate_v2(conn_t *conn) {
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  CUresult result =
-      cuLinkCreate_v2(link_state->jit.num_options, link_state->jit.options,
-                      link_state->jit.option_values, &link_state->cuda_state);
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (handle_guard) {
+    result =
+        cuLinkCreate_v2(link_state->jit.num_options, link_state->jit.options,
+                        link_state->jit.option_values, &link_state->cuda_state);
+  }
   if (result == CUDA_SUCCESS) {
     client_state = reinterpret_cast<CUlinkState>(link_state.release());
+    handle_guard.commit();
+    CUcontext ctx = nullptr;
+    (void)cuCtxGetCurrent(&ctx);
+    lupine_quota_track_handle(conn, lupine_handle_kind::link_state,
+                              reinterpret_cast<uint64_t>(client_state),
+                              reinterpret_cast<uint64_t>(ctx));
   }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &client_state, sizeof(client_state)) < 0 ||
@@ -1422,6 +1459,8 @@ int handle_cuLinkDestroy(conn_t *conn) {
     result = cuLinkDestroy(link_state->cuda_state);
     if (result == CUDA_SUCCESS) {
       link_state->jit.clear();
+      (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::link_state,
+                                        reinterpret_cast<uint64_t>(state));
     }
   }
   // Retain the opaque handle wrapper until process exit so stale client
@@ -1444,6 +1483,10 @@ int handle_cuLibraryUnload(conn_t *conn) {
   }
   if (rpc_read_end(conn) < 0) {
     return -1;
+  }
+  if (library != nullptr) {
+    (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::library,
+                                      reinterpret_cast<uint64_t>(library));
   }
   return 0;
 }
@@ -1568,12 +1611,14 @@ struct lupine_host_callback_data {
   void *userData = nullptr;
   // Uncaptured launches run once; a captured one is replayed by its graph.
   bool one_shot = false;
+  bool quota_held = false;
 };
 
 struct lupine_stream_callback_data {
   conn_t *conn = nullptr;
   CUstreamCallback callback = nullptr;
   void *userData = nullptr;
+  bool quota_held = false;
 };
 
 } // namespace
@@ -1599,6 +1644,9 @@ static void CUDA_CB lupine_graph_host_callback(void *userData) {
   lupine_send_side_effect(conn, LUPINE_SIDE_EFFECT_HOST_FUNCTION, delivered,
                           callback->fn, callback->userData);
   if (callback->one_shot) {
+    if (callback->quota_held) {
+      lupine_quota_release(conn, LUPINE_QUOTA_CALLBACKS, 1);
+    }
     delete callback;
   }
 }
@@ -1611,6 +1659,9 @@ static void CUDA_CB lupine_stream_callback(CUstream stream, CUresult status,
   void *fn = reinterpret_cast<void *>(callback->callback);
   lupine_send_side_effect(conn, LUPINE_SIDE_EFFECT_STREAM_CALLBACK, delivered,
                           stream, status, fn, callback->userData);
+  if (callback->quota_held) {
+    lupine_quota_release(conn, LUPINE_QUOTA_CALLBACKS, 1);
+  }
   delete callback;
 }
 
@@ -1792,24 +1843,33 @@ int handle_cuGraphAddMemcpyNode(conn_t *conn) {
     return -1;
   }
 
+  bool staging_oom = false;
   if (host_src_bytes != 0) {
-    void *host = lupine_alloc_process_host_buffer(host_src_bytes);
-    if (host == nullptr || rpc_read(conn, host, host_src_bytes) < 0) {
-      return -1;
+    void *host = lupine_alloc_process_host_buffer(conn, host_src_bytes);
+    if (host == nullptr) {
+      if (rpc_drain(conn, host_src_bytes) < 0) {
+        return -1;
+      }
+      staging_oom = true;
+    } else {
+      if (rpc_read(conn, host, host_src_bytes) < 0) {
+        return -1;
+      }
+      lupine_pack_host_source(copyParams);
+      copyParams.srcHost = host;
     }
-    lupine_pack_host_source(copyParams);
-    copyParams.srcHost = host;
   }
 
   lupine_host_rows client;
-  if (copyParams.dstMemoryType == CU_MEMORYTYPE_HOST) {
+  if (!staging_oom && copyParams.dstMemoryType == CU_MEMORYTYPE_HOST) {
     client = lupine_host_destination_rows(copyParams);
     lupine_pack_host_destination(copyParams);
-    void *host = lupine_alloc_process_host_buffer(client.bytes());
+    void *host = lupine_alloc_process_host_buffer(conn, client.bytes());
     if (host == nullptr && client.bytes() != 0) {
-      return -1;
+      staging_oom = true;
+    } else {
+      copyParams.dstHost = host;
     }
-    copyParams.dstHost = host;
   }
 
   int request_id = rpc_read_end(conn);
@@ -1817,8 +1877,10 @@ int handle_cuGraphAddMemcpyNode(conn_t *conn) {
     return -1;
   }
 
-  CUresult result = cuGraphAddMemcpyNode(&graphNode, hGraph, deps.data(),
-                                         deps.size(), &copyParams, ctx);
+  CUresult result = staging_oom
+                        ? CUDA_ERROR_OUT_OF_MEMORY
+                        : cuGraphAddMemcpyNode(&graphNode, hGraph, deps.data(),
+                                               deps.size(), &copyParams, ctx);
   // The copy lands in graph-owned staging; a host node behind it pushes the
   // bytes at every launch.
   if (copyParams.dstMemoryType == CU_MEMORYTYPE_HOST && client.bytes() != 0) {
@@ -1841,12 +1903,18 @@ static CUresult lupine_call_with_host_node_trampoline(
   if (params.fn == nullptr) {
     return CUDA_ERROR_INVALID_VALUE;
   }
-  auto *callback =
-      new lupine_host_callback_data{conn, params.fn, params.userData};
+  auto cb_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_CALLBACKS, 1);
+  if (!cb_guard) {
+    return CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
+  }
+  auto *callback = new lupine_host_callback_data{
+      conn, params.fn, params.userData, false, cb_guard.amount() != 0};
   CUDA_HOST_NODE_PARAMS server_params{lupine_graph_host_callback, callback};
   CUresult result = call(&server_params);
   if (result != CUDA_SUCCESS) {
     delete callback;
+  } else {
+    cb_guard.commit();
   }
   return result;
 }
@@ -2023,12 +2091,20 @@ int handle_cuLaunchHostFunc(conn_t *conn) {
   if (stream != nullptr) {
     cuStreamIsCapturing(stream, &capture_status);
   }
+  auto cb_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_CALLBACKS, 1);
+  if (!cb_guard) {
+    lupine_keep_async_error(conn, CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
+    return 0;
+  }
   auto *callback = new lupine_host_callback_data{
-      conn, fn, userData, capture_status == CU_STREAM_CAPTURE_STATUS_NONE};
+      conn, fn, userData, capture_status == CU_STREAM_CAPTURE_STATUS_NONE,
+      cb_guard.amount() != 0};
   CUresult result =
       cuLaunchHostFunc(stream, lupine_graph_host_callback, callback);
   if (result != CUDA_SUCCESS) {
     delete callback;
+  } else {
+    cb_guard.commit();
   }
   lupine_keep_async_error(conn, result);
   return 0;
@@ -2048,11 +2124,19 @@ int handle_cuStreamAddCallback(conn_t *conn) {
     return -1;
   }
 
-  auto *data = new lupine_stream_callback_data{conn, callback, userData};
+  auto cb_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_CALLBACKS, 1);
+  if (!cb_guard) {
+    lupine_keep_async_error(conn, CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
+    return 0;
+  }
+  auto *data = new lupine_stream_callback_data{conn, callback, userData,
+                                               cb_guard.amount() != 0};
   CUresult result =
       cuStreamAddCallback(stream, lupine_stream_callback, data, flags);
   if (result != CUDA_SUCCESS) {
     delete data;
+  } else {
+    cb_guard.commit();
   }
   lupine_keep_async_error(conn, result);
   return 0;
@@ -2075,17 +2159,24 @@ int handle_cuLogsRegisterCallback(conn_t *conn) {
   }
 
   if (callback != nullptr) {
-    auto *data = new lupine_logs_callback_data;
-    data->conn.store(conn, std::memory_order_release);
-    data->callback = callback;
-    data->user_data = user_data;
-    result =
-        cuLogsRegisterCallback(lupine_logs_callback, data, &callback_handle);
-    if (result == CUDA_SUCCESS) {
-      std::lock_guard<std::mutex> lock(lupine_logs_callback_mutex());
-      lupine_logs_callbacks()[callback_handle] = data;
+    auto cb_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_CALLBACKS, 1);
+    if (!cb_guard) {
+      result = CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES;
     } else {
-      delete data;
+      auto *data = new lupine_logs_callback_data;
+      data->conn.store(conn, std::memory_order_release);
+      data->callback = callback;
+      data->user_data = user_data;
+      data->quota_held = cb_guard.amount() != 0;
+      result =
+          cuLogsRegisterCallback(lupine_logs_callback, data, &callback_handle);
+      if (result == CUDA_SUCCESS) {
+        cb_guard.commit();
+        std::lock_guard<std::mutex> lock(lupine_logs_callback_mutex());
+        lupine_logs_callbacks()[callback_handle] = data;
+      } else {
+        delete data;
+      }
     }
   }
 
@@ -2116,6 +2207,9 @@ int handle_cuLogsUnregisterCallback(conn_t *conn) {
       lupine_logs_callbacks().erase(it);
     }
   }
+  if (data != nullptr && data->quota_held) {
+    lupine_quota_release(conn, LUPINE_QUOTA_CALLBACKS, 1);
+  }
   delete data;
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||
@@ -2143,6 +2237,9 @@ void lupine_server_cleanup_log_callbacks(conn_t *conn) {
     }
   }
   for (const auto &[handle, data] : callbacks) {
+    if (data->quota_held) {
+      lupine_quota_release(conn, LUPINE_QUOTA_CALLBACKS, 1);
+    }
     if (cuLogsUnregisterCallback(handle) == CUDA_SUCCESS) {
       delete data;
     }
@@ -2197,6 +2294,8 @@ int handle_cuEventDestroy_v2(conn_t *conn) {
   CUresult result = cuEventDestroy_v2(event);
   if (result == CUDA_SUCCESS) {
     lupine_forget_event_capture_resources(event);
+    (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::event,
+                                      reinterpret_cast<uint64_t>(event));
   }
   lupine_keep_async_error(conn, result);
   return 0;
@@ -2346,6 +2445,17 @@ int handle_cuStreamEndCapture(conn_t *conn) {
   CUresult result =
       cuStreamEndCapture(stream, graph_present ? &graph : nullptr);
   lupine_finish_stream_capture_resources(stream, graph, result == CUDA_SUCCESS);
+  if (result == CUDA_SUCCESS && graph_present && graph != nullptr) {
+    if (lupine_quota_try_acquire(conn, LUPINE_QUOTA_HANDLES, 1)) {
+      lupine_quota_track_handle(conn, lupine_handle_kind::graph,
+                                reinterpret_cast<uint64_t>(graph));
+    } else {
+      (void)cuGraphDestroy(graph);
+      lupine_erase_graph_resources(graph);
+      graph = nullptr;
+      result = CUDA_ERROR_OUT_OF_MEMORY;
+    }
+  }
 
   return rpc_write_start_response(conn, request_id) < 0 ||
                  (graph_present &&
@@ -2364,9 +2474,16 @@ int handle_cuGraphClone(conn_t *conn) {
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  CUresult result = cuGraphClone(&clone, original);
-  if (result == CUDA_SUCCESS) {
-    lupine_clone_graph_resources(clone, original);
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (handle_guard) {
+    result = cuGraphClone(&clone, original);
+    if (result == CUDA_SUCCESS) {
+      handle_guard.commit();
+      lupine_quota_track_handle(conn, lupine_handle_kind::graph,
+                                reinterpret_cast<uint64_t>(clone));
+      lupine_clone_graph_resources(clone, original);
+    }
   }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &clone, sizeof(clone)) < 0 ||
@@ -2377,10 +2494,14 @@ int handle_cuGraphClone(conn_t *conn) {
 }
 
 template <typename InstantiateFn>
-static CUresult lupine_instantiate_prepared_graph(CUgraph graph,
+static CUresult lupine_instantiate_prepared_graph(conn_t *conn, CUgraph graph,
                                                   CUgraphExec *exec,
                                                   CUgraphNode *error_node,
                                                   InstantiateFn instantiate) {
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  if (!handle_guard) {
+    return CUDA_ERROR_OUT_OF_MEMORY;
+  }
   lupine_htod_graph_binding binding;
   CUresult result = lupine_prepare_graph_exec_resources(graph, &binding);
   if (result == CUDA_SUCCESS) {
@@ -2394,6 +2515,10 @@ static CUresult lupine_instantiate_prepared_graph(CUgraph graph,
     if (result != CUDA_SUCCESS) {
       (void)cuGraphExecDestroy(*exec);
       *exec = nullptr;
+    } else {
+      handle_guard.commit();
+      lupine_quota_track_handle(conn, lupine_handle_kind::graph_exec,
+                                reinterpret_cast<uint64_t>(*exec));
     }
   }
   lupine_release_htod_graph_binding(&binding);
@@ -2431,7 +2556,7 @@ int handle_cuGraphInstantiate_v2(conn_t *conn) {
   }
 
   CUresult result = lupine_instantiate_prepared_graph(
-      graph, &exec, error_node_present ? &error_node : nullptr,
+      conn, graph, &exec, error_node_present ? &error_node : nullptr,
       [&](CUgraph prepared) {
         return cuGraphInstantiate_v2(&exec, prepared,
                                      error_node_present ? &error_node : nullptr,
@@ -2466,7 +2591,7 @@ int handle_cuGraphInstantiateWithFlags(conn_t *conn) {
   }
 
   CUresult result = lupine_instantiate_prepared_graph(
-      graph, &exec, nullptr, [&](CUgraph prepared) {
+      conn, graph, &exec, nullptr, [&](CUgraph prepared) {
         return cuGraphInstantiateWithFlags(&exec, prepared, flags);
       });
   return rpc_write_start_response(conn, request_id) < 0 ||
@@ -2495,7 +2620,7 @@ int handle_cuGraphInstantiateWithParams(conn_t *conn) {
   err_node = &params.hErrNode_out;
 #endif
   CUresult result = lupine_instantiate_prepared_graph(
-      graph, &exec, err_node, [&](CUgraph prepared) {
+      conn, graph, &exec, err_node, [&](CUgraph prepared) {
         return cuGraphInstantiateWithParams(&exec, prepared, &params);
       });
 
@@ -2518,6 +2643,8 @@ int handle_cuGraphExecDestroy(conn_t *conn) {
   CUresult result = cuGraphExecDestroy(exec);
   rpc_async_sequence_end(conn);
   if (result == CUDA_SUCCESS) {
+    (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::graph_exec,
+                                      reinterpret_cast<uint64_t>(exec));
     result = lupine_release_graph_exec_resources(exec);
   }
   return rpc_write_start_response(conn, request_id) < 0 ||
@@ -2535,6 +2662,10 @@ int handle_cuGraphDestroy(conn_t *conn) {
     return -1;
   }
   CUresult result = cuGraphDestroy(graph);
+  if (result == CUDA_SUCCESS) {
+    (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::graph,
+                                      reinterpret_cast<uint64_t>(graph));
+  }
   lupine_erase_graph_resources(graph);
   lupine_keep_async_error(conn, result);
   return 0;
@@ -2802,7 +2933,13 @@ CUresult lupine_server_map_host_allocation(conn_t *conn, void **pointer,
     return result == CUDA_SUCCESS ? CUDA_ERROR_OUT_OF_MEMORY : result;
   }
   if (shared_fd >= 0) {
-    lupine_shared_host_publish(address, storage_size, shared_fd);
+    if (lupine_quota_try_acquire(conn, LUPINE_QUOTA_SIDECAR_OBJECTS, 1)) {
+      lupine_shared_host_publish(address, storage_size, shared_fd);
+      lupine_quota_track_sidecar(conn, lupine_sidecar_kind::shared_host_mapping,
+                                 static_cast<uint64_t>(address));
+    } else {
+      close(shared_fd);
+    }
   }
   *pointer = mapping;
   *device_pointer = mapped_device_pointer;
@@ -2869,6 +3006,9 @@ lupine_free_server_allocation(uintptr_t address,
     }
     if (result == CUDA_SUCCESS) {
       lupine_shared_host_forget(address);
+      (void)lupine_quota_untrack_sidecar(
+          allocation.conn, lupine_sidecar_kind::shared_host_mapping,
+          static_cast<uint64_t>(address));
     }
 #endif
   } else {
@@ -2953,8 +3093,17 @@ int handle_cuMemHostAlloc(conn_t *conn) {
     return -1;
   }
   CUdeviceptr device_ptr = 0;
-  CUresult result =
-      lupine_server_host_alloc(conn, &pp, &device_ptr, bytesize, flags);
+  auto host_guard = lupine_quota_acquire_guard(
+      conn, LUPINE_QUOTA_HOST_STAGING_BYTES, bytesize);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (host_guard) {
+    result = lupine_server_host_alloc(conn, &pp, &device_ptr, bytesize, flags);
+    if (result == CUDA_SUCCESS && pp != nullptr) {
+      host_guard.commit();
+      lupine_quota_track_host_alloc(conn, reinterpret_cast<uintptr_t>(pp),
+                                    bytesize);
+    }
+  }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &pp, sizeof(pp)) < 0 ||
                  rpc_write(conn, &device_ptr, sizeof(device_ptr)) < 0 ||
@@ -3001,6 +3150,10 @@ int handle_cuMemFreeHost(conn_t *conn) {
                  ? lupine_release_server_allocation(address, allocation)
                  : cuMemFreeHost(pointer));
   if (result == CUDA_SUCCESS) {
+    if (pointer != nullptr) {
+      (void)lupine_quota_untrack_host_alloc(
+          conn, reinterpret_cast<uintptr_t>(pointer));
+    }
     lupine_dtoh_sync_contexts(conn);
   }
   // Copies into the memory have numbered their deliveries by now; the client
@@ -3025,7 +3178,19 @@ int handle_cuMemAllocManaged(conn_t *conn) {
       (request_id = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  CUresult result = lupine_server_managed_alloc(conn, &pointer, bytes, flags);
+  auto mem_guard =
+      lupine_quota_acquire_guard(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, bytes);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (mem_guard) {
+    result = lupine_server_managed_alloc(conn, &pointer, bytes, flags);
+    if (result == CUDA_SUCCESS && pointer != 0) {
+      mem_guard.commit();
+      CUcontext ctx = nullptr;
+      (void)cuCtxGetCurrent(&ctx);
+      lupine_quota_track_device_alloc(conn, static_cast<uint64_t>(pointer),
+                                      bytes, reinterpret_cast<uint64_t>(ctx));
+    }
+  }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &pointer, sizeof(pointer)) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||
@@ -3050,6 +3215,10 @@ int handle_cuMemFree_v2(conn_t *conn) {
     auto release = reinterpret_cast<decltype(&cuMemFree_v2)>(
         lupine_server_checkpoint_cuda_symbol("cuMemFree_v2"));
     result = release != nullptr ? release(pointer) : cuMemFree_v2(pointer);
+  }
+  if (result == CUDA_SUCCESS && pointer != 0) {
+    (void)lupine_quota_untrack_device_alloc(conn,
+                                            static_cast<uint64_t>(pointer));
   }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||
@@ -3098,13 +3267,22 @@ static int lupine_handle_context_acquire(conn_t *conn, bool primary) {
     return -1;
   }
   CUcontext context = nullptr;
-  lupine_server_begin_lifecycle_transaction(conn);
-  lupine_monitoring_begin_context_create(device);
-  CUresult result = primary ? cuDevicePrimaryCtxRetain(&context, device)
-                            : cuCtxCreate_v2(&context, flags, device);
-  lupine_monitoring_end_context_create(result == CUDA_SUCCESS);
-  lupine_server_note_context(conn, context, result, primary ? device : -1);
-  lupine_server_end_lifecycle_transaction(conn);
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  CUresult result = CUDA_ERROR_OUT_OF_MEMORY;
+  if (handle_guard) {
+    lupine_server_begin_lifecycle_transaction(conn);
+    lupine_monitoring_begin_context_create(device);
+    result = primary ? cuDevicePrimaryCtxRetain(&context, device)
+                     : cuCtxCreate_v2(&context, flags, device);
+    lupine_monitoring_end_context_create(result == CUDA_SUCCESS);
+    lupine_server_note_context(conn, context, result, primary ? device : -1);
+    lupine_server_end_lifecycle_transaction(conn);
+    if (result == CUDA_SUCCESS && context != nullptr) {
+      handle_guard.commit();
+      lupine_quota_track_handle(conn, lupine_handle_kind::context,
+                                reinterpret_cast<uint64_t>(context));
+    }
+  }
   return rpc_write_start_response(conn, request_id) < 0 ||
                  rpc_write(conn, &context, sizeof(context)) < 0 ||
                  rpc_write(conn, &result, sizeof(result)) < 0 ||
@@ -3135,15 +3313,32 @@ int handle_lupineEventCreateBatch(conn_t *conn) {
   CUevent events[kBatchSize];
   CUdevice device = -1;
   uint32_t count = 0;
+  // Avoid speculative event hoarding when an explicit handle limit is active.
+  uint32_t target_batch =
+      lupine_quota_effective_limit(conn, LUPINE_QUOTA_HANDLES) != 0
+          ? 1
+          : kBatchSize;
   CUresult result = cuCtxPushCurrent(context);
   if (result == CUDA_SUCCESS) {
     result = cuCtxGetDevice(&device);
     if (result == CUDA_SUCCESS) {
-      for (; count < kBatchSize; ++count) {
+      for (; count < target_batch; ++count) {
+        auto handle_guard = lupine_quota_acquire_guard(
+            conn, LUPINE_QUOTA_HANDLES, 1, count == 0);
+        if (!handle_guard) {
+          if (count == 0) {
+            result = CUDA_ERROR_OUT_OF_MEMORY;
+          }
+          break;
+        }
         result = cuEventCreate(&events[count], flags);
         if (result != CUDA_SUCCESS) {
           break;
         }
+        handle_guard.commit();
+        lupine_quota_track_handle(conn, lupine_handle_kind::event,
+                                  reinterpret_cast<uint64_t>(events[count]),
+                                  reinterpret_cast<uint64_t>(context));
       }
     }
     CUcontext popped = nullptr;
@@ -3185,7 +3380,10 @@ int handle_lupineStreamPoolInit(conn_t *conn) {
   uint32_t priorities = 0;
   int least = 0;
   int greatest = 0;
-  if (cuCtxPushCurrent(context) == CUDA_SUCCESS) {
+  // Skip speculative stream pool hoarding when an explicit handle limit is
+  // active; clients create streams on demand instead.
+  if (lupine_quota_effective_limit(conn, LUPINE_QUOTA_HANDLES) == 0 &&
+      cuCtxPushCurrent(context) == CUDA_SUCCESS) {
     priorities = 1;
     if (cuCtxGetStreamPriorityRange(&least, &greatest) == CUDA_SUCCESS) {
       priorities =
@@ -3193,11 +3391,20 @@ int handle_lupineStreamPoolInit(conn_t *conn) {
                              static_cast<uint32_t>(least - greatest) + 1);
     }
     for (; created < kStreamPoolPerPriority * priorities; ++created) {
+      auto handle_guard =
+          lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1, false);
+      if (!handle_guard) {
+        break;
+      }
       int priority = least - static_cast<int>(created % priorities);
       if (cuStreamCreateWithPriority(&streams[created], CU_STREAM_NON_BLOCKING,
                                      priority) != CUDA_SUCCESS) {
         break;
       }
+      handle_guard.commit();
+      lupine_quota_track_handle(conn, lupine_handle_kind::stream,
+                                reinterpret_cast<uint64_t>(streams[created]),
+                                reinterpret_cast<uint64_t>(context));
     }
     CUcontext popped = nullptr;
     cuCtxPopCurrent(&popped);
@@ -3228,8 +3435,31 @@ static int handle_cuDevicePrimaryCtxTeardown(conn_t *conn, bool reset) {
 
   lupine_server_begin_lifecycle_transaction(conn);
   lupine_server_prepare_primary_context(conn, device);
+  CUcontext primary_ctx = nullptr;
+  if (lupine_quota_enabled()) {
+    unsigned int flags = 0;
+    int active = 0;
+    if (cuDevicePrimaryCtxGetState(device, &flags, &active) == CUDA_SUCCESS &&
+        active != 0) {
+      (void)cuCtxGetCurrent(&primary_ctx);
+    }
+  }
   CUresult result = reset ? cuDevicePrimaryCtxReset_v2(device)
                           : cuDevicePrimaryCtxRelease_v2(device);
+  if (result == CUDA_SUCCESS && lupine_quota_enabled()) {
+    unsigned int flags = 0;
+    int active = 0;
+    bool deactivated =
+        reset ||
+        (cuDevicePrimaryCtxGetState(device, &flags, &active) == CUDA_SUCCESS &&
+         active == 0);
+    if (deactivated && primary_ctx != nullptr) {
+      uint64_t ctx_key = reinterpret_cast<uint64_t>(primary_ctx);
+      lupine_quota_release_context_resources(conn, ctx_key);
+      (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::context,
+                                        ctx_key);
+    }
+  }
   lupine_server_finish_primary_context(conn, device, reset, result);
   lupine_server_end_lifecycle_transaction(conn);
   return lupine_write_lifecycle_response(conn, request_id, result);
@@ -3275,10 +3505,15 @@ static int handle_cuCtxTeardown(conn_t *conn, bool detach) {
   lupine_server_prepare_context_destroy(conn, context);
   CUresult result = detach ? cuCtxDetach(context) : cuCtxDestroy_v2(context);
   unsigned int version = 0;
-  lupine_server_finish_context_teardown(
-      conn, context,
-      !detach || result != CUDA_SUCCESS ||
-          cuCtxGetApiVersion(context, &version) != CUDA_SUCCESS);
+  bool destroyed = !detach || result != CUDA_SUCCESS ||
+                   cuCtxGetApiVersion(context, &version) != CUDA_SUCCESS;
+  if (destroyed && result == CUDA_SUCCESS && context != nullptr) {
+    uint64_t ctx_key = reinterpret_cast<uint64_t>(context);
+    lupine_quota_release_context_resources(conn, ctx_key);
+    (void)lupine_quota_untrack_handle(conn, lupine_handle_kind::context,
+                                      ctx_key);
+  }
+  lupine_server_finish_context_teardown(conn, context, destroyed);
   lupine_server_end_lifecycle_transaction(conn);
   return lupine_write_lifecycle_response(conn, request_id, result);
 }

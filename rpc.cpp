@@ -302,11 +302,13 @@ void rpc_conn_init(conn_t *conn, lupine_socket_t connfd, int request_id) {
   conn->connfd = connfd;
   conn->request_id = request_id;
   conn->local_request_parity = request_id & 1;
+  conn->quota_slot = -1;
   // Default-attribute initialization cannot fail on any supported platform.
   pthread_mutex_init(&conn->write_mutex, nullptr);
   pthread_mutex_init(&conn->call_mutex, nullptr);
   pthread_mutex_init(&conn->host_writes_mutex, nullptr);
   pthread_mutex_init(&conn->async_mutex, nullptr);
+  pthread_mutex_init(&conn->ticket_mutex, nullptr);
   pthread_cond_init(&conn->async_cond, nullptr);
   conn->async_sync_initialized = 1;
 }
@@ -370,12 +372,7 @@ int rpc_async_sequence_begin(conn_t *conn, uint64_t sequence) {
   return 0;
 }
 
-void rpc_async_sequence_end(conn_t *conn) {
-  uint64_t sequence = executing_async_sequence;
-  if (sequence == kNoAsyncSequence) {
-    return;
-  }
-  executing_async_sequence = kNoAsyncSequence;
+static void rpc_async_sequence_mark_done(conn_t *conn, uint64_t sequence) {
   pthread_mutex_lock(&conn->async_mutex);
   auto &completed = conn->completed_async_sequences;
   if (sequence >= conn->serving_async_sequence) {
@@ -397,6 +394,15 @@ void rpc_async_sequence_end(conn_t *conn) {
   pthread_mutex_unlock(&conn->async_mutex);
 }
 
+void rpc_async_sequence_end(conn_t *conn) {
+  uint64_t sequence = executing_async_sequence;
+  if (sequence == kNoAsyncSequence) {
+    return;
+  }
+  executing_async_sequence = kNoAsyncSequence;
+  rpc_async_sequence_mark_done(conn, sequence);
+}
+
 void rpc_conn_destroy(conn_t *conn) {
   if (conn == nullptr) {
     return;
@@ -409,12 +415,15 @@ void rpc_conn_destroy(conn_t *conn) {
   std::deque<bool>().swap(conn->completed_async_sequences);
   conn->scope_last.clear();
   conn->retired_scopes.clear();
+  conn->stream_tickets.clear();
+  conn->aborted_tickets.clear();
   rpc_write_buffer_release(conn);
   std::vector<rpc_write_cursor>().swap(conn->write_queue);
   std::vector<rpc_host_allocation_write>().swap(conn->host_allocation_writes);
   conn->async_sync_initialized = 0;
   pthread_cond_destroy(&conn->async_cond);
   pthread_mutex_destroy(&conn->async_mutex);
+  pthread_mutex_destroy(&conn->ticket_mutex);
   pthread_mutex_destroy(&conn->write_mutex);
   pthread_mutex_destroy(&conn->call_mutex);
   pthread_mutex_destroy(&conn->host_writes_mutex);
@@ -633,7 +642,8 @@ int rpc_dispatch(conn_t *conn, int parity) {
   for (;;) {
     int result = rpc_read_stream(conn, stream_id, header, sizeof(header));
     if (result != 0) {
-      if (result != LUPINE_RPC_HTTP2_STREAM_END) {
+      if (result != LUPINE_RPC_HTTP2_STREAM_END &&
+          result != LUPINE_RPC_HTTP2_STREAM_REFUSED) {
         rpc_mark_connection_closed(conn);
       }
       return -1;
@@ -644,12 +654,17 @@ int rpc_dispatch(conn_t *conn, int parity) {
     // Optional wait markers: {0, 0, published async count} waits for every
     // ticket below it, {0, 1, ticket} for that one. HTTP/2 continues
     // receiving the following payload while this lane waits for submission.
-    // {0, 2, ticket} only checks.
+    // {0, 2, ticket} only checks. {0, 3, ticket} marks an aborted ticket from a
+    // server-refused lane complete so surviving lanes do not deadlock on it.
     uint64_t value = 0;
-    if (header[1] < 0 || header[1] > 2 ||
+    if (header[1] < 0 || header[1] > 3 ||
         rpc_read_stream(conn, stream_id, &value, sizeof(value)) != 0) {
       rpc_mark_connection_closed(conn);
       return -1;
+    }
+    if (header[1] == 3) {
+      rpc_async_sequence_mark_done(conn, value);
+      continue;
     }
     if (header[1] == 2) {
       unsettled = unsettled || !rpc_async_ticket_released(conn, value);
@@ -700,8 +715,20 @@ int rpc_read_start(conn_t *conn, int write_id) {
   }
   int32_t stream_id = rpc_tls_io.response.stream_id;
   int header[2] = {};
-  if (rpc_read_stream(conn, stream_id, header, sizeof(header)) != 0 ||
-      header[0] != write_id || header[1] != -1) {
+  int read_result = rpc_read_stream(conn, stream_id, header, sizeof(header));
+  if (read_result == LUPINE_RPC_HTTP2_STREAM_REFUSED) {
+    pthread_mutex_lock(&conn->ticket_mutex);
+    auto it = conn->stream_tickets.find(stream_id);
+    if (it != conn->stream_tickets.end()) {
+      conn->aborted_tickets.insert(conn->aborted_tickets.end(),
+                                   it->second.begin(), it->second.end());
+      conn->stream_tickets.erase(it);
+    }
+    pthread_mutex_unlock(&conn->ticket_mutex);
+    rpc_release_held_call_lock(conn);
+    return -1;
+  }
+  if (read_result != 0 || header[0] != write_id || header[1] != -1) {
     // An earlier request's answer means client and server disagree on whether
     // that call is answered: a handwritten side out of step with codegen.
     if (header[1] == -1 && header[0] < write_id) {
@@ -713,6 +740,11 @@ int rpc_read_start(conn_t *conn, int write_id) {
     rpc_mark_connection_closed(conn);
     rpc_release_held_call_lock(conn);
     return -1;
+  }
+  if (conn->local_request_parity == 0) {
+    pthread_mutex_lock(&conn->ticket_mutex);
+    conn->stream_tickets.erase(stream_id);
+    pthread_mutex_unlock(&conn->ticket_mutex);
   }
   rpc_tls_io.read_conn = conn;
   rpc_tls_io.read = {stream_id, header[0], header[1]};
@@ -1238,6 +1270,8 @@ int rpc_write_end(conn_t *conn) {
   // connection-wide one has a single marker, for every ticket published
   // before it started.
   rpc_wait_marker fence = {0, 0, conn->write_dependency};
+  std::vector<uint64_t> aborted_snapshot;
+  std::vector<rpc_wait_marker> combined_markers;
   struct {
     int request_id;
     int op;
@@ -1252,10 +1286,34 @@ int rpc_write_end(conn_t *conn) {
         ticketed ? conn->issued_async_sequence++ : kNoAsyncSequence;
     if (client_request) {
       const std::vector<rpc_wait_marker> &waits = conn->write_scope.waits;
-      conn->write_queue[0] =
-          conn->write_dependency > 0
-              ? rpc_write_cursor(&fence, sizeof(fence))
-              : rpc_write_cursor(waits.data(), waits.size() * sizeof(waits[0]));
+      pthread_mutex_lock(&conn->ticket_mutex);
+      if (!conn->aborted_tickets.empty()) {
+        aborted_snapshot.swap(conn->aborted_tickets);
+      }
+      pthread_mutex_unlock(&conn->ticket_mutex);
+      if (!aborted_snapshot.empty()) {
+        combined_markers.reserve(
+            aborted_snapshot.size() +
+            (conn->write_dependency > 0 ? 1 : waits.size()));
+        for (uint64_t t : aborted_snapshot) {
+          combined_markers.push_back({0, 3, t});
+        }
+        if (conn->write_dependency > 0) {
+          combined_markers.push_back(fence);
+        } else {
+          combined_markers.insert(combined_markers.end(), waits.begin(),
+                                  waits.end());
+        }
+        conn->write_queue[0] = rpc_write_cursor(
+            combined_markers.data(),
+            combined_markers.size() * sizeof(combined_markers[0]));
+      } else {
+        conn->write_queue[0] =
+            conn->write_dependency > 0
+                ? rpc_write_cursor(&fence, sizeof(fence))
+                : rpc_write_cursor(waits.data(),
+                                   waits.size() * sizeof(waits[0]));
+      }
       header = {write_id, conn->write_op, conn->write_ticket};
       conn->write_queue[1] = rpc_write_cursor(&header, sizeof(header));
     } else {
@@ -1269,6 +1327,37 @@ int rpc_write_end(conn_t *conn) {
                                conn->write_queue.size());
     if (result != 0 && ticketed) {
       --conn->issued_async_sequence;
+    }
+    if (client_request) {
+      pthread_mutex_lock(&conn->ticket_mutex);
+      if (result != 0) {
+        if (!aborted_snapshot.empty()) {
+          conn->aborted_tickets.insert(conn->aborted_tickets.end(),
+                                       aborted_snapshot.begin(),
+                                       aborted_snapshot.end());
+        }
+        if (!conn->closed) {
+          auto it = conn->stream_tickets.find(write_stream_id);
+          if (it != conn->stream_tickets.end()) {
+            conn->aborted_tickets.insert(conn->aborted_tickets.end(),
+                                         it->second.begin(), it->second.end());
+            conn->stream_tickets.erase(it);
+          }
+        }
+      } else {
+        if (!aborted_snapshot.empty()) {
+          // Keep sent abort markers tracked on this stream until an answer
+          // proves the server accepted this lane; if this stream is also
+          // refused, they return to aborted_tickets for a surviving lane.
+          auto &pending = conn->stream_tickets[write_stream_id];
+          pending.insert(pending.end(), aborted_snapshot.begin(),
+                         aborted_snapshot.end());
+        }
+        if (ticketed) {
+          conn->stream_tickets[write_stream_id].push_back(conn->write_ticket);
+        }
+      }
+      pthread_mutex_unlock(&conn->ticket_mutex);
     }
     if (result == 0 && ticketed) {
       // Later requests on the same objects, or connection-wide ones, order
