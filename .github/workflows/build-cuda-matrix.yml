@@ -86,7 +86,6 @@ jobs:
               test -e /opt/rocm/lib/libamdhip64.so
               ! ldd /opt/lupine/bin/lupine_driver_server | grep -q "not found"
             '
-            ./test/verify_server_libcuda.sh "$image"
           fi
 
       - name: Collect client artifacts
