@@ -67,6 +67,7 @@ _CONDITIONAL = {
 _SUFFIX = {"linux": ".so", "darwin": ".dylib", "win32": ".dll"}
 
 _loaded: dict[str, str] = {}
+_handles: dict[str, ctypes.CDLL] = {}
 
 
 def libdir() -> Path:
@@ -166,8 +167,10 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
             if missing_ok:
                 continue
             raise LupineError(f"LUPINE library missing: {path}")
-        ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
+        handle = ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
         _loaded[name] = str(path)
+        if handle is not None:
+            _handles[name] = handle
     runtime_names = _RUNTIMES.get(sys.platform, ())
     runtime_directory = Path(
         os.environ.get("LUPINE_RUNTIME_LIBDIR", Path(__file__).parent / "_libs")
@@ -190,3 +193,35 @@ def loaded() -> dict[str, str]:
     """Libraries this process loaded through :func:`load`, by name."""
 
     return dict(_loaded)
+
+
+def driver_handle() -> ctypes.CDLL | None:
+    """Return the loaded native CUDA driver shim handle, if available.
+
+    Checks libraries loaded via :func:`load` first, then (on POSIX) the global
+    process symbol table so ``LD_PRELOAD``-ed shims work without calling
+    :func:`load`.
+    """
+
+    driver_name = _DRIVER.get(sys.platform)
+    if driver_name is not None:
+        if driver_name in _loaded:
+            handle = _handles.get(driver_name)
+            if handle is not None:
+                return handle
+            path = _loaded[driver_name]
+            try:
+                handle = ctypes.CDLL(path, mode=ctypes.RTLD_GLOBAL)
+            except OSError:
+                handle = None
+            if handle is not None:
+                _handles[driver_name] = handle
+                return handle
+    if sys.platform != "win32":
+        try:
+            process = ctypes.CDLL(None)
+        except OSError:
+            return None
+        if hasattr(process, "lupine_session_info_capture_v1"):
+            return process
+    return None

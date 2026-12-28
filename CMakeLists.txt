@@ -363,6 +363,7 @@ if(LUPINE_BUILD_CUDA)
         ${CMAKE_CURRENT_SOURCE_DIR}/cuda_client_rpc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/events.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/routing.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/session_info.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/visible_devices.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/cuda_client_memcpy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_cuda_client.cpp
@@ -811,6 +812,27 @@ if(BUILD_TESTING)
     lupine_apply_sanitizer(visible_devices_test)
     add_test(NAME visible_devices_test COMMAND visible_devices_test)
 
+    if(LUPINE_BUILD_CUDA)
+        add_executable(session_info_test
+            ${CMAKE_CURRENT_SOURCE_DIR}/session_info_test.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/session_info.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/routing.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/visible_devices.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/cache.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/events.cpp)
+        target_include_directories(session_info_test PRIVATE
+            ${CMAKE_CURRENT_SOURCE_DIR}
+            ${CMAKE_CURRENT_SOURCE_DIR}/codegen
+            ${CUDAToolkit_INCLUDE_DIRS})
+        target_link_libraries(session_info_test PRIVATE
+            lupine_client_transport)
+        lupine_apply_sanitizer(session_info_test)
+        add_test(NAME session_info_test COMMAND session_info_test)
+        lupine_scaled_timeout(session_info_timeout 30)
+        set_tests_properties(session_info_test PROPERTIES
+            TIMEOUT ${session_info_timeout})
+    endif()
+
 
     add_executable(checkpoint_test
         ${CMAKE_CURRENT_SOURCE_DIR}/checkpoint.cpp
@@ -950,6 +972,9 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             $<TARGET_FILE:lupine_cuda_client>)
         set_tests_properties(self_local_libcuda_test PROPERTIES
             TIMEOUT 10)
+        add_test(NAME session_info_exports
+            COMMAND bash -c
+                "nm -D \"$<TARGET_FILE:lupine_cuda_client>\" | grep -q ' T lupine_session_info_capture_v1$' && nm -D \"$<TARGET_FILE:lupine_cuda_client>\" | grep -q ' T lupine_session_info_free_v1$'")
     endif()
 
     if(TARGET lupine_driver_server AND LUPINE_BUILD_CUDA)

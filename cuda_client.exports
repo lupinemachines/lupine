@@ -7,6 +7,7 @@
     ioctl; close; dup; dup2; dup3; fcntl; fcntl64; mmap; mmap64;
     lupine_checkpoint_*;
     lupine_rpc_*;
+    lupine_session_info_*;
     lupine_prepare_rpc;
     lupine_local_device_for_remote;
     lupine_note_deviceptr_allocation;

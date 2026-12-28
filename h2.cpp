@@ -43,6 +43,12 @@ void h2_writer_poll_policy::observe(std::chrono::nanoseconds idle_time) {
 
 namespace {
 
+std::atomic<uint64_t> g_h2_state_generation{0};
+
+void bump_h2_state_generation() {
+  g_h2_state_generation.fetch_add(1, std::memory_order_acq_rel);
+}
+
 // Responses land straight in caller buffers, so the client keeps an
 // effectively unlimited receive window; the server's window bounds what a
 // client can have in flight to it.
@@ -229,7 +235,10 @@ h2_stream &h2_get_stream(h2_transport *transport, int32_t stream_id) {
 }
 
 void h2_fail_transport_locked(h2_transport *transport) {
-  transport->transport_failed = true;
+  if (!transport->transport_failed) {
+    transport->transport_failed = true;
+    bump_h2_state_generation();
+  }
   if (transport->conn != nullptr) {
     rpc_cancel_async_waits(transport->conn);
     lupine_shm_lanes_wake(transport->conn);
@@ -681,8 +690,10 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
     }
     if (command == 'P' && !transport->checkpoint_pending) {
       transport->checkpoint_pending = true;
+      bump_h2_state_generation();
     } else if (command == 'X' && transport->checkpoint_pending) {
       transport->checkpoint_pending = false;
+      bump_h2_state_generation();
       transport->writer_paused = false;
       pthread_cond_broadcast(&transport->writer_ready);
     } else {
@@ -2175,6 +2186,44 @@ bool rpc_http2_peer_bulk_raw(conn_t *conn) {
   return raw;
 }
 
+bool rpc_http2_get_connection_info(conn_t *conn,
+                                   rpc_http2_connection_info *out) {
+  if (out == nullptr) {
+    return false;
+  }
+  *out = {};
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return false;
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  out->active = !transport->transport_failed;
+  out->transport_failed = transport->transport_failed;
+  out->checkpoint_pending = transport->checkpoint_pending;
+  out->requests_paused =
+      transport->requests_paused.load(std::memory_order_acquire);
+  out->has_bulk_token = !transport->peer_bulk_token.empty();
+  out->bulk_raw = transport->peer_bulk_raw == "1";
+  out->has_bulk_tunnel = !transport->bulk_tunnel.empty();
+  out->has_shared_host = !transport->peer_shared_host.empty();
+  out->backend_version = transport->peer_cuda_version;
+  auto found = transport->streams.find(transport->dispatch_stream_id);
+  if (found != transport->streams.end()) {
+    out->response_status =
+        found->second.response_received ? found->second.response_status : 0;
+    out->zstd_enabled = found->second.send_encoding == h2_encoding::zstd ||
+                        found->second.recv_encoding == h2_encoding::zstd;
+  } else {
+    out->zstd_enabled = !conn->hairpin;
+  }
+  pthread_mutex_unlock(&transport->session_mutex);
+  return true;
+}
+
+uint64_t rpc_http2_state_generation() {
+  return g_h2_state_generation.load(std::memory_order_acquire);
+}
+
 int rpc_http2_server_init_with_metadata(
     conn_t *conn, const rpc_http2_server_metadata *metadata) {
   if (h2_init_direct(conn, true, false, metadata) < 0) {
@@ -2260,7 +2309,9 @@ int lupine_handoff_request_begin(conn_t *conn, int op, bool callback) {
 int lupine_handoff_pause_requests(conn_t *conn) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&conn->call_mutex);
-  transport->requests_paused.store(true, std::memory_order_release);
+  if (!transport->requests_paused.exchange(true, std::memory_order_acq_rel)) {
+    bump_h2_state_generation();
+  }
   pthread_mutex_unlock(&conn->call_mutex);
   return conn->closed ? -1 : 0;
 }
@@ -2268,7 +2319,9 @@ int lupine_handoff_pause_requests(conn_t *conn) {
 void lupine_handoff_resume_requests(conn_t *conn) {
   auto *transport = static_cast<h2_transport *>(conn->http2);
   pthread_mutex_lock(&conn->async_mutex);
-  transport->requests_paused.store(false, std::memory_order_release);
+  if (transport->requests_paused.exchange(false, std::memory_order_acq_rel)) {
+    bump_h2_state_generation();
+  }
   pthread_cond_broadcast(&conn->async_cond);
   pthread_mutex_unlock(&conn->async_mutex);
 }

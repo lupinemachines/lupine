@@ -4,6 +4,7 @@
 #include "rpc.h"
 
 #include <string>
+#include <vector>
 
 #if defined(__GNUC__) && !defined(_WIN32)
 #define LUPINE_TRANSPORT_INTERNAL __attribute__((visibility("hidden")))
@@ -102,6 +103,36 @@ lupine_client_transport_shared_host(conn_t *conn);
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
                                        size_t bytes);
+
+// Point-in-time snapshot of one configured server connection in the transport
+// pool. Captures transport + HTTP/2 state atomically under the transport lock.
+struct lupine_client_server_snapshot {
+  unsigned int index = 0;
+  lupine_client_endpoint endpoint;
+  conn_t *conn = nullptr;
+  bool closed = true;
+  bool tls_enabled = false;
+  std::string tls_version;
+  bool shm_lanes_attached = false;
+  bool hairpin = false;
+  bool shared_host_active = false;
+  bool bulk_dialed = false;
+  bool bulk_failed = false;
+  bool bulk_raw = false;
+  bool bulk_tunneled = false;
+  unsigned int bulk_lane_count = 0;
+  size_t va_arena_bytes = 0;
+  int first_async_error = 0;
+  rpc_http2_connection_info h2;
+};
+
+// Monotonic counter incremented when the transport fleet opens or closes.
+LUPINE_TRANSPORT_INTERNAL uint64_t lupine_client_transport_open_generation();
+// Monotonic counter incremented on fleet open, close, or connection drop.
+LUPINE_TRANSPORT_INTERNAL uint64_t lupine_client_transport_state_generation();
+// Captures a consistent snapshot of all servers in the current transport pool.
+LUPINE_TRANSPORT_INTERNAL std::vector<lupine_client_server_snapshot>
+lupine_client_transport_snapshot_servers();
 
 #undef LUPINE_TRANSPORT_INTERNAL
 
