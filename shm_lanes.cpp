@@ -369,10 +369,9 @@ int ring_read(lanes &l, ring_ctl &r, const unsigned char *ring,
     if (copied >= size) {
       break;
     }
-    uint32_t ended_state = r.ended.load(std::memory_order_acquire);
-    if (ended_state != 0 && r.head.load(std::memory_order_acquire) == tail) {
-      return ended_state == 2 ? LUPINE_RPC_HTTP2_STREAM_REFUSED
-                              : LUPINE_RPC_HTTP2_STREAM_END;
+    if (r.ended.load(std::memory_order_acquire) != 0 &&
+        r.head.load(std::memory_order_acquire) == tail) {
+      return LUPINE_RPC_HTTP2_STREAM_END;
     }
     if (!wait_for(
             l, r.data_seq, r.reader_sleeping,
@@ -778,11 +777,6 @@ void lupine_shm_lane_terminate(conn_t *conn, uint64_t lane_id) {
     } else {
       end(slot->up);
     }
-    // If the server rejected this slot, release it back to free now that the
-    // owning client thread is terminating and no longer reads from it.
-    uint32_t rejected_state = 3;
-    (void)slot->state.compare_exchange_strong(rejected_state, 0,
-                                              std::memory_order_acq_rel);
   }
   l->by_lane.erase(existing);
 }
@@ -808,8 +802,7 @@ int lupine_shm_lane_write(conn_t *conn, int32_t stream_id,
                           rpc_write_cursor *cursors, size_t count) {
   lanes *l = lanes_of(conn);
   slot_ctl *slot = slot_for(l, stream_id);
-  if (slot == nullptr || closed(*l) ||
-      (!l->server && slot->state.load(std::memory_order_acquire) == 3)) {
+  if (slot == nullptr || closed(*l)) {
     return -1;
   }
   return ring_write(*l, index_of(stream_id), *slot, cursors, count);
@@ -824,20 +817,5 @@ int lupine_shm_lane_end(conn_t *conn, int32_t stream_id) {
   end(slot->down);
   // The lane's worker is done with the slot; the client may open it again.
   slot->state.store(0, std::memory_order_release);
-  return 0;
-}
-
-int lupine_shm_lane_reject(conn_t *conn, int32_t stream_id) {
-  lanes *l = lanes_of(conn);
-  slot_ctl *slot = slot_for(l, stream_id);
-  if (slot == nullptr || !l->server) {
-    return -1;
-  }
-  // Mark state=3 (rejected) rather than 0 (free) so another client thread
-  // cannot reuse and reset this slot before the rejected reader observes
-  // down.ended == 2. lupine_shm_lane_terminate returns state 3 to 0.
-  slot->state.store(3, std::memory_order_release);
-  slot->down.ended.store(2, std::memory_order_release);
-  bump(slot->down.data_seq);
   return 0;
 }

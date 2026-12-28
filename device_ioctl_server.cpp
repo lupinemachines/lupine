@@ -76,8 +76,8 @@ void release(conn_t *conn, uint64_t token) {
     erased = descriptors.erase(token) != 0;
   }
   if (erased) {
-    (void)lupine_quota_untrack_sidecar(
-        conn, lupine_sidecar_kind::device_ioctl_fd, token);
+    (void)lupine_quota_take_sidecar(conn, lupine_sidecar_kind::device_ioctl_fd,
+                                    token);
   }
 }
 bool is_target_fd(int fd, const char *expected) {

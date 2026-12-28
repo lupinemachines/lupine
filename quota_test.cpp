@@ -187,7 +187,8 @@ void test_unconfigured_fast_path() {
 
   conn_t conn{};
   rpc_conn_init(&conn, LUPINE_INVALID_SOCKET, 1);
-  assert(lupine_quota_register_session(&conn, "unconfigured") == -1);
+  assert(lupine_quota_register_session(&conn, "unconfigured"));
+  assert(conn.quota_slot == -1);
   assert(lupine_quota_try_acquire(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
                                   1ull << 40));
   lupine_quota_unregister_session(&conn);
@@ -218,9 +219,10 @@ void test_enforcement_tracking_and_metrics() {
   rpc_conn_init(&conn_a, LUPINE_INVALID_SOCKET, 1);
   rpc_conn_init(&conn_b, LUPINE_INVALID_SOCKET, 1);
 
-  int slot_a = lupine_quota_register_session(&conn_a, "session-a");
-  int slot_b = lupine_quota_register_session(&conn_b, "session-b");
-  assert(slot_a >= 0 && slot_b >= 0 && slot_a != slot_b);
+  assert(lupine_quota_register_session(&conn_a, "session-a"));
+  assert(lupine_quota_register_session(&conn_b, "session-b"));
+  assert(conn_a.quota_slot >= 0 && conn_b.quota_slot >= 0 &&
+         conn_a.quota_slot != conn_b.quota_slot);
 
   // GPU memory enforcement on A while B stays isolated.
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES, 600));
@@ -238,29 +240,43 @@ void test_enforcement_tracking_and_metrics() {
          3000);
 
   // Untracking frees exact bytes; duplicate untrack does not underflow.
-  assert(lupine_quota_untrack_device_alloc(&conn_a, 0x1000) == 600);
-  assert(lupine_quota_untrack_device_alloc(&conn_a, 0x1000) == 0);
+  auto rec = lupine_quota_take_device_alloc(&conn_a, 0x1000);
+  assert(rec.bytes == 600);
+  assert(lupine_quota_take_device_alloc(&conn_a, 0x1000).bytes == 0);
   assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
          0);
 
-  // Host staging, handles, context cleanup, sidecars, callbacks, lanes, reqs.
+  // Host staging, handles, context cleanup (including context-bound host
+  // allocs), sidecars, callbacks, lanes, reqs.
   assert(
-      lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HOST_STAGING_BYTES, 512));
-  lupine_quota_track_host_alloc(&conn_a, 0x3000, 512);
+      lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HOST_STAGING_BYTES, 256));
+  lupine_quota_track_host_alloc(&conn_a, 0x3000, 256, 0xC1);
+  assert(
+      lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HOST_STAGING_BYTES, 256));
+  lupine_quota_track_host_alloc(&conn_a, 0x3100, 256, 0xC2);
   assert(
       !lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HOST_STAGING_BYTES, 1));
-  assert(lupine_quota_untrack_host_alloc(&conn_a, 0x3000) == 512);
+  assert(lupine_quota_take_host_alloc(&conn_a, 0x3100).bytes == 256);
 
-  // Context-scoped handles & allocations released on context teardown.
+  // Multi-context teardown: releasing 0xC1 releases 0xC1's device, host, and
+  // handle charges without touching 0xC2's live allocations.
+  assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES, 200));
+  lupine_quota_track_device_alloc(&conn_a, 0x1100, 200, 0xC2);
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HANDLES, 1));
   lupine_quota_track_handle(&conn_a, lupine_handle_kind::stream, 101, 0xC1);
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HANDLES, 1));
   lupine_quota_track_handle(&conn_a, lupine_handle_kind::array, 102, 0xC1, 256);
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES, 256));
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HANDLES, 1));
-  lupine_quota_track_handle(&conn_a, lupine_handle_kind::event, 103, 0xC1);
+  lupine_quota_track_handle(&conn_a, lupine_handle_kind::event, 103, 0xC2);
   assert(!lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_HANDLES, 1));
   lupine_quota_release_context_resources(&conn_a, 0xC1);
+  assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_HANDLES) == 1);
+  assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         200);
+  assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_HOST_STAGING_BYTES) ==
+         0);
+  lupine_quota_release_context_resources(&conn_a, 0xC2);
   assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_HANDLES) == 0);
   assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
          0);
@@ -271,8 +287,8 @@ void test_enforcement_tracking_and_metrics() {
   assert(lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_SIDECAR_OBJECTS, 1));
   lupine_quota_track_sidecar(&conn_a, lupine_sidecar_kind::device_ioctl_fd, 2);
   assert(!lupine_quota_try_acquire(&conn_a, LUPINE_QUOTA_SIDECAR_OBJECTS, 1));
-  assert(lupine_quota_untrack_sidecar(&conn_a,
-                                      lupine_sidecar_kind::device_ioctl_fd, 1));
+  assert(lupine_quota_take_sidecar(&conn_a,
+                                   lupine_sidecar_kind::device_ioctl_fd, 1));
   assert(lupine_quota_current_usage(&conn_a, LUPINE_QUOTA_SIDECAR_OBJECTS) ==
          1);
 
@@ -343,7 +359,7 @@ void test_concurrent_contention() {
 
   conn_t conn{};
   rpc_conn_init(&conn, LUPINE_INVALID_SOCKET, 1);
-  assert(lupine_quota_register_session(&conn, "concurrent") >= 0);
+  assert(lupine_quota_register_session(&conn, "concurrent"));
 
   std::atomic<uint64_t> max_observed{0};
   std::atomic<uint64_t> rejected{0};
@@ -393,7 +409,7 @@ void test_fork_crash_cleanup() {
     close(pipefd[0]);
     conn_t child_conn{};
     rpc_conn_init(&child_conn, LUPINE_INVALID_SOCKET, 1);
-    assert(lupine_quota_register_session(&child_conn, "crashing-child") >= 0);
+    assert(lupine_quota_register_session(&child_conn, "crashing-child"));
     assert(lupine_quota_try_acquire(&child_conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
                                     2048));
     assert(!lupine_quota_try_acquire(&child_conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
@@ -434,6 +450,98 @@ void test_fork_crash_cleanup() {
 }
 #endif
 
+void test_free_reuse_vmm_and_fail_closed() {
+  lupine_quota_config cfg;
+  cfg.defaults.set(LUPINE_QUOTA_GPU_MEMORY_BYTES, 4096);
+  cfg.defaults.set(LUPINE_QUOTA_HANDLES, 8);
+  assert(lupine_quota_initialize(cfg));
+
+  // Unregistered connection must fail closed when quotas are active.
+  conn_t unreg{};
+  rpc_conn_init(&unreg, LUPINE_INVALID_SOCKET, 1);
+  assert(!lupine_quota_try_acquire(&unreg, LUPINE_QUOTA_GPU_MEMORY_BYTES, 16));
+  rpc_conn_destroy(&unreg);
+
+  conn_t conn{};
+  rpc_conn_init(&conn, LUPINE_INVALID_SOCKET, 1);
+  assert(lupine_quota_register_session(&conn, "vmm-and-race"));
+
+  // Free-vs-reuse race: take BEFORE driver free allows a concurrent alloc of
+  // the exact same address without losing the new live record.
+  assert(lupine_quota_try_acquire(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 1000));
+  lupine_quota_track_device_alloc(&conn, 0xdeadbeef, 1000, 0xC1);
+  auto taken = lupine_quota_take_device_alloc(&conn, 0xdeadbeef);
+  assert(taken.bytes == 1000);
+  // Concurrent thread immediately reuses 0xdeadbeef for a 2000-byte allocation.
+  assert(lupine_quota_try_acquire(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 2000));
+  lupine_quota_track_device_alloc(&conn, 0xdeadbeef, 2000, 0xC1);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         2000);
+  // Even if the first free failed and tried to restore, it must not clobber
+  // the live 2000-byte record.
+  lupine_quota_restore_device_alloc(&conn, 0xdeadbeef, taken);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         2000);
+  assert(lupine_quota_take_device_alloc(&conn, 0xdeadbeef).bytes == 2000);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) == 0);
+
+  // VMM map-then-release: physical GPU memory stays charged until both handle
+  // release AND VA unmap complete.
+  assert(lupine_quota_try_acquire(&conn, LUPINE_QUOTA_HANDLES, 1));
+  assert(lupine_quota_try_acquire(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 2048));
+  lupine_quota_track_vmm_alloc(&conn, 0x5555, 2048);
+  lupine_quota_track_vmm_map(&conn, 0x700000, 2048, 0x5555);
+  auto rel = lupine_quota_take_vmm_handle(&conn, 0x5555);
+  assert(rel.released_handle && !rel.released_bytes);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_HANDLES) == 0);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         2048);
+  auto unm = lupine_quota_take_vmm_unmap(&conn, 0x700000);
+  assert(unm.found && unm.released_bytes && unm.bytes == 2048);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) == 0);
+  // Rollback if cuMemUnmap failed restores the mapping and GPU memory charge.
+  lupine_quota_restore_vmm_unmap(&conn, unm);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         2048);
+  (void)lupine_quota_take_vmm_unmap(&conn, 0x700000);
+  assert(lupine_quota_current_usage(&conn, LUPINE_QUOTA_GPU_MEMORY_BYTES) == 0);
+
+  // Slot generation validation: stale conn handle cannot affect a new session
+  // that reuses the same slot index.
+  conn_t stale_copy = conn;
+  lupine_quota_unregister_session(&conn);
+  conn_t fresh{};
+  rpc_conn_init(&fresh, LUPINE_INVALID_SOCKET, 1);
+  assert(lupine_quota_register_session(&fresh, "fresh-session"));
+  assert(fresh.quota_slot == stale_copy.quota_slot);
+  assert(fresh.quota_generation != stale_copy.quota_generation);
+  assert(lupine_quota_try_acquire(&fresh, LUPINE_QUOTA_GPU_MEMORY_BYTES, 512));
+  lupine_quota_release(&stale_copy, LUPINE_QUOTA_GPU_MEMORY_BYTES, 512);
+  assert(lupine_quota_current_usage(&fresh, LUPINE_QUOTA_GPU_MEMORY_BYTES) ==
+         512);
+  assert(!lupine_quota_try_acquire(&stale_copy, LUPINE_QUOTA_GPU_MEMORY_BYTES,
+                                   16, false));
+  lupine_quota_unregister_session(&fresh);
+  rpc_conn_destroy(&conn);
+  rpc_conn_destroy(&fresh);
+
+  // Prometheus UTF-8 sanitization replaces invalid UTF-8 sequences cleanly.
+  const char bad_utf8[] = {'o',
+                           'k',
+                           '-',
+                           static_cast<char>(0xff),
+                           static_cast<char>(0xfe),
+                           '"',
+                           '\\',
+                           '\n',
+                           'z',
+                           '\0'};
+  std::string esc = lupine_quota_prometheus_escape(bad_utf8);
+  assert(esc == "ok-??\\\"\\\\\\nz");
+
+  lupine_quota_shutdown();
+}
+
 } // namespace
 
 int main() {
@@ -441,6 +549,7 @@ int main() {
   test_config_and_precedence();
   test_unconfigured_fast_path();
   test_enforcement_tracking_and_metrics();
+  test_free_reuse_vmm_and_fail_closed();
   test_concurrent_contention();
 #ifndef _WIN32
   test_fork_crash_cleanup();

@@ -89,7 +89,6 @@ struct h2_stream {
   size_t read_remaining = 0;
   pthread_cond_t read_ready = PTHREAD_COND_INITIALIZER;
   bool closed = false;
-  bool refused = false;
   bool remote_end = false;
   bool response_received = false;
   bool response_sent = false;
@@ -777,14 +776,10 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
   return 0;
 }
 
-int h2_on_stream_close_callback(nghttp2_session *, int32_t stream_id,
-                                uint32_t error_code, void *user_data) {
+int h2_on_stream_close_callback(nghttp2_session *, int32_t stream_id, uint32_t,
+                                void *user_data) {
   auto *transport = static_cast<h2_transport *>(user_data);
   h2_stream &stream = h2_get_stream(transport, stream_id);
-  if (error_code == NGHTTP2_REFUSED_STREAM ||
-      error_code == NGHTTP2_ENHANCE_YOUR_CALM) {
-    stream.refused = true;
-  }
   if (transport->encoding == &stream) {
     stream.encoder = nullptr; // Its encoding thread frees it.
   }
@@ -1728,8 +1723,7 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
       stream.remote_end &&
       (stream.recv_encoding != h2_encoding::zstd || stream.decoder_finished);
   if (transport->transport_failed || stream.closed || stream.remote_end) {
-    int result = stream.refused ? LUPINE_RPC_HTTP2_STREAM_REFUSED
-                                : (ended ? LUPINE_RPC_HTTP2_STREAM_END : -1);
+    int result = ended ? LUPINE_RPC_HTTP2_STREAM_END : -1;
     pthread_mutex_unlock(&transport->session_mutex);
     return result;
   }
@@ -1774,8 +1768,6 @@ int rpc_http2_read_stream(conn_t *conn, int32_t stream_id, void *data,
   int result = -1;
   if (complete) {
     result = 0;
-  } else if (stream.refused) {
-    result = LUPINE_RPC_HTTP2_STREAM_REFUSED;
   } else if (stream.remote_end && (stream.recv_encoding != h2_encoding::zstd ||
                                    stream.decoder_finished)) {
     result = LUPINE_RPC_HTTP2_STREAM_END;
@@ -1908,39 +1900,6 @@ int rpc_http2_end_stream(conn_t *conn, int32_t stream_id) {
   pthread_mutex_lock(&transport->session_mutex);
   int result = h2_end_stream_locked(transport, stream_id);
   pthread_mutex_unlock(&transport->session_mutex);
-  return result == 0 ? 0 : -1;
-}
-
-int rpc_http2_reject_stream(conn_t *conn, int32_t stream_id,
-                            uint32_t error_code) {
-  if (lupine_shm_lane_stream(stream_id)) {
-    return lupine_shm_lane_reject(conn, stream_id);
-  }
-  if (conn == nullptr || conn->http2 == nullptr || stream_id < 0) {
-    return -1;
-  }
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  pthread_mutex_lock(&transport->session_mutex);
-  int result = -1;
-  if (transport->session != nullptr && !transport->transport_failed) {
-    h2_stream &stream = h2_get_stream(transport, stream_id);
-    stream.refused = true;
-    result = nghttp2_submit_rst_stream(transport->session, NGHTTP2_FLAG_NONE,
-                                       stream_id, error_code);
-    if (result == 0) {
-      result = h2_flush_session_locked(transport);
-    }
-  }
-  bool pending = !transport->write_busy && (!transport->outbound.empty() ||
-                                            !transport->flush_pending.empty());
-  if (pending) {
-    h2_note_output_ready_locked(transport);
-  }
-  pthread_mutex_unlock(&transport->session_mutex);
-  if (pending) {
-    transport->output_generation.fetch_add(1, std::memory_order_release);
-    pthread_cond_broadcast(&transport->writer_ready);
-  }
   return result == 0 ? 0 : -1;
 }
 

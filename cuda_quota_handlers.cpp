@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <limits>
 #include <type_traits>
+#include <vector>
 
 #include "codegen/gen_rpc_ids.h"
 #include "cuda_server.h"
@@ -39,36 +40,39 @@ template <typename T> bool read_opt(conn_t *conn, uint8_t *present, T *out) {
 
 template <typename T>
 int write_result(conn_t *conn, int req, const T &val, CUresult rv) {
-  if (rpc_write_start_response(conn, req) < 0 ||
-      rpc_write(conn, &val, sizeof(T)) < 0 ||
-      rpc_write(conn, &rv, sizeof(CUresult)) < 0 || rpc_write_end(conn) < 0) {
-    return -1;
-  }
-  return 0;
+  return rpc_write_start_response(conn, req) < 0 ||
+                 rpc_write(conn, &val, sizeof(T)) < 0 ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
 template <typename T>
 int write_opt_result(conn_t *conn, int req, uint8_t present, const T &val,
                      CUresult rv) {
-  if (rpc_write_start_response(conn, req) < 0 ||
-      (present && rpc_write(conn, &val, sizeof(T)) < 0) ||
-      rpc_write(conn, &rv, sizeof(CUresult)) < 0 || rpc_write_end(conn) < 0) {
-    return -1;
-  }
-  return 0;
+  return rpc_write_start_response(conn, req) < 0 ||
+                 (present && rpc_write(conn, &val, sizeof(T)) < 0) ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
 int write_void_result(conn_t *conn, int req, CUresult rv) {
   if (lupine_unanswered(conn, rv)) {
     return 0;
   }
-  if (rpc_write_start_response(conn, req) < 0 ||
-      rpc_write(conn, &rv, sizeof(CUresult)) < 0 || rpc_write_end(conn) < 0) {
-    return -1;
-  }
-  return 0;
+  return rpc_write_start_response(conn, req) < 0 ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
+// Race-safe destroy: untrack BEFORE calling driver destroy so a concurrent
+// lane reusing the same handle value cannot lose its live record; restore on
+// failure.
 template <typename HandleT, typename CallFn>
 int quota_destroy_handle(conn_t *conn, lupine_handle_kind kind, CallFn &&fn) {
   HandleT h{};
@@ -76,10 +80,12 @@ int quota_destroy_handle(conn_t *conn, lupine_handle_kind kind, CallFn &&fn) {
   if (!read_val(conn, &h) || (req = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  CUresult rv = fn(h);
   uint64_t key = handle_to_u64(h);
-  if (rv == CUDA_SUCCESS && key != 0) {
-    (void)lupine_quota_untrack_handle(conn, kind, key);
+  auto taken = key != 0 ? lupine_quota_take_handle(conn, kind, key)
+                        : lupine_quota_handle_record{};
+  CUresult rv = fn(h);
+  if (rv != CUDA_SUCCESS && taken.found) {
+    lupine_quota_restore_handle(conn, kind, key, taken);
   }
   return write_void_result(conn, req, rv);
 }
@@ -203,6 +209,19 @@ uint64_t estimate_mipmapped_array_bytes(const CUDA_ARRAY3D_DESCRIPTOR *desc,
              : base + extra;
 }
 
+struct graph_mem_alloc_quota_token {
+  conn_t *conn = nullptr;
+  uint64_t bytes = 0;
+};
+
+void CUDA_CB release_graph_mem_alloc_quota(void *opaque) {
+  auto *tok = static_cast<graph_mem_alloc_quota_token *>(opaque);
+  if (tok->bytes != 0) {
+    lupine_quota_release(tok->conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, tok->bytes);
+  }
+  delete tok;
+}
+
 int quota_handle_cuMemGetInfo_v2(conn_t *conn) {
   uint8_t free_present = 0, total_present = 0;
   size_t free_bytes{}, total_bytes{};
@@ -232,13 +251,15 @@ int quota_handle_cuMemGetInfo_v2(conn_t *conn) {
       }
     }
   }
-  if (rpc_write_start_response(conn, req) < 0 ||
-      (free_present && rpc_write(conn, &free_bytes, sizeof(size_t)) < 0) ||
-      (total_present && rpc_write(conn, &total_bytes, sizeof(size_t)) < 0) ||
-      rpc_write(conn, &rv, sizeof(CUresult)) < 0 || rpc_write_end(conn) < 0) {
-    return -1;
-  }
-  return 0;
+  return rpc_write_start_response(conn, req) < 0 ||
+                 (free_present &&
+                  rpc_write(conn, &free_bytes, sizeof(size_t)) < 0) ||
+                 (total_present &&
+                  rpc_write(conn, &total_bytes, sizeof(size_t)) < 0) ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
 int quota_handle_cuMemAlloc_v2(conn_t *conn) {
@@ -274,11 +295,13 @@ int quota_handle_cuMemAllocPitch_v2(conn_t *conn) {
   if (!mem_guard) {
     rv = CUDA_ERROR_OUT_OF_MEMORY;
   } else {
-    size_t local_pitch = pPitch;
-    rv = cuMemAllocPitch_v2(dptr_present ? &dptr : nullptr, &local_pitch,
-                            WidthInBytes, Height, ElementSizeBytes);
+    // Preserve exact null-pitch semantics when pPitch_present == 0.
+    rv = cuMemAllocPitch_v2(dptr_present ? &dptr : nullptr,
+                            pPitch_present ? &pPitch : nullptr, WidthInBytes,
+                            Height, ElementSizeBytes);
     if (rv == CUDA_SUCCESS && dptr_present && dptr != 0) {
-      uint64_t actual_bytes = safe_mul(local_pitch, Height);
+      uint64_t actual_bytes =
+          pPitch_present ? safe_mul(pPitch, Height) : min_bytes;
       bool ok = true;
       if (actual_bytes > min_bytes) {
         ok = lupine_quota_try_acquire(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
@@ -292,22 +315,21 @@ int quota_handle_cuMemAllocPitch_v2(conn_t *conn) {
         dptr = 0;
         rv = CUDA_ERROR_OUT_OF_MEMORY;
       } else {
-        if (pPitch_present) {
-          pPitch = local_pitch;
-        }
         mem_guard.commit();
         lupine_quota_track_device_alloc(conn, static_cast<uint64_t>(dptr),
                                         actual_bytes, current_context_key());
       }
     }
   }
-  if (rpc_write_start_response(conn, req) < 0 ||
-      (dptr_present && rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0) ||
-      (pPitch_present && rpc_write(conn, &pPitch, sizeof(size_t)) < 0) ||
-      rpc_write(conn, &rv, sizeof(CUresult)) < 0 || rpc_write_end(conn) < 0) {
-    return -1;
-  }
-  return 0;
+  return rpc_write_start_response(conn, req) < 0 ||
+                 (dptr_present &&
+                  rpc_write(conn, &dptr, sizeof(CUdeviceptr)) < 0) ||
+                 (pPitch_present &&
+                  rpc_write(conn, &pPitch, sizeof(size_t)) < 0) ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
 int quota_handle_cuMemAllocHost_v2(conn_t *conn) {
@@ -319,8 +341,7 @@ int quota_handle_cuMemAllocHost_v2(conn_t *conn) {
     return -1;
   }
   CUresult rv;
-  auto host_guard = lupine_quota_acquire_guard(
-      conn, LUPINE_QUOTA_HOST_STAGING_BYTES, bytesize);
+  auto host_guard = lupine_acquire_host_staging_guard(conn, bytesize);
   if (!host_guard) {
     rv = CUDA_ERROR_OUT_OF_MEMORY;
   } else {
@@ -328,7 +349,7 @@ int quota_handle_cuMemAllocHost_v2(conn_t *conn) {
     if (rv == CUDA_SUCCESS && pp != nullptr) {
       host_guard.commit();
       lupine_quota_track_host_alloc(conn, reinterpret_cast<uintptr_t>(pp),
-                                    bytesize);
+                                    bytesize, current_context_key());
     }
   }
   return write_result(conn, req, pp, rv);
@@ -375,9 +396,13 @@ int quota_handle_cuMemFreeAsync(conn_t *conn) {
       (req = rpc_read_end(conn)) < 0) {
     return -1;
   }
+  auto taken =
+      dptr != 0
+          ? lupine_quota_take_device_alloc(conn, static_cast<uint64_t>(dptr))
+          : lupine_quota_alloc_record{};
   CUresult rv = cuMemFreeAsync(dptr, hStream);
-  if (rv == CUDA_SUCCESS && dptr != 0) {
-    (void)lupine_quota_untrack_device_alloc(conn, static_cast<uint64_t>(dptr));
+  if (rv != CUDA_SUCCESS && taken.bytes != 0) {
+    lupine_quota_restore_device_alloc(conn, static_cast<uint64_t>(dptr), taken);
   }
   return write_void_result(conn, req, rv);
 }
@@ -394,11 +419,140 @@ int quota_handle_cuMemCreate(conn_t *conn) {
       (req = rpc_read_end(conn)) < 0) {
     return -1;
   }
-  return quota_create_opt_handle(
-      conn, req, lupine_handle_kind::mem_handle, false, handle_present, handle,
-      size, [&](CUmemGenericAllocationHandle *h) {
-        return cuMemCreate(h, size, prop_present ? &prop : nullptr, flags);
-      });
+  CUresult rv;
+  auto handle_guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HANDLES, 1);
+  auto mem_guard = handle_guard ? lupine_quota_acquire_guard(
+                                      conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, size)
+                                : lupine_quota_guard();
+  if (!handle_guard || !mem_guard) {
+    rv = CUDA_ERROR_OUT_OF_MEMORY;
+  } else {
+    rv = cuMemCreate(handle_present ? &handle : nullptr, size,
+                     prop_present ? &prop : nullptr, flags);
+    if (rv == CUDA_SUCCESS && handle_present && handle != 0) {
+      handle_guard.commit();
+      mem_guard.commit();
+      lupine_quota_track_vmm_alloc(conn, static_cast<uint64_t>(handle), size);
+    }
+  }
+  return write_opt_result(conn, req, handle_present, handle, rv);
+}
+
+int quota_handle_cuMemRelease(conn_t *conn) {
+  CUmemGenericAllocationHandle handle{};
+  int req;
+  if (!read_val(conn, &handle) || (req = rpc_read_end(conn)) < 0) {
+    return -1;
+  }
+  auto tok =
+      handle != 0
+          ? lupine_quota_take_vmm_handle(conn, static_cast<uint64_t>(handle))
+          : lupine_quota_vmm_release_token{};
+  CUresult rv = cuMemRelease(handle);
+  if (rv != CUDA_SUCCESS && (tok.released_handle || tok.released_bytes)) {
+    lupine_quota_restore_vmm_handle(conn, tok);
+  }
+  return write_void_result(conn, req, rv);
+}
+
+int quota_handle_cuMemMap(conn_t *conn) {
+  CUdeviceptr ptr{};
+  size_t size{}, offset{};
+  CUmemGenericAllocationHandle handle{};
+  unsigned long long flags{};
+  int req;
+  if (!read_val(conn, &ptr) || !read_val(conn, &size) ||
+      !read_val(conn, &offset) || !read_val(conn, &handle) ||
+      !read_val(conn, &flags) || (req = rpc_read_end(conn)) < 0) {
+    return -1;
+  }
+  CUresult rv = cuMemMap(ptr, size, offset, handle, flags);
+  if (rv == CUDA_SUCCESS && ptr != 0 && handle != 0) {
+    lupine_quota_track_vmm_map(conn, static_cast<uint64_t>(ptr), size,
+                               static_cast<uint64_t>(handle));
+  }
+  return write_void_result(conn, req, rv);
+}
+
+int quota_handle_cuMemUnmap(conn_t *conn) {
+  CUdeviceptr ptr{};
+  size_t size{};
+  int req;
+  if (!read_val(conn, &ptr) || !read_val(conn, &size) ||
+      (req = rpc_read_end(conn)) < 0) {
+    return -1;
+  }
+  auto tok = ptr != 0
+                 ? lupine_quota_take_vmm_unmap(conn, static_cast<uint64_t>(ptr))
+                 : lupine_quota_vmm_unmap_token{};
+  CUresult rv = cuMemUnmap(ptr, size);
+  if (rv != CUDA_SUCCESS && tok.found) {
+    lupine_quota_restore_vmm_unmap(conn, tok);
+  }
+  return write_void_result(conn, req, rv);
+}
+
+int quota_handle_cuGraphAddMemAllocNode(conn_t *conn) {
+  uint8_t phGraphNode_present = 0;
+  CUgraphNode phGraphNode{};
+  CUgraph hGraph{};
+  size_t numDependencies{};
+  lupine_scratch_buffer<256> deps_buf;
+  CUgraphNode *dependencies = nullptr;
+  uint8_t dependencies_null = 0;
+  CUDA_MEM_ALLOC_NODE_PARAMS nodeParams{};
+  lupine_scratch_buffer<256> access_buf;
+  int req;
+  if (!read_opt(conn, &phGraphNode_present, &phGraphNode) ||
+      !read_val(conn, &hGraph) || !read_val(conn, &numDependencies) ||
+      !read_val(conn, &dependencies_null) ||
+      (!dependencies_null &&
+       deps_buf.read_array(conn, dependencies, numDependencies,
+                           sizeof(const CUgraphNode), false) < 0) ||
+      !read_val(conn, &nodeParams) ||
+      access_buf.read_into(conn, nodeParams.accessDescs,
+                           static_cast<size_t>(nodeParams.accessDescCount),
+                           sizeof(*nodeParams.accessDescs)) < 0 ||
+      (req = rpc_read_end(conn)) < 0) {
+    return -1;
+  }
+  lupine_graph_push_dependencies(dependencies, numDependencies);
+  CUresult rv;
+  auto mem_guard = lupine_quota_acquire_guard(
+      conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, nodeParams.bytesize);
+  if (!mem_guard) {
+    rv = CUDA_ERROR_OUT_OF_MEMORY;
+  } else {
+    rv = cuGraphAddMemAllocNode(phGraphNode_present ? &phGraphNode : nullptr,
+                                hGraph, dependencies, numDependencies,
+                                &nodeParams);
+    if (rv == CUDA_SUCCESS && mem_guard.amount() != 0 && hGraph != nullptr) {
+      auto *tok = new graph_mem_alloc_quota_token{conn, mem_guard.amount()};
+      CUuserObject obj = nullptr;
+      if (cuUserObjectCreate(&obj, tok, release_graph_mem_alloc_quota, 1,
+                             CU_USER_OBJECT_NO_DESTRUCTOR_SYNC) ==
+              CUDA_SUCCESS &&
+          cuGraphRetainUserObject(hGraph, obj, 1, CU_GRAPH_USER_OBJECT_MOVE) ==
+              CUDA_SUCCESS) {
+        mem_guard.commit();
+      } else {
+        if (obj != nullptr) {
+          (void)cuUserObjectRelease(obj, 1);
+        } else {
+          delete tok;
+        }
+        mem_guard.commit();
+      }
+    }
+  }
+  return rpc_write_start_response(conn, req) < 0 ||
+                 (phGraphNode_present &&
+                  rpc_write(conn, &phGraphNode, sizeof(CUgraphNode)) < 0) ||
+                 rpc_write(conn, &nodeParams, sizeof(nodeParams)) < 0 ||
+                 rpc_write(conn, &rv, sizeof(CUresult)) < 0 ||
+                 rpc_write_end(conn) < 0
+             ? -1
+             : 0;
 }
 
 int quota_handle_cuArrayCreate_v2(conn_t *conn) {
@@ -651,7 +805,6 @@ int quota_handle_cuGreenCtxStreamCreate(conn_t *conn) {
                                          Name);                                \
   }
 
-DEFINE_DESTROY_HANDLER(cuMemRelease, CUmemGenericAllocationHandle, mem_handle)
 DEFINE_DESTROY_HANDLER(cuArrayDestroy, CUarray, array)
 DEFINE_DESTROY_HANDLER(cuMipmappedArrayDestroy, CUmipmappedArray,
                        mipmapped_array)
@@ -692,6 +845,12 @@ RequestHandler lupine_cuda_quota_handler_lookup(int op) {
     return quota_handle_cuMemCreate;
   case RPC_cuMemRelease:
     return quota_handle_cuMemRelease;
+  case RPC_cuMemMap:
+    return quota_handle_cuMemMap;
+  case RPC_cuMemUnmap:
+    return quota_handle_cuMemUnmap;
+  case RPC_cuGraphAddMemAllocNode:
+    return quota_handle_cuGraphAddMemAllocNode;
   case RPC_cuArrayCreate_v2:
     return quota_handle_cuArrayCreate_v2;
   case RPC_cuArray3DCreate_v2:
@@ -759,6 +918,7 @@ bool lupine_cuda_op_exempt_from_request_quota(int op) {
   case RPC_cuMemFreeHost:
   case RPC_cuMemFreeAsync:
   case RPC_cuMemRelease:
+  case RPC_cuMemUnmap:
   case RPC_cuArrayDestroy:
   case RPC_cuMipmappedArrayDestroy:
   case RPC_cuModuleUnload:
@@ -791,8 +951,4 @@ bool lupine_cuda_op_exempt_from_request_quota(int op) {
   default:
     return false;
   }
-}
-
-void lupine_cuda_note_async_quota_error(conn_t *conn) {
-  lupine_keep_async_error(conn, CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES);
 }

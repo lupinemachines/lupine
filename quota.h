@@ -44,25 +44,22 @@ enum class lupine_handle_kind : uint8_t {
 enum class lupine_sidecar_kind : uint8_t {
   device_ioctl_fd = 1,
   shared_host_mapping = 2,
+  ipc_broker_fd = 3,
 };
 
 constexpr size_t LUPINE_QUOTA_IDENTITY_MAX_BYTES = 256;
 
 struct lupine_quota_limits {
   uint64_t values[LUPINE_QUOTA_RESOURCE_COUNT] = {};
-  // Bitmask of resources explicitly specified in this rule (1u << resource).
-  // Allows an identity override to set a resource back to 0 (unlimited).
   uint32_t present_mask = 0;
 
   bool has(lupine_quota_resource resource) const {
     return (present_mask & (1u << static_cast<uint32_t>(resource))) != 0;
   }
-
   void set(lupine_quota_resource resource, uint64_t value) {
     values[static_cast<uint32_t>(resource)] = value;
     present_mask |= (1u << static_cast<uint32_t>(resource));
   }
-
   uint64_t get(lupine_quota_resource resource) const {
     return values[static_cast<uint32_t>(resource)];
   }
@@ -81,6 +78,33 @@ struct lupine_quota_config {
   lupine_quota_limits resolve(const char *identity) const;
 };
 
+struct lupine_quota_alloc_record {
+  uint64_t bytes = 0;
+  uint64_t context_key = 0;
+};
+
+struct lupine_quota_handle_record {
+  uint64_t context_key = 0;
+  uint64_t aux_gpu_bytes = 0;
+  bool found = false;
+};
+
+struct lupine_quota_vmm_release_token {
+  uint64_t handle = 0;
+  uint64_t bytes = 0;
+  bool released_handle = false;
+  bool released_bytes = false;
+};
+
+struct lupine_quota_vmm_unmap_token {
+  uint64_t ptr = 0;
+  uint64_t size = 0;
+  uint64_t handle = 0;
+  uint64_t bytes = 0;
+  bool found = false;
+  bool released_bytes = false;
+};
+
 // Fast-path flag: false when no quotas are configured (zero-overhead default).
 extern std::atomic<bool> g_lupine_quota_active;
 
@@ -89,8 +113,9 @@ inline bool lupine_quota_enabled() {
 }
 
 const char *lupine_quota_resource_name(lupine_quota_resource resource);
+std::string lupine_quota_prometheus_escape(const char *value);
 
-// Parsing helpers (exposed for unit tests and CLI handling).
+// Parsing helpers.
 bool lupine_quota_parse_bytes(const std::string &text, uint64_t *out);
 bool lupine_quota_parse_count(const std::string &text, uint64_t *out);
 bool lupine_quota_parse_file(const std::string &path,
@@ -105,16 +130,15 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
                                                 lupine_quota_config *config,
                                                 std::string *error);
 
-// Lifecycle: initialize once in server parent before fork (or lazily in
-// single-connection embedded mode).
+// Lifecycle.
 bool lupine_quota_initialize(const lupine_quota_config &config);
 bool lupine_quota_initialize_from_env_and_args(int argc, char **argv,
                                                std::string *error);
 void lupine_quota_shutdown();
 
-// Per-session registration and cleanup.
-int lupine_quota_register_session(conn_t *conn, const char *identity);
-void lupine_quota_update_session_identity(conn_t *conn, const char *identity);
+// Per-session registration and cleanup. Returns false if quotas are configured
+// and registration failed (caller must fail closed and reject the session).
+bool lupine_quota_register_session(conn_t *conn, const char *identity);
 void lupine_quota_unregister_session(conn_t *conn);
 void lupine_quota_unregister_pid(int64_t server_pid);
 
@@ -123,40 +147,71 @@ bool lupine_quota_try_acquire(conn_t *conn, lupine_quota_resource resource,
                               uint64_t amount, bool record_rejection = true);
 void lupine_quota_release(conn_t *conn, lupine_quota_resource resource,
                           uint64_t amount);
+void lupine_quota_record_rejection(conn_t *conn,
+                                   lupine_quota_resource resource);
 uint64_t lupine_quota_current_usage(conn_t *conn,
                                     lupine_quota_resource resource);
 uint64_t lupine_quota_effective_limit(conn_t *conn,
                                       lupine_quota_resource resource);
 
-// Exact allocation / handle / sidecar tracking for clean release and
-// deduplication. context_key may be 0 when not tied to a specific context.
+// Race-safe allocation / handle / sidecar tracking. Callers take (remove +
+// release) BEFORE invoking driver free/destroy, and restore if the driver call
+// fails, preventing a concurrent re-allocation of the same address/handle from
+// losing its live record.
 void lupine_quota_track_device_alloc(conn_t *conn, uint64_t key, uint64_t bytes,
                                      uint64_t context_key = 0);
-uint64_t lupine_quota_untrack_device_alloc(conn_t *conn, uint64_t key);
-void lupine_quota_track_host_alloc(conn_t *conn, uintptr_t key, uint64_t bytes);
-uint64_t lupine_quota_untrack_host_alloc(conn_t *conn, uintptr_t key);
+lupine_quota_alloc_record lupine_quota_take_device_alloc(conn_t *conn,
+                                                         uint64_t key);
+void lupine_quota_restore_device_alloc(conn_t *conn, uint64_t key,
+                                       const lupine_quota_alloc_record &rec);
+
+void lupine_quota_track_host_alloc(conn_t *conn, uintptr_t key, uint64_t bytes,
+                                   uint64_t context_key = 0);
+lupine_quota_alloc_record lupine_quota_take_host_alloc(conn_t *conn,
+                                                       uintptr_t key);
+void lupine_quota_restore_host_alloc(conn_t *conn, uintptr_t key,
+                                     const lupine_quota_alloc_record &rec);
 
 void lupine_quota_track_handle(conn_t *conn, lupine_handle_kind kind,
                                uint64_t handle, uint64_t context_key = 0,
                                uint64_t aux_gpu_bytes = 0);
-bool lupine_quota_untrack_handle(conn_t *conn, lupine_handle_kind kind,
+lupine_quota_handle_record lupine_quota_take_handle(conn_t *conn,
+                                                    lupine_handle_kind kind,
+                                                    uint64_t handle);
+void lupine_quota_restore_handle(conn_t *conn, lupine_handle_kind kind,
                                  uint64_t handle,
-                                 uint64_t *released_gpu_bytes = nullptr);
-// Releases remaining tracked device allocations and handles bound to a
-// destroyed/reset context.
+                                 const lupine_quota_handle_record &rec);
+
+// VMM backing lifecycle: physical GPU memory stays charged until both the
+// generic allocation handle is released AND all VA mappings are unmapped.
+void lupine_quota_track_vmm_alloc(conn_t *conn, uint64_t handle,
+                                  uint64_t bytes);
+lupine_quota_vmm_release_token lupine_quota_take_vmm_handle(conn_t *conn,
+                                                            uint64_t handle);
+void lupine_quota_restore_vmm_handle(
+    conn_t *conn, const lupine_quota_vmm_release_token &token);
+void lupine_quota_track_vmm_map(conn_t *conn, uint64_t ptr, uint64_t size,
+                                uint64_t handle);
+lupine_quota_vmm_unmap_token lupine_quota_take_vmm_unmap(conn_t *conn,
+                                                         uint64_t ptr);
+void lupine_quota_restore_vmm_unmap(conn_t *conn,
+                                    const lupine_quota_vmm_unmap_token &token);
+
+// Releases remaining tracked device allocations, host allocations, and handles
+// bound to a destroyed/reset context.
 void lupine_quota_release_context_resources(conn_t *conn, uint64_t context_key);
 
 void lupine_quota_track_sidecar(conn_t *conn, lupine_sidecar_kind kind,
                                 uint64_t handle);
-bool lupine_quota_untrack_sidecar(conn_t *conn, lupine_sidecar_kind kind,
+bool lupine_quota_take_sidecar(conn_t *conn, lupine_sidecar_kind kind,
+                               uint64_t handle);
+void lupine_quota_restore_sidecar(conn_t *conn, lupine_sidecar_kind kind,
                                   uint64_t handle);
 
-// Prometheus exposition format metrics for all active sessions and cumulative
-// rejection counters.
+// Prometheus exposition format metrics.
 std::string lupine_quota_render_metrics();
 
-// RAII reservation guard: automatically releases on destruction unless
-// commit() or release() is called.
+// RAII reservation guard: releases on destruction unless commit()/release().
 class lupine_quota_guard {
 public:
   lupine_quota_guard() = default;
@@ -192,8 +247,6 @@ public:
   explicit operator bool() const { return acquired_; }
   uint64_t amount() const { return amount_; }
 
-  // Keep the reservation active after scope exit (ownership transferred to a
-  // tracked allocation/handle/callback).
   void commit() {
     amount_ = 0;
     acquired_ = false;

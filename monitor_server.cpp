@@ -92,8 +92,7 @@ public:
   explicit shared_mutex_lock(pthread_mutex_t *mutex)
       : mutex_(mutex != nullptr && lock_shared_mutex(mutex) ? mutex : nullptr) {
   }
-  shared_mutex_lock(shared_mutex_lock &&other) noexcept
-      : mutex_(other.mutex_) {
+  shared_mutex_lock(shared_mutex_lock &&other) noexcept : mutex_(other.mutex_) {
     other.mutex_ = nullptr;
   }
   ~shared_mutex_lock() {
@@ -230,29 +229,9 @@ registry_snapshot snapshot_registry() {
   return result;
 }
 
-std::string prometheus_escape(const char *value) {
-  std::string result;
-  if (value == nullptr) {
-    return result;
-  }
-  for (const unsigned char *cursor =
-           reinterpret_cast<const unsigned char *>(value);
-       *cursor != '\0'; ++cursor) {
-    if (*cursor == '\\') {
-      result += "\\\\";
-    } else if (*cursor == '"') {
-      result += "\\\"";
-    } else if (*cursor == '\n') {
-      result += "\\n";
-    } else if (*cursor >= 0x20 && *cursor != 0x7f) {
-      result.push_back(static_cast<char>(*cursor));
-    }
-  }
-  return result;
-}
-
 std::string label(const char *name, const std::string &value) {
-  return std::string(name) + "=\"" + prometheus_escape(value.c_str()) + "\"";
+  return std::string(name) + "=\"" +
+         lupine_quota_prometheus_escape(value.c_str()) + "\"";
 }
 
 class nvml_session {
@@ -727,9 +706,6 @@ int handle_lupine_client_metadata(conn_t *conn) {
       terminate_strings(&metadata);
       std::string address = peer_address(conn->connfd);
       store_metadata(child_slot, metadata, address.c_str(), workload_id);
-      if (workload_id[0] != '\0') {
-        lupine_quota_update_session_identity(conn, workload_id);
-      }
     }
   }
   return rpc_read_end(conn) < 0 ? -1 : 0;

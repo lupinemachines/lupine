@@ -26,8 +26,8 @@
 #include <iterator>
 #include <memory>
 #include <mutex>
-#include <thread>
 #include <new>
+#include <thread>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -434,9 +434,10 @@ class lupine_htod_pipeline;
 // Lets a host buffer, or a pipeline's slots from fill sequence `first`, take
 // bulk chunks directly: returns the copy id the client pushes them under, or 0
 // when no raw bulk connection is open.
-static uint64_t lupine_open_bulk_landing(unsigned char *host, size_t bytes,
-                                         lupine_htod_pipeline *pipeline = nullptr,
-                                         uint32_t first = 0);
+static uint64_t
+lupine_open_bulk_landing(unsigned char *host, size_t bytes,
+                         lupine_htod_pipeline *pipeline = nullptr,
+                         uint32_t first = 0);
 // Waits for every byte when `pushed`, then forgets the landing; false when the
 // bytes cannot all arrive.
 static bool lupine_close_bulk_landing(uint64_t copy_id, bool pushed);
@@ -449,6 +450,7 @@ struct lupine_dtoh_staging {
   unsigned long long buffer_id = 0;
   // Bytes charged to LUPINE_QUOTA_HOST_STAGING_BYTES (0 if uncharged).
   size_t quota_bytes = 0;
+  conn_t *conn = nullptr;
 };
 
 // A delivery's copy id when it carries no bytes: the copy wrote the server's
@@ -491,8 +493,8 @@ static size_t lupine_dtoh_raw_bulk_threshold(conn_t *conn) {
   struct tcp_info info = {};
   socklen_t size = sizeof(info);
   if (getsockopt(conn->connfd, IPPROTO_TCP, TCP_INFO, &info, &size) == 0) {
-    threshold = std::clamp<size_t>(size_t{info.tcpi_rtt} * 4000, threshold,
-                                   4ull << 20);
+    threshold =
+        std::clamp<size_t>(size_t{info.tcpi_rtt} * 4000, threshold, 4ull << 20);
   }
 #else
   (void)conn;
@@ -657,6 +659,61 @@ static CUresult lupine_alloc_dtoh_host(conn_t *conn, CUstream stream,
   return result;
 }
 
+void lupine_evict_dtoh_staging_pool(conn_t *conn) {
+  std::vector<lupine_dtoh_staging> evicted;
+  {
+    std::lock_guard<std::mutex> lock(lupine_dtoh_staging_mutex());
+    auto &pool = lupine_dtoh_staging_pool();
+    for (auto it = pool.begin(); it != pool.end();) {
+      if (conn == nullptr || it->conn == conn || it->conn == nullptr) {
+        lupine_dtoh_pooled_bytes -= it->capacity;
+        evicted.push_back(*it);
+        it = pool.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    auto &retired = lupine_retired_dtoh_staging();
+    for (auto it = retired.begin(); it != retired.end();) {
+      if (conn == nullptr || it->conn == conn || it->conn == nullptr) {
+        evicted.push_back(*it);
+        it = retired.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+  for (const auto &entry : evicted) {
+    if (entry.buffer_id != 0 &&
+        lupine_pinned_buffer_id(entry.host) == entry.buffer_id) {
+      (void)cuMemFreeHost(entry.host);
+    } else if (entry.buffer_id == 0) {
+      std::free(entry.host);
+    }
+    if (entry.quota_bytes != 0) {
+      lupine_quota_release(entry.conn != nullptr ? entry.conn : conn,
+                           LUPINE_QUOTA_HOST_STAGING_BYTES, entry.quota_bytes);
+    }
+  }
+}
+
+lupine_quota_guard lupine_acquire_host_staging_guard(conn_t *conn, size_t bytes,
+                                                     bool record_rejection) {
+  if (!lupine_quota_enabled() || bytes == 0) {
+    return lupine_quota_guard(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, 0, true);
+  }
+  auto guard = lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
+                                          bytes, false);
+  if (guard) {
+    return guard;
+  }
+  // Evict idle pooled buffers before rejecting so pool reuse does not trip
+  // tight host staging quotas.
+  lupine_evict_dtoh_staging_pool(conn);
+  return lupine_quota_acquire_guard(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
+                                    bytes, record_rejection);
+}
+
 static lupine_dtoh_staging
 lupine_take_dtoh_staging(conn_t *conn, CUstream stream, size_t bytes) {
   size_t capacity = lupine_dtoh_staging_capacity(bytes);
@@ -665,7 +722,8 @@ lupine_take_dtoh_staging(conn_t *conn, CUstream stream, size_t bytes) {
     std::lock_guard<std::mutex> lock(lupine_dtoh_staging_mutex());
     auto &pool = lupine_dtoh_staging_pool();
     auto it = std::find_if(pool.begin(), pool.end(), [&](const auto &entry) {
-      return entry.capacity == capacity;
+      return entry.capacity == capacity &&
+             (entry.conn == conn || !lupine_quota_enabled());
     });
     if (it != pool.end()) {
       staging = *it;
@@ -679,78 +737,42 @@ lupine_take_dtoh_staging(conn_t *conn, CUstream stream, size_t bytes) {
     return staging;
   }
   if (staging.quota_bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                         staging.quota_bytes);
+    lupine_quota_release(staging.conn != nullptr ? staging.conn : conn,
+                         LUPINE_QUOTA_HOST_STAGING_BYTES, staging.quota_bytes);
     staging = {};
   }
-  auto acquire_staging_quota = [&](size_t req_bytes) -> bool {
-    if (!lupine_quota_enabled() || req_bytes == 0) {
-      return true;
-    }
-    if (lupine_quota_try_acquire(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                                 req_bytes, false)) {
-      return true;
-    }
-    // Evict idle pooled buffers before rejecting so reuse does not trip tight
-    // host staging quotas.
-    std::vector<lupine_dtoh_staging> evicted;
-    {
-      std::lock_guard<std::mutex> lock(lupine_dtoh_staging_mutex());
-      evicted.swap(lupine_dtoh_staging_pool());
-      lupine_dtoh_pooled_bytes = 0;
-      auto &retired = lupine_retired_dtoh_staging();
-      evicted.insert(evicted.end(), retired.begin(), retired.end());
-      retired.clear();
-    }
-    for (const auto &entry : evicted) {
-      if (entry.buffer_id != 0 &&
-          lupine_pinned_buffer_id(entry.host) == entry.buffer_id) {
-        (void)cuMemFreeHost(entry.host);
-      } else if (entry.buffer_id == 0) {
-        std::free(entry.host);
-      }
-      if (entry.quota_bytes != 0) {
-        lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                             entry.quota_bytes);
-      }
-    }
-    return lupine_quota_try_acquire(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                                    req_bytes, true);
-  };
 
-  size_t pinned_charge = lupine_quota_enabled() ? capacity : 0;
-  if (acquire_staging_quota(pinned_charge)) {
+  auto pinned_guard = lupine_acquire_host_staging_guard(conn, capacity, true);
+  if (pinned_guard) {
     if (lupine_alloc_dtoh_host(conn, stream, &staging.host, capacity) ==
         CUDA_SUCCESS) {
+      size_t charged = pinned_guard.amount();
+      pinned_guard.commit();
       return {staging.host, capacity, lupine_pinned_buffer_id(staging.host),
-              pinned_charge};
+              charged, conn};
     }
-    if (pinned_charge != 0) {
-      lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                           pinned_charge);
-    }
+    pinned_guard.release();
   } else {
-    return {nullptr, 0, 0, 0};
+    return {nullptr, 0, 0, 0, nullptr};
   }
-  size_t heap_charge = lupine_quota_enabled() ? bytes : 0;
-  if (!acquire_staging_quota(heap_charge)) {
-    return {nullptr, 0, 0, 0};
+  auto heap_guard = lupine_acquire_host_staging_guard(conn, bytes, true);
+  if (!heap_guard) {
+    return {nullptr, 0, 0, 0, nullptr};
   }
   void *heap = std::malloc(bytes);
   if (heap == nullptr && bytes != 0) {
-    if (heap_charge != 0) {
-      lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, heap_charge);
-    }
-    return {nullptr, 0, 0, 0};
+    return {nullptr, 0, 0, 0, nullptr};
   }
-  return {heap, 0, 0, heap_charge};
+  size_t charged = heap_guard.amount();
+  heap_guard.commit();
+  return {heap, 0, 0, charged, conn};
 }
 
 static void lupine_give_back_dtoh_staging(const lupine_dtoh_staging &staging) {
   if (staging.buffer_id == 0) {
     std::free(staging.host);
     if (staging.quota_bytes != 0) {
-      lupine_quota_release(nullptr, LUPINE_QUOTA_HOST_STAGING_BYTES,
+      lupine_quota_release(staging.conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
                            staging.quota_bytes);
     }
     return;
@@ -782,7 +804,7 @@ static void lupine_free_retired_dtoh_staging() {
       (void)cuMemFreeHost(staging.host);
     }
     if (staging.quota_bytes != 0) {
-      lupine_quota_release(nullptr, LUPINE_QUOTA_HOST_STAGING_BYTES,
+      lupine_quota_release(staging.conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
                            staging.quota_bytes);
     }
   }
@@ -884,8 +906,7 @@ int handle_lupineDtohPush(conn_t *conn) {
                 bytes >= (lupine_raw_bulk_connections.load() != 0
                               ? lupine_dtoh_raw_bulk_threshold(conn)
                               : kLupineDtohBulkBytes) &&
-                delivery.client.height == 1 &&
-                delivery.client.depth == 1;
+                delivery.client.height == 1 && delivery.client.depth == 1;
     uint64_t copy_id = delivery.event        ? kLupineDtohEventDone
                        : delivery.invalidate ? kLupineDtohInvalidate
                        : bulk                ? kPushBulkBit | delivery.number
@@ -910,8 +931,7 @@ int handle_lupineDtohPush(conn_t *conn) {
     int sent =
         rpc_http2_write_stream(conn, stream_id, cursors, std::size(cursors));
     if (!bulk) {
-      if (sent == 0 && !delivery.invalidate &&
-          delivery.bytes.buffer_id != 0) {
+      if (sent == 0 && !delivery.invalidate && delivery.bytes.buffer_id != 0) {
         lupine_evict_for_dma(delivery.bytes.host, bytes);
       }
       lupine_give_back_dtoh_staging(delivery.bytes);
@@ -1104,12 +1124,17 @@ static auto &lupine_dtoh_exec_map() {
 
 static lupine_dtoh_push_data *
 lupine_own_graph_dtoh(conn_t *conn, CUgraph graph,
-                      const lupine_host_rows &client, void *source) {
+                      const lupine_host_rows &client, void *source,
+                      size_t quota_bytes = 0) {
   lupine_dtoh_push *push = lupine_dtoh_push_for(conn);
   push->graph_dtoh.store(true, std::memory_order_release);
   auto *data = new lupine_dtoh_push_data{
-      push,  client, {source, 0, lupine_pinned_buffer_id(source)},
-      false, 0,      graph};
+      push,
+      client,
+      {source, 0, lupine_pinned_buffer_id(source), quota_bytes, conn},
+      false,
+      0,
+      graph};
   CUuserObject object = nullptr;
   if (cuUserObjectCreate(&object, data, lupine_release_graph_dtoh, 1,
                          CU_USER_OBJECT_NO_DESTRUCTOR_SYNC) != CUDA_SUCCESS) {
@@ -1147,16 +1172,23 @@ static CUresult lupine_capture_dtoh(conn_t *conn, CUstream stream,
   // Host allocation is an unsafe call under global or thread-local capture and
   // would invalidate the capture, so it runs in relaxed mode.
   void *host = nullptr;
+  size_t host_quota = 0;
   CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
   (void)cuThreadExchangeStreamCaptureMode(&mode);
-  if (!refresh &&
-      lupine_alloc_dtoh_host(conn, stream, &host, bytes) != CUDA_SUCCESS) {
-    host = nullptr;
+  if (!refresh) {
+    auto guard = lupine_acquire_host_staging_guard(conn, bytes, true);
+    if (guard &&
+        lupine_alloc_dtoh_host(conn, stream, &host, bytes) == CUDA_SUCCESS) {
+      host_quota = guard.amount();
+      guard.commit();
+    } else {
+      host = nullptr;
+    }
   }
   lupine_dtoh_push_data *data =
       host == nullptr && !refresh
           ? nullptr
-          : lupine_own_graph_dtoh(conn, graph, client, host);
+          : lupine_own_graph_dtoh(conn, graph, client, host, host_quota);
   (void)cuThreadExchangeStreamCaptureMode(&mode);
   if (data == nullptr) {
     return CUDA_ERROR_OUT_OF_MEMORY;
@@ -1175,9 +1207,9 @@ static CUresult lupine_capture_dtoh(conn_t *conn, CUstream stream,
 CUresult lupine_graph_add_dtoh_push(conn_t *conn, CUgraph graph,
                                     CUgraphNode copy,
                                     const lupine_host_rows &client,
-                                    void *server_src) {
+                                    void *server_src, size_t quota_bytes) {
   lupine_dtoh_push_data *data =
-      lupine_own_graph_dtoh(conn, graph, client, server_src);
+      lupine_own_graph_dtoh(conn, graph, client, server_src, quota_bytes);
   if (data == nullptr || copy == nullptr) {
     return data == nullptr ? CUDA_ERROR_OUT_OF_MEMORY : CUDA_SUCCESS;
   }
@@ -1262,11 +1294,19 @@ static CUresult lupine_set_graph_dtoh_params(conn_t *conn, CUgraphExec exec,
   lupine_host_rows client = lupine_host_destination_rows(params);
   lupine_pack_host_destination(params);
   void *host = nullptr;
-  if (client.bytes() != 0 &&
-      lupine_alloc_dtoh_host(conn, nullptr, &host, client.bytes()) !=
-          CUDA_SUCCESS &&
-      (host = std::malloc(client.bytes())) == nullptr) {
-    return CUDA_ERROR_OUT_OF_MEMORY;
+  size_t host_quota = 0;
+  if (client.bytes() != 0) {
+    auto guard = lupine_acquire_host_staging_guard(conn, client.bytes(), true);
+    if (!guard) {
+      return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    if (lupine_alloc_dtoh_host(conn, nullptr, &host, client.bytes()) !=
+            CUDA_SUCCESS &&
+        (host = std::malloc(client.bytes())) == nullptr) {
+      return CUDA_ERROR_OUT_OF_MEMORY;
+    }
+    host_quota = guard.amount();
+    guard.commit();
   }
   params.dstHost = host;
   CUresult result =
@@ -1274,7 +1314,8 @@ static CUresult lupine_set_graph_dtoh_params(conn_t *conn, CUgraphExec exec,
           ? cuGraphMemcpyNodeSetParams(node, &params)
           : cuGraphExecMemcpyNodeSetParams(exec, exec_node, &params, ctx);
   if (result != CUDA_SUCCESS) {
-    lupine_give_back_dtoh_staging({host, 0, lupine_pinned_buffer_id(host)});
+    lupine_give_back_dtoh_staging(
+        {host, 0, lupine_pinned_buffer_id(host), host_quota, conn});
     return result;
   }
   lupine_dtoh_push *push_state = lupine_dtoh_push_for(conn);
@@ -1289,14 +1330,18 @@ static CUresult lupine_set_graph_dtoh_params(conn_t *conn, CUgraphExec exec,
   }
   lupine_dtoh_push_data *data = nullptr;
   if (exec == nullptr) {
-    data = lupine_own_graph_dtoh(conn, owning_graph, client, host);
+    data = lupine_own_graph_dtoh(conn, owning_graph, client, host, host_quota);
     if (data == nullptr) {
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
   } else {
     data = new lupine_dtoh_push_data{
-        push_state, client, {host, 0, lupine_pinned_buffer_id(host)},
-        false,      0,      owning_graph};
+        push_state,
+        client,
+        {host, 0, lupine_pinned_buffer_id(host), host_quota, conn},
+        false,
+        0,
+        owning_graph};
   }
   CUDA_HOST_NODE_PARAMS push_params = {};
   push_params.fn = lupine_dtoh_push_callback;
@@ -1486,21 +1531,21 @@ static int lupine_fetch_client_host(conn_t *conn, const lupine_htod_copy &copy,
     copy_id = lupine_open_bulk_landing(destination, fragment.bytes);
   }
   if (copy_id != 0) {
-    int pushed = lupine_request_bulk_push(
-        conn, copy, delivered, fragment.logical_offset, fragment.bytes, copy_id);
+    int pushed =
+        lupine_request_bulk_push(conn, copy, delivered, fragment.logical_offset,
+                                 fragment.bytes, copy_id);
     bool landed = lupine_close_bulk_landing(copy_id, pushed == 1);
     if (pushed != 0) {
       return pushed == 1 && landed ? 0 : -1;
     }
   }
-  if (rpc_write_start_request(conn, LUPINE_SIDE_EFFECT_READ_HOST_MEMORY) <
-          0 ||
+  if (rpc_write_start_request(conn, LUPINE_SIDE_EFFECT_READ_HOST_MEMORY) < 0 ||
       rpc_write(conn, &delivered, sizeof(delivered)) < 0 ||
       rpc_write(conn, &copy.source, sizeof(copy.source)) < 0 ||
       rpc_write(conn, &copy.smemcpy.width, sizeof(copy.smemcpy.width)) < 0 ||
       rpc_write(conn, &copy.smemcpy.rows, sizeof(copy.smemcpy.rows)) < 0 ||
-      rpc_write(conn, &copy.source_row_stride,
-                sizeof(copy.source_row_stride)) < 0 ||
+      rpc_write(conn, &copy.source_row_stride, sizeof(copy.source_row_stride)) <
+          0 ||
       rpc_write(conn, &copy.slices, sizeof(copy.slices)) < 0 ||
       rpc_write(conn, &copy.source_slice_stride,
                 sizeof(copy.source_slice_stride)) < 0 ||
@@ -1508,7 +1553,8 @@ static int lupine_fetch_client_host(conn_t *conn, const lupine_htod_copy &copy,
                 sizeof(fragment.logical_offset)) < 0 ||
       rpc_write(conn, &fragment.bytes, sizeof(fragment.bytes)) < 0 ||
       rpc_wait_for_response(conn) < 0 ||
-      rpc_read(conn, destination, fragment.bytes) < 0 || rpc_read_end(conn) < 0) {
+      rpc_read(conn, destination, fragment.bytes) < 0 ||
+      rpc_read_end(conn) < 0) {
     return -1;
   }
   // The transport's read thread wrote it.
@@ -2332,7 +2378,8 @@ public:
   static constexpr size_t slot_count = 8;
   static constexpr size_t slot_bytes = 8 * 1024 * 1024;
 
-  explicit lupine_htod_pipeline(CUcontext context) : context_(context) {}
+  explicit lupine_htod_pipeline(conn_t *conn, CUcontext context)
+      : conn_(conn), context_(context) {}
 
   ~lupine_htod_pipeline() {
     if (storage_ == nullptr) {
@@ -2346,7 +2393,7 @@ public:
     });
     ::operator delete(storage_, std::align_val_t(4096));
     if (quota_charged_ != 0) {
-      lupine_quota_release(nullptr, LUPINE_QUOTA_HOST_STAGING_BYTES,
+      lupine_quota_release(conn_, LUPINE_QUOTA_HOST_STAGING_BYTES,
                            quota_charged_);
     }
   }
@@ -2360,8 +2407,8 @@ public:
       return storage_ != nullptr;
     }
     unavailable_ = true;
-    auto staging_guard = lupine_quota_acquire_guard(
-        nullptr, LUPINE_QUOTA_HOST_STAGING_BYTES, kStorageBytes, false);
+    auto staging_guard =
+        lupine_acquire_host_staging_guard(conn_, kStorageBytes, false);
     if (!staging_guard) {
       return false;
     }
@@ -2539,10 +2586,13 @@ private:
   static constexpr size_t kDoneCounter = 2 * slot_count + 1;
   static constexpr size_t kReachedCounter = 2 * slot_count + 2;
   static_assert((kReachedCounter + 1) * 16 * sizeof(uint32_t) <= kCounterBytes);
-  static constexpr size_t kStorageBytes = kCounterBytes + slot_count * slot_bytes;
+  static constexpr size_t kStorageBytes =
+      kCounterBytes + slot_count * slot_bytes;
 
   // Fill counts are 1-based so a zeroed counter never satisfies a wait.
-  static uint32_t fill_for(uint32_t sequence) { return sequence / slot_count + 1; }
+  static uint32_t fill_for(uint32_t sequence) {
+    return sequence / slot_count + 1;
+  }
 
   uint32_t *counter(size_t index) const {
     return reinterpret_cast<uint32_t *>(storage_) + index * 16;
@@ -2609,6 +2659,7 @@ private:
     return result;
   }
 
+  conn_t *conn_ = nullptr;
   CUcontext context_ = nullptr;
   std::atomic<bool> busy_{false};
   bool unavailable_ = false;
@@ -2635,7 +2686,7 @@ lupine_htod_pipeline_for(lupine_staging_state &state, CUcontext context) {
   std::lock_guard<std::mutex> lock(state.mutex);
   auto &pipeline = state.htod_pipelines[context];
   if (pipeline == nullptr) {
-    pipeline = std::make_shared<lupine_htod_pipeline>(context);
+    pipeline = std::make_shared<lupine_htod_pipeline>(state.conn, context);
   }
   return pipeline;
 }
@@ -3054,6 +3105,16 @@ static void lupine_extract_context_staging_locked(
   }
 }
 
+CUcontext lupine_server_primary_context(conn_t *conn, CUdevice device) {
+  auto *state = lupine_staging_state_for(conn);
+  if (state == nullptr) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  auto it = state->primary_contexts.find(device);
+  return it != state->primary_contexts.end() ? it->second : nullptr;
+}
+
 void lupine_server_prepare_primary_context(conn_t *conn, CUdevice device) {
   auto *state = lupine_staging_state_for(conn);
   if (state == nullptr) {
@@ -3316,8 +3377,8 @@ static int lupine_land_bulk_chunk(uint64_t copy_id, uint64_t offset,
     for (uint64_t done = 0; done < bytes;) {
       uint64_t at = offset + done;
       uint64_t piece = std::min<uint64_t>(
-          bytes - done,
-          lupine_htod_pipeline::slot_bytes - at % lupine_htod_pipeline::slot_bytes);
+          bytes - done, lupine_htod_pipeline::slot_bytes -
+                            at % lupine_htod_pipeline::slot_bytes);
       if (receive(pipeline->reserve(first, at), piece) < 0) {
         received = false;
         break;
@@ -3425,8 +3486,8 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
     return -1;
   }
   bool to_host = (flags & LUPINE_BULK_TO_HOST) != 0;
-  chunk_bytes = std::clamp<uint64_t>(chunk_bytes, 1,
-                                     LUPINE_RPC_TRANSFER_CHUNK_BYTES);
+  chunk_bytes =
+      std::clamp<uint64_t>(chunk_bytes, 1, LUPINE_RPC_TRANSFER_CHUNK_BYTES);
 
   CUresult result = CUDA_SUCCESS;
   std::vector<lupine_dtoh_staging> buffers;
@@ -3437,9 +3498,8 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
   if (!to_host && stream != nullptr && stream != CU_STREAM_LEGACY &&
       stream != CU_STREAM_PER_THREAD) {
     CUcontext stream_context = nullptr;
-    pushed_context =
-        cuStreamGetCtx(stream, &stream_context) == CUDA_SUCCESS &&
-        cuCtxPushCurrent_v2(stream_context) == CUDA_SUCCESS;
+    pushed_context = cuStreamGetCtx(stream, &stream_context) == CUDA_SUCCESS &&
+                     cuCtxPushCurrent_v2(stream_context) == CUDA_SUCCESS;
   }
   if (!to_host) {
     CUcontext context = nullptr;
@@ -3468,8 +3528,8 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
   staging.target = to_host                  ? bulk_target::direct
                    : result == CUDA_SUCCESS ? bulk_target::buffered
                                             : bulk_target::discard;
-  staging.host = to_host ? reinterpret_cast<unsigned char *>(destination)
-                         : nullptr;
+  staging.host =
+      to_host ? reinterpret_cast<unsigned char *>(destination) : nullptr;
   staging.host_bytes = to_host ? bytes : 0;
   staging.capacity = chunk_bytes;
   staging.free = std::move(buffers);
@@ -3560,7 +3620,8 @@ int handle_lupineMemcpyHtoDBulk(conn_t *conn) {
     CUresult launched = cuLaunchHostFunc(
         stream,
         [](void *opaque) {
-          auto *buffers = static_cast<std::vector<lupine_dtoh_staging> *>(opaque);
+          auto *buffers =
+              static_cast<std::vector<lupine_dtoh_staging> *>(opaque);
           for (const lupine_dtoh_staging &buffer : *buffers) {
             lupine_give_back_dtoh_staging(buffer);
           }
@@ -3698,8 +3759,7 @@ static size_t lupine_bulk_read_chunk_bytes(size_t total) {
 // a final zero-byte frame ends it. Two chunks are in flight per reader, so a
 // chunk's device copy runs while the one before it is sent.
 template <typename Write>
-static int lupine_serve_bulk_read(conn_t *conn, uint64_t copy_id,
-                                  Write write) {
+static int lupine_serve_bulk_read(conn_t *conn, uint64_t copy_id, Write write) {
   bool push_bulk = (copy_id & kPushBulkBit) != 0;
   struct slot {
     lupine_dtoh_staging host;
@@ -3790,11 +3850,11 @@ static int lupine_serve_bulk_read(conn_t *conn, uint64_t copy_id,
     CUresult result =
         pushed != nullptr ? CUDA_SUCCESS : cuEventSynchronize(s.copied);
     if (result == CUDA_SUCCESS) {
-      status = write(s.offset,
-                     pushed != nullptr
-                         ? pushed + s.offset
-                         : static_cast<unsigned char *>(s.host.host),
-                     s.bytes);
+      status =
+          write(s.offset,
+                pushed != nullptr ? pushed + s.offset
+                                  : static_cast<unsigned char *>(s.host.host),
+                s.bytes);
     }
     lock.lock();
     s.busy = false;
@@ -4040,24 +4100,50 @@ static int lupine_write_dtoh_chunk_response(conn_t *conn, int request_id,
 template <typename CopyChunk>
 static int lupine_write_dtoh_chunks(conn_t *conn, int request_id, size_t bytes,
                                     size_t offset, CopyChunk copy_chunk) {
-  // One handler runs on a lane thread at a time, so its staging is reused.
-  static thread_local std::unique_ptr<unsigned char[]> staging;
-  static thread_local size_t staging_capacity = 0;
+  // One handler runs on a lane thread at a time, so its staging is reused and
+  // its host-staging quota charge is released automatically on thread exit.
+  struct thread_local_staging {
+    std::unique_ptr<unsigned char[]> buf;
+    size_t capacity = 0;
+    size_t quota_charged = 0;
+    conn_t *owner = nullptr;
+    ~thread_local_staging() { release_quota(); }
+    void release_quota() {
+      if (quota_charged != 0) {
+        lupine_quota_release(owner, LUPINE_QUOTA_HOST_STAGING_BYTES,
+                             quota_charged);
+        quota_charged = 0;
+      }
+      owner = nullptr;
+    }
+  };
+  static thread_local thread_local_staging staging;
   size_t staging_size =
       std::min(bytes - offset, (size_t)LUPINE_RPC_TRANSFER_CHUNK_BYTES);
-  if (staging_size > staging_capacity) {
-    size_t delta = staging_size - staging_capacity;
-    if (!lupine_quota_try_acquire(conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
-                                  delta)) {
+  if (staging.owner != conn && staging.quota_charged != 0) {
+    staging.release_quota();
+  }
+  if (staging_size > staging.capacity ||
+      (lupine_quota_enabled() && staging_size > staging.quota_charged)) {
+    size_t target = std::max(staging.capacity, staging_size);
+    size_t delta =
+        target > staging.quota_charged ? target - staging.quota_charged : 0;
+    auto guard = lupine_acquire_host_staging_guard(conn, delta, true);
+    if (!guard) {
       return lupine_write_dtoh_chunk_response(
                  conn, request_id, CUDA_ERROR_OUT_OF_MEMORY, nullptr, 0) < 0
                  ? -1
                  : 0;
     }
-    staging.reset(new unsigned char[staging_size]);
-    staging_capacity = staging_size;
+    if (target > staging.capacity) {
+      staging.buf.reset(new unsigned char[target]);
+      staging.capacity = target;
+    }
+    staging.quota_charged += guard.amount();
+    staging.owner = conn;
+    guard.commit();
   }
-  unsigned char *host = staging.get();
+  unsigned char *host = staging.buf.get();
 
   do {
     size_t chunk = std::min(bytes - offset, staging_size);
@@ -4092,6 +4178,7 @@ struct lupine_dtoh_pipeline_slot {
 };
 
 struct lupine_dtoh_pipeline {
+  conn_t *conn = nullptr;
   void *storage = nullptr;
   size_t quota_charged = 0;
   std::array<lupine_dtoh_pipeline_slot, LUPINE_DTOH_PIPELINE_SLOT_COUNT> slots;
@@ -4133,7 +4220,7 @@ static CUresult lupine_cleanup_dtoh_pipeline(lupine_dtoh_pipeline &pipeline,
   if (pipeline.storage != nullptr && completion_confirmed) {
     (void)cuMemFreeHost(pipeline.storage);
     if (pipeline.quota_charged != 0) {
-      lupine_quota_release(nullptr, LUPINE_QUOTA_HOST_STAGING_BYTES,
+      lupine_quota_release(pipeline.conn, LUPINE_QUOTA_HOST_STAGING_BYTES,
                            pipeline.quota_charged);
       pipeline.quota_charged = 0;
     }
@@ -4152,10 +4239,11 @@ static int lupine_copy_dtoh_pipelined(conn_t *conn, int request_id,
                                       size_t *fallback_offset,
                                       CUstream stream) {
   lupine_dtoh_pipeline pipeline;
+  pipeline.conn = conn;
   constexpr size_t kPipelineBytes =
       LUPINE_DTOH_PIPELINE_SLOT_COUNT * LUPINE_DTOH_PIPELINE_SLOT_BYTES;
-  auto staging_guard = lupine_quota_acquire_guard(
-      conn, LUPINE_QUOTA_HOST_STAGING_BYTES, kPipelineBytes, false);
+  auto staging_guard =
+      lupine_acquire_host_staging_guard(conn, kPipelineBytes, false);
   if (!staging_guard ||
       cuMemAllocHost(&pipeline.storage, kPipelineBytes) != CUDA_SUCCESS) {
     *fallback_offset = 0;
@@ -4669,9 +4757,9 @@ int handle_cuMemcpyDtoHAsync_v2(conn_t *conn) {
                                      bytes, s)
                      : cuMemcpyDtoHAsync_v2(dst, source, bytes, s);
         },
-        server_host != nullptr ? static_cast<unsigned char *>(server_host) +
-                                     offset
-                               : nullptr,
+        server_host != nullptr
+            ? static_cast<unsigned char *>(server_host) + offset
+            : nullptr,
         refresh != 0);
   }
   lupine_keep_async_error(conn, result);

@@ -224,8 +224,7 @@ struct conn_t : rpc_write_builder {
   int request_id;
 
   pthread_t read_thread;
-  pthread_mutex_t write_mutex, call_mutex, host_writes_mutex, async_mutex,
-      ticket_mutex;
+  pthread_mutex_t write_mutex, call_mutex, host_writes_mutex, async_mutex;
   pthread_cond_t async_cond;
   uint64_t issued_async_sequence; // tickets sent, under write_mutex
   uint64_t serving_async_sequence;
@@ -236,11 +235,6 @@ struct conn_t : rpc_write_builder {
   // Scope state, under write_mutex.
   std::unordered_map<uintptr_t, rpc_scope_ticket> scope_last;
   std::vector<rpc_scope_ticket> retired_scopes;
-  // Unconfirmed fire-and-forget tickets per stream, and tickets from refused
-  // lanes queued to be cancelled via {0, 3, ticket} markers on the next RPC.
-  // Guarded by leaf mutex ticket_mutex (never acquires another lock).
-  std::unordered_map<int32_t, std::vector<uint64_t>> stream_tickets;
-  std::vector<uint64_t> aborted_tickets;
   rpc_scope_ticket connection_last;
   rpc_scope_ticket host_writes_last;
   bool async_cancelled;
@@ -255,6 +249,8 @@ struct conn_t : rpc_write_builder {
   int local_request_parity;
   int logical_index;
   int closed;
+  int quota_slot;
+  uint64_t quota_generation;
   void *http2;
   // Lanes carried in memory shared with a peer on the same host, if any.
   void *shm_lanes;
@@ -274,8 +270,6 @@ struct conn_t : rpc_write_builder {
   size_t va_size;
   uintptr_t va_next;
   intptr_t w_offset;
-  // Active quota registry slot index for this connection, or -1 if untracked.
-  int quota_slot;
 };
 
 // The backend's device-to-host delivery state for `conn` (conn->dtoh_push),
@@ -475,9 +469,6 @@ public:
 
 constexpr int LUPINE_RPC_HTTP2_STREAM_END = -2;
 constexpr int LUPINE_RPC_HTTP2_VA_CONFLICT = -3;
-constexpr int LUPINE_RPC_HTTP2_STREAM_REFUSED = -4;
-constexpr uint32_t LUPINE_H2_ERROR_REFUSED_STREAM = 0x7;
-constexpr uint32_t LUPINE_H2_ERROR_ENHANCE_YOUR_CALM = 0xb;
 // 0 once all `size` bytes arrived, else LUPINE_RPC_HTTP2_STREAM_END or -1.
 // With `ahead`, also takes up to *ahead already staged bytes into data + size
 // and sets *ahead to how many it took; it never waits for them.
@@ -488,9 +479,6 @@ extern int rpc_http2_write_stream(conn_t *conn, int32_t stream_id,
 extern int32_t rpc_http2_dispatch_stream(conn_t *conn);
 extern int32_t rpc_http2_lane_stream(conn_t *conn, uint64_t lane_id);
 extern int rpc_http2_end_stream(conn_t *conn, int32_t stream_id);
-extern int
-rpc_http2_reject_stream(conn_t *conn, int32_t stream_id,
-                        uint32_t error_code = LUPINE_H2_ERROR_REFUSED_STREAM);
 extern int32_t rpc_http2_accept_stream(conn_t *conn);
 // Server: hands rpc_http2_accept_stream a lane that arrived outside HTTP/2.
 extern void rpc_http2_offer_stream(conn_t *conn, int32_t stream_id);

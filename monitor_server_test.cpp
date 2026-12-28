@@ -57,7 +57,7 @@ int main() {
   assert(lupine_quota_initialize(qcfg));
   conn_t qconn{};
   rpc_conn_init(&qconn, LUPINE_INVALID_SOCKET, 1);
-  assert(lupine_quota_register_session(&qconn, "job:quota") >= 0);
+  assert(lupine_quota_register_session(&qconn, "job:quota"));
   assert(lupine_quota_try_acquire(&qconn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 512));
   assert(!lupine_quota_try_acquire(&qconn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 600));
   metrics = lupine_monitoring_render_metrics();

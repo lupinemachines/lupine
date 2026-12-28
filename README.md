@@ -135,26 +135,50 @@ Precedence:
 
 ### Error Behavior and Cleanup
 
-Quota rejections fail explicitly without corrupting other sessions:
-- **GPU memory (`gpu_memory_bytes`)**: CUDA allocation APIs return `CUDA_ERROR_OUT_OF_MEMORY`, and `cuMemGetInfo` reports capacity and free memory clamped to the session's effective GPU memory limit.
-- **Host staging memory (`host_staging_bytes`)**: `cuMemHostAlloc`, `cuMemAllocHost`, and copy staging allocations return `CUDA_ERROR_OUT_OF_MEMORY`.
-- **Tracked handles (`handles`)**: Context, stream, event, module, library, link state, graph, array, pool, texture/surface, and external resource creation APIs return `CUDA_ERROR_OUT_OF_MEMORY`.
-- **Callbacks (`callbacks`)**: `cuLaunchHostFunc`, `cuStreamAddCallback`, `cuLogsRegisterCallback`, and graph host nodes return `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` (surfaced at the next synchronize for fire-and-forget calls).
-- **Sidecar objects (`sidecar_objects`)**: Device ioctl descriptor opens return `EMFILE` and excess shared-host publications fall back cleanly.
-- **Active lanes (`lanes`) & outstanding requests (`outstanding_requests`)**: Excess streams are rejected with HTTP/2 `RST_STREAM` (`REFUSED_STREAM` for lanes, `ENHANCE_YOUR_CALM` for requests) or a shared-memory lane rejection so the excess call fails cleanly (`CUDA_ERROR_DEVICE_UNAVAILABLE` for awaited calls, `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` on async calls) without closing the session's other lanes. Free/destroy/teardown RPCs are exempt from `outstanding_requests` rejection so clients at their limit can always release resources.
+Quota rejections fail explicitly without corrupting other sessions, and quota
+enforcement fails closed if configuration is invalid or the session registry is
+full. Session identity is bound immutably from the transport
+`x-lupine-workload-id` header at connection registration.
+
+- **GPU memory (`gpu_memory_bytes`)**: CUDA allocation APIs (including VMM
+  `cuMemCreate` / `cuMemMap` / `cuMemUnmap` and `cuGraphAddMemAllocNode`)
+  return `CUDA_ERROR_OUT_OF_MEMORY`, and `cuMemGetInfo` reports capacity and
+  free memory clamped to the session's effective GPU memory limit.
+- **Host staging memory (`host_staging_bytes`)**: `cuMemHostAlloc`,
+  `cuMemAllocHost`, and copy/graph staging allocations evict idle pooled DtoH
+  staging buffers first, then return `CUDA_ERROR_OUT_OF_MEMORY`.
+- **Tracked handles (`handles`)**: Context, stream, event, module, library,
+  link state, graph, array, pool, texture/surface, and external/imported
+  resource creation APIs return `CUDA_ERROR_OUT_OF_MEMORY`.
+- **Callbacks (`callbacks`)**: `cuLaunchHostFunc`, `cuStreamAddCallback`,
+  `cuLogsRegisterCallback`, and graph host nodes return
+  `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` (surfaced at the next synchronize for
+  fire-and-forget calls).
+- **Sidecar objects (`sidecar_objects`)**: Device ioctl descriptor opens return
+  `EMFILE`, shareable IPC broker exports return `CUDA_ERROR_OUT_OF_MEMORY`, and
+  excess shared-host publications fall back cleanly.
+- **Active lanes (`lanes`) & outstanding requests (`outstanding_requests`)**:
+  Internal control/DtoH-push/bulk-worker lanes and free/destroy/teardown RPCs
+  are exempt. When a session exceeds `max_lanes` or `max_outstanding_requests`,
+  the server logs the quota violation, increments the rejection counter, and
+  closes the offending session's connection cleanly so blocked writers, async
+  ticket waiters, and bulk workers unwind immediately without deadlocking or
+  disrupting any other session.
 
 Accounting is released automatically on normal free/destroy/completion,
-context teardown/reset, request cancellation, client disconnect, and abrupt
-connection child crash cleanup (reaped via `SIGCHLD` in the server parent).
+context teardown/reset (including context-bound host allocations), request
+cancellation, client disconnect, and abrupt connection child crash cleanup
+(reaped via `SIGCHLD` in the server parent).
 
 ### Quota Prometheus Metrics
 
 When `/metrics` is scraped, the server exports:
 - `lupine_quota_enabled` (gauge): `1` when any quota is configured, `0` otherwise.
-- `lupine_quota_usage{identity,server_pid,quota}` (gauge): Current resource usage for each active session across all 7 quota dimensions.
-- `lupine_quota_limit{identity,server_pid,quota}` (gauge): Effective per-session limit (`0` = unlimited).
+- `lupine_quota_dropped_sessions_total` (counter): Sessions rejected because the quota registry was full.
+- `lupine_quota_usage{identity,server_pid,session,quota}` (gauge): Current resource usage for each active session across all 7 quota dimensions.
+- `lupine_quota_limit{identity,server_pid,session,quota}` (gauge): Effective per-session limit (`0` = unlimited).
 - `lupine_quota_rejected_total{quota}` (counter): Cumulative server-wide operations rejected by quota type.
-- `lupine_quota_session_rejected_total{identity,quota}` (counter): Cumulative rejected operations per identity and quota type (persists monotonically across session disconnects and crashes).
+- `lupine_quota_session_rejected_total{identity,quota}` (counter): Cumulative rejected operations per identity and quota type (persists monotonically across session disconnects and crashes; identities beyond the 4,096-entry table aggregate under `identity="__other__"`).
 
 ## Client compatibility
 

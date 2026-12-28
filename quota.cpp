@@ -4,12 +4,12 @@
 #include <array>
 #include <cctype>
 #include <cerrno>
-#include <climits>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
@@ -50,6 +50,7 @@ constexpr const char *kResourceNames[LUPINE_QUOTA_RESOURCE_COUNT] = {
 struct alignas(64) quota_slot {
   std::atomic<uint32_t> state;
   int32_t server_pid;
+  std::atomic<uint64_t> generation;
   char identity[LUPINE_QUOTA_IDENTITY_MAX_BYTES + 1];
   std::atomic<uint64_t> used[LUPINE_QUOTA_RESOURCE_COUNT];
   std::atomic<uint64_t> limit[LUPINE_QUOTA_RESOURCE_COUNT];
@@ -70,10 +71,12 @@ struct quota_rejection_entry {
 struct quota_registry {
   uint32_t active_flag;
   uint32_t rule_count;
+  std::atomic<uint64_t> next_generation;
   uint64_t default_values[LUPINE_QUOTA_RESOURCE_COUNT];
   uint32_t default_present_mask;
   quota_rule_pod rules[kMaxQuotaRules];
   std::atomic<uint64_t> rejected_total[LUPINE_QUOTA_RESOURCE_COUNT];
+  uint64_t overflow_rejected[LUPINE_QUOTA_RESOURCE_COUNT];
   std::atomic<uint64_t> dropped_sessions;
 #ifndef _WIN32
   pthread_mutex_t registry_mutex;
@@ -83,21 +86,16 @@ struct quota_registry {
 };
 
 quota_registry *g_registry = nullptr;
+std::atomic<bool> g_init_failed{false};
 std::atomic<int> g_process_slot{-1};
+std::atomic<uint64_t> g_process_generation{0};
 #ifdef _WIN32
 std::mutex g_win_registry_mutex;
 #endif
 
-// Per-process (or per-slot on Windows) tracking tables for exact release.
-struct device_alloc_record {
-  uint64_t bytes = 0;
-  uint64_t context_key = 0;
-};
-
 struct handle_key {
   uint64_t handle = 0;
   uint8_t kind = 0;
-
   bool operator==(const handle_key &other) const {
     return handle == other.handle && kind == other.kind;
   }
@@ -109,64 +107,40 @@ struct handle_key_hash {
         k.handle ^ (static_cast<uint64_t>(k.kind) * 0x9e3779b97f4a7c15ull);
     x ^= x >> 33;
     x *= 0xff51afd7ed558ccdull;
-    x ^= x >> 33;
-    return static_cast<size_t>(x);
+    return static_cast<size_t>(x ^ (x >> 33));
   }
 };
 
-struct handle_record {
-  uint64_t context_key = 0;
-  uint64_t aux_gpu_bytes = 0;
+struct vmm_backing_record {
+  uint64_t bytes = 0;
+  bool handle_alive = true;
+  uint32_t map_refs = 0;
+};
+
+struct vmm_map_record {
+  uint64_t handle = 0;
+  uint64_t size = 0;
 };
 
 struct session_tracking_state {
   std::mutex mutex;
-  std::unordered_map<uint64_t, device_alloc_record> device_allocs;
-  std::unordered_map<uintptr_t, uint64_t> host_allocs;
-  std::unordered_map<handle_key, handle_record, handle_key_hash> handles;
+  std::unordered_map<uint64_t, lupine_quota_alloc_record> device_allocs;
+  std::unordered_map<uintptr_t, lupine_quota_alloc_record> host_allocs;
+  std::unordered_map<handle_key, lupine_quota_handle_record, handle_key_hash>
+      handles;
   std::unordered_map<handle_key, uint8_t, handle_key_hash> sidecars;
+  std::unordered_map<uint64_t, vmm_backing_record> vmm_backings;
+  std::unordered_map<uint64_t, vmm_map_record> vmm_maps;
 };
 
 std::mutex g_tracking_map_mutex;
-std::unordered_map<int, std::unique_ptr<session_tracking_state>>
-    g_tracking_by_slot;
-
-session_tracking_state *tracking_for_slot(int slot_index, bool create) {
-  if (slot_index < 0) {
-    return nullptr;
-  }
-  std::lock_guard<std::mutex> lock(g_tracking_map_mutex);
-  auto it = g_tracking_by_slot.find(slot_index);
-  if (it != g_tracking_by_slot.end()) {
-    return it->second.get();
-  }
-  if (!create) {
-    return nullptr;
-  }
-  auto state = std::make_unique<session_tracking_state>();
-  auto *ptr = state.get();
-  g_tracking_by_slot.emplace(slot_index, std::move(state));
-  return ptr;
-}
-
-void erase_tracking_for_slot(int slot_index) {
-  if (slot_index < 0) {
-    return;
-  }
-  std::unique_ptr<session_tracking_state> removed;
-  {
-    std::lock_guard<std::mutex> lock(g_tracking_map_mutex);
-    auto it = g_tracking_by_slot.find(slot_index);
-    if (it != g_tracking_by_slot.end()) {
-      removed = std::move(it->second);
-      g_tracking_by_slot.erase(it);
-    }
-  }
-}
+std::unordered_map<uint64_t, std::unique_ptr<session_tracking_state>>
+    g_tracking_by_gen;
 
 #ifndef _WIN32
 bool lock_shared_mutex(pthread_mutex_t *mutex) {
   int status = pthread_mutex_lock(mutex);
+#ifdef __linux__
   if (status == EOWNERDEAD) {
     if (pthread_mutex_consistent(mutex) == 0) {
       return true;
@@ -174,6 +148,7 @@ bool lock_shared_mutex(pthread_mutex_t *mutex) {
     pthread_mutex_unlock(mutex);
     return false;
   }
+#endif
   return status == 0;
 }
 
@@ -225,25 +200,23 @@ int32_t current_pid() {
 #endif
 }
 
-std::string trim(const std::string &input) {
-  size_t start = 0;
-  while (start < input.size() &&
-         std::isspace(static_cast<unsigned char>(input[start]))) {
-    ++start;
+std::string trim(const std::string &s) {
+  size_t a = 0;
+  while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) {
+    ++a;
   }
-  size_t end = input.size();
-  while (end > start &&
-         std::isspace(static_cast<unsigned char>(input[end - 1]))) {
-    --end;
+  size_t b = s.size();
+  while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) {
+    --b;
   }
-  return input.substr(start, end - start);
+  return s.substr(a, b - a);
 }
 
-std::string to_lower(std::string value) {
-  for (char &ch : value) {
+std::string to_lower(std::string s) {
+  for (char &ch : s) {
     ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   }
-  return value;
+  return s;
 }
 
 void copy_identity(char (&dst)[LUPINE_QUOTA_IDENTITY_MAX_BYTES + 1],
@@ -259,12 +232,11 @@ void copy_identity(char (&dst)[LUPINE_QUOTA_IDENTITY_MAX_BYTES + 1],
 
 bool parse_resource_key(const std::string &raw_key, lupine_quota_resource *out,
                         bool *is_bytes) {
-  struct key_entry {
+  static constexpr struct {
     const char *name;
     lupine_quota_resource resource;
     bool is_bytes;
-  };
-  static constexpr key_entry kKeys[] = {
+  } kKeys[] = {
       {"gpu_memory_bytes", LUPINE_QUOTA_GPU_MEMORY_BYTES, true},
       {"gpu_memory", LUPINE_QUOTA_GPU_MEMORY_BYTES, true},
       {"max_gpu_memory_bytes", LUPINE_QUOTA_GPU_MEMORY_BYTES, true},
@@ -316,23 +288,6 @@ bool apply_key_value(const std::string &key, const std::string &value,
   return true;
 }
 
-void merge_rule_into(std::vector<lupine_quota_rule> &rules,
-                     const std::string &pattern,
-                     const lupine_quota_limits &incoming) {
-  for (auto &rule : rules) {
-    if (rule.pattern == pattern) {
-      for (uint32_t i = 0; i < LUPINE_QUOTA_RESOURCE_COUNT; ++i) {
-        auto r = static_cast<lupine_quota_resource>(i);
-        if (incoming.has(r)) {
-          rule.limits.set(r, incoming.get(r));
-        }
-      }
-      return;
-    }
-  }
-  rules.push_back({pattern, incoming});
-}
-
 void merge_limits(lupine_quota_limits *dst, const lupine_quota_limits &src) {
   for (uint32_t i = 0; i < LUPINE_QUOTA_RESOURCE_COUNT; ++i) {
     auto r = static_cast<lupine_quota_resource>(i);
@@ -342,8 +297,18 @@ void merge_limits(lupine_quota_limits *dst, const lupine_quota_limits &src) {
   }
 }
 
-// Match an identity against a rule pattern: exact match, or trailing '*'
-// prefix wildcard (e.g. "team-a:*" or "*").
+void merge_rule_into(std::vector<lupine_quota_rule> &rules,
+                     const std::string &pattern,
+                     const lupine_quota_limits &incoming) {
+  for (auto &rule : rules) {
+    if (rule.pattern == pattern) {
+      merge_limits(&rule.limits, incoming);
+      return;
+    }
+  }
+  rules.push_back({pattern, incoming});
+}
+
 bool pattern_matches(const char *pattern, const char *identity, bool *is_exact,
                      size_t *prefix_len) {
   if (pattern == nullptr || pattern[0] == '\0') {
@@ -373,7 +338,6 @@ lupine_quota_limits resolve_rules_impl(lupine_quota_limits result,
                                        size_t rule_count, PatternFn &&pattern,
                                        MergeFn &&merge_rule,
                                        const char *identity) {
-  // Apply wildcards in ascending prefix-length order, then exact matches last.
   struct matched_rule {
     size_t index;
     bool exact;
@@ -416,32 +380,76 @@ lupine_quota_limits resolve_from_registry_locked(const quota_registry *reg,
       identity);
 }
 
-int resolve_slot_index(conn_t *conn) {
+void resolve_slot_ref(conn_t *conn, int *out_slot, uint64_t *out_gen) {
   if (conn != nullptr && conn->quota_slot >= 0) {
-    return conn->quota_slot;
+    *out_slot = conn->quota_slot;
+    *out_gen = conn->quota_generation;
+    return;
   }
-  return g_process_slot.load(std::memory_order_acquire);
+  *out_slot = g_process_slot.load(std::memory_order_acquire);
+  *out_gen = g_process_generation.load(std::memory_order_acquire);
 }
 
-quota_slot *active_slot_for(conn_t *conn, int *out_slot_index = nullptr) {
+quota_slot *active_slot_for(conn_t *conn, int *out_slot_index = nullptr,
+                            uint64_t *out_gen = nullptr) {
   if (g_registry == nullptr) {
     return nullptr;
   }
-  int slot_index = resolve_slot_index(conn);
-  if (slot_index < 0 || static_cast<size_t>(slot_index) >= kMaxQuotaSessions) {
+  int slot_index = -1;
+  uint64_t expected_gen = 0;
+  resolve_slot_ref(conn, &slot_index, &expected_gen);
+  if (slot_index < 0 || static_cast<size_t>(slot_index) >= kMaxQuotaSessions ||
+      expected_gen == 0) {
     return nullptr;
   }
   quota_slot &slot = g_registry->slots[slot_index];
-  if (slot.state.load(std::memory_order_acquire) != kSlotActive) {
+  if (slot.state.load(std::memory_order_acquire) != kSlotActive ||
+      slot.generation.load(std::memory_order_acquire) != expected_gen) {
     return nullptr;
   }
   if (out_slot_index != nullptr) {
     *out_slot_index = slot_index;
   }
+  if (out_gen != nullptr) {
+    *out_gen = expected_gen;
+  }
   return &slot;
 }
 
+session_tracking_state *tracking_for_conn(conn_t *conn, bool create) {
+  uint64_t gen = 0;
+  if (active_slot_for(conn, nullptr, &gen) == nullptr || gen == 0) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(g_tracking_map_mutex);
+  auto it = g_tracking_by_gen.find(gen);
+  if (it != g_tracking_by_gen.end()) {
+    return it->second.get();
+  }
+  if (!create) {
+    return nullptr;
+  }
+  auto state = std::make_unique<session_tracking_state>();
+  auto *ptr = state.get();
+  g_tracking_by_gen.emplace(gen, std::move(state));
+  return ptr;
+}
+
+void erase_tracking_for_gen(uint64_t gen) {
+  if (gen == 0) {
+    return;
+  }
+  std::unique_ptr<session_tracking_state> removed;
+  std::lock_guard<std::mutex> lock(g_tracking_map_mutex);
+  auto it = g_tracking_by_gen.find(gen);
+  if (it != g_tracking_by_gen.end()) {
+    removed = std::move(it->second);
+    g_tracking_by_gen.erase(it);
+  }
+}
+
 void reset_slot_locked(quota_slot &slot) {
+  slot.generation.store(0, std::memory_order_release);
   for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
     slot.used[r].store(0, std::memory_order_relaxed);
     slot.limit[r].store(0, std::memory_order_relaxed);
@@ -451,7 +459,19 @@ void reset_slot_locked(quota_slot &slot) {
   slot.state.store(kSlotFree, std::memory_order_release);
 }
 
-void record_rejection_in_registry(int slot_index,
+void force_add_usage(conn_t *conn, lupine_quota_resource resource,
+                     uint64_t amount) {
+  if (!lupine_quota_enabled() || amount == 0) {
+    return;
+  }
+  quota_slot *slot = active_slot_for(conn);
+  if (slot != nullptr) {
+    slot->used[static_cast<uint32_t>(resource)].fetch_add(
+        amount, std::memory_order_acq_rel);
+  }
+}
+
+void record_rejection_in_registry(int slot_index, uint64_t expected_gen,
                                   lupine_quota_resource resource) {
   if (g_registry == nullptr) {
     return;
@@ -464,10 +484,13 @@ void record_rejection_in_registry(int slot_index,
     return;
   }
   char id[LUPINE_QUOTA_IDENTITY_MAX_BYTES + 1] = {};
-  if (slot_index >= 0 && static_cast<size_t>(slot_index) < kMaxQuotaSessions &&
-      g_registry->slots[slot_index].state.load(std::memory_order_acquire) ==
-          kSlotActive) {
-    std::memcpy(id, g_registry->slots[slot_index].identity, sizeof(id));
+  if (slot_index >= 0 && static_cast<size_t>(slot_index) < kMaxQuotaSessions) {
+    const quota_slot &slot = g_registry->slots[slot_index];
+    if (slot.state.load(std::memory_order_acquire) == kSlotActive &&
+        (expected_gen == 0 ||
+         slot.generation.load(std::memory_order_acquire) == expected_gen)) {
+      std::memcpy(id, slot.identity, sizeof(id));
+    }
   }
   if (id[0] == '\0') {
     std::snprintf(id, sizeof(id), "unknown");
@@ -491,32 +514,14 @@ void record_rejection_in_registry(int slot_index,
     entry.in_use = 1;
     copy_identity(entry.identity, id);
     entry.rejected[r] = 1;
+  } else {
+    ++g_registry->overflow_rejected[r];
   }
-}
-
-std::string prometheus_escape(const char *value) {
-  std::string result;
-  if (value == nullptr) {
-    return result;
-  }
-  for (const unsigned char *cursor =
-           reinterpret_cast<const unsigned char *>(value);
-       *cursor != '\0'; ++cursor) {
-    if (*cursor == '\\') {
-      result += "\\\\";
-    } else if (*cursor == '"') {
-      result += "\\\"";
-    } else if (*cursor == '\n') {
-      result += "\\n";
-    } else if (*cursor >= 0x20 && *cursor != 0x7f) {
-      result.push_back(static_cast<char>(*cursor));
-    }
-  }
-  return result;
 }
 
 std::string prom_label(const char *name, const char *value) {
-  return std::string(name) + "=\"" + prometheus_escape(value) + "\"";
+  return std::string(name) + "=\"" + lupine_quota_prometheus_escape(value) +
+         "\"";
 }
 
 bool has_any_nonzero_limit(const lupine_quota_limits &limits) {
@@ -528,7 +533,145 @@ bool has_any_nonzero_limit(const lupine_quota_limits &limits) {
   return false;
 }
 
+template <typename KeyT, typename MapMember>
+void track_alloc_impl(conn_t *conn, KeyT key, uint64_t bytes,
+                      uint64_t context_key, lupine_quota_resource res,
+                      MapMember member) {
+  if (!lupine_quota_enabled() || key == 0 || bytes == 0) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  uint64_t replaced_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto &map = state->*member;
+    auto it = map.find(key);
+    if (it != map.end()) {
+      replaced_bytes = it->second.bytes;
+      it->second = {bytes, context_key};
+    } else {
+      map.emplace(key, lupine_quota_alloc_record{bytes, context_key});
+    }
+  }
+  if (replaced_bytes != 0) {
+    lupine_quota_release(conn, res, replaced_bytes);
+  }
+}
+
+template <typename KeyT, typename MapMember>
+lupine_quota_alloc_record take_alloc_impl(conn_t *conn, KeyT key,
+                                          lupine_quota_resource res,
+                                          MapMember member) {
+  lupine_quota_alloc_record rec;
+  if (!lupine_quota_enabled() || key == 0) {
+    return rec;
+  }
+  auto *state = tracking_for_conn(conn, false);
+  if (state == nullptr) {
+    return rec;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto &map = state->*member;
+    auto it = map.find(key);
+    if (it != map.end()) {
+      rec = it->second;
+      map.erase(it);
+    }
+  }
+  if (rec.bytes != 0) {
+    lupine_quota_release(conn, res, rec.bytes);
+  }
+  return rec;
+}
+
+template <typename KeyT, typename MapMember>
+void restore_alloc_impl(conn_t *conn, KeyT key,
+                        const lupine_quota_alloc_record &rec,
+                        lupine_quota_resource res, MapMember member) {
+  if (!lupine_quota_enabled() || key == 0 || rec.bytes == 0) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    inserted = (state->*member).emplace(key, rec).second;
+  }
+  if (inserted) {
+    force_add_usage(conn, res, rec.bytes);
+  }
+}
+
 } // namespace
+
+std::string lupine_quota_prometheus_escape(const char *value) {
+  std::string out;
+  if (value == nullptr) {
+    return out;
+  }
+  const auto *s = reinterpret_cast<const unsigned char *>(value);
+  for (size_t i = 0; s[i] != '\0';) {
+    unsigned char c = s[i];
+    if (c == '\\') {
+      out += "\\\\";
+      ++i;
+    } else if (c == '"') {
+      out += "\\\"";
+      ++i;
+    } else if (c == '\n') {
+      out += "\\n";
+      ++i;
+    } else if (c < 0x20 || c == 0x7f) {
+      ++i;
+    } else if (c < 0x80) {
+      out.push_back(static_cast<char>(c));
+      ++i;
+    } else {
+      // Validate UTF-8 multibyte sequence; replace invalid bytes with '?'.
+      size_t need = 0;
+      uint32_t cp = 0;
+      if ((c & 0xe0) == 0xc0) {
+        need = 2;
+        cp = c & 0x1f;
+      } else if ((c & 0xf0) == 0xe0) {
+        need = 3;
+        cp = c & 0x0f;
+      } else if ((c & 0xf8) == 0xf0) {
+        need = 4;
+        cp = c & 0x07;
+      }
+      bool valid = need != 0;
+      for (size_t j = 1; valid && j < need; ++j) {
+        if ((s[i + j] & 0xc0) != 0x80) {
+          valid = false;
+        } else {
+          cp = (cp << 6) | (s[i + j] & 0x3f);
+        }
+      }
+      if (valid) {
+        uint32_t min_cp = need == 2 ? 0x80 : (need == 3 ? 0x800 : 0x10000);
+        if (cp < min_cp || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff)) {
+          valid = false;
+        }
+      }
+      if (valid) {
+        out.append(reinterpret_cast<const char *>(s + i), need);
+        i += need;
+      } else {
+        out.push_back('?');
+        ++i;
+      }
+    }
+  }
+  return out;
+}
 
 bool lupine_quota_config::any_configured() const {
   if (has_any_nonzero_limit(defaults)) {
@@ -562,11 +705,10 @@ bool lupine_quota_parse_bytes(const std::string &text, uint64_t *out) {
   if (out == nullptr) {
     return false;
   }
-  std::string s = trim(text);
-  if (s.empty()) {
+  std::string lower = to_lower(trim(text));
+  if (lower.empty()) {
     return false;
   }
-  std::string lower = to_lower(s);
   if (lower == "unlimited" || lower == "none" || lower == "inf") {
     *out = 0;
     return true;
@@ -579,35 +721,32 @@ bool lupine_quota_parse_bytes(const std::string &text, uint64_t *out) {
   if (pos == 0) {
     return false;
   }
-  std::string num_str = lower.substr(0, pos);
-  std::string unit = trim(lower.substr(pos));
-
   errno = 0;
   char *end = nullptr;
+  std::string num_str = lower.substr(0, pos);
   unsigned long long base = std::strtoull(num_str.c_str(), &end, 10);
   if (errno == ERANGE || end == num_str.c_str() || *end != '\0') {
     return false;
   }
-
-  uint64_t multiplier = 1;
+  std::string unit = trim(lower.substr(pos));
+  uint64_t mult = 1;
   if (unit.empty() || unit == "b") {
-    multiplier = 1;
+    mult = 1;
   } else if (unit == "k" || unit == "kb" || unit == "kib") {
-    multiplier = 1024ull;
+    mult = 1024ull;
   } else if (unit == "m" || unit == "mb" || unit == "mib") {
-    multiplier = 1024ull * 1024ull;
+    mult = 1024ull << 10;
   } else if (unit == "g" || unit == "gb" || unit == "gib") {
-    multiplier = 1024ull * 1024ull * 1024ull;
+    mult = 1024ull << 20;
   } else if (unit == "t" || unit == "tb" || unit == "tib") {
-    multiplier = 1024ull * 1024ull * 1024ull * 1024ull;
+    mult = 1024ull << 30;
   } else {
     return false;
   }
-
-  if (base > std::numeric_limits<uint64_t>::max() / multiplier) {
+  if (base > std::numeric_limits<uint64_t>::max() / mult) {
     return false;
   }
-  *out = static_cast<uint64_t>(base) * multiplier;
+  *out = static_cast<uint64_t>(base) * mult;
   return true;
 }
 
@@ -615,11 +754,10 @@ bool lupine_quota_parse_count(const std::string &text, uint64_t *out) {
   if (out == nullptr) {
     return false;
   }
-  std::string s = trim(text);
-  if (s.empty()) {
+  std::string lower = to_lower(trim(text));
+  if (lower.empty()) {
     return false;
   }
-  std::string lower = to_lower(s);
   if (lower == "unlimited" || lower == "none" || lower == "inf") {
     *out = 0;
     return true;
@@ -652,7 +790,7 @@ bool lupine_quota_parse_file_text(const std::string &text,
   std::string current_pattern;
   lupine_quota_limits current_limits;
 
-  auto flush_section = [&]() {
+  auto flush = [&]() {
     if (in_identity) {
       merge_rule_into(config->overrides, current_pattern, current_limits);
     } else {
@@ -668,15 +806,15 @@ bool lupine_quota_parse_file_text(const std::string &text,
       continue;
     }
     if (trimmed.front() == '[' && trimmed.back() == ']') {
-      flush_section();
+      flush();
       std::string header = trim(trimmed.substr(1, trimmed.size() - 2));
-      std::string lower_header = to_lower(header);
-      if (lower_header == "default" || lower_header == "defaults") {
+      std::string lh = to_lower(header);
+      if (lh == "default" || lh == "defaults") {
         in_identity = false;
         current_pattern.clear();
         continue;
       }
-      if (lower_header.compare(0, 9, "identity:") == 0) {
+      if (lh.compare(0, 9, "identity:") == 0) {
         current_pattern = trim(header.substr(9));
         if (current_pattern.empty() ||
             current_pattern.size() > LUPINE_QUOTA_IDENTITY_MAX_BYTES) {
@@ -695,7 +833,6 @@ bool lupine_quota_parse_file_text(const std::string &text,
       }
       return false;
     }
-
     size_t eq = trimmed.find('=');
     if (eq == std::string::npos) {
       if (error != nullptr) {
@@ -705,9 +842,8 @@ bool lupine_quota_parse_file_text(const std::string &text,
     }
     std::string key = trim(trimmed.substr(0, eq));
     std::string value = trim(trimmed.substr(eq + 1));
-    // Strip inline comments preceded by whitespace.
-    for (size_t i = 0; i < value.size(); ++i) {
-      if ((value[i] == '#' || value[i] == ';') && i > 0 &&
+    for (size_t i = 1; i < value.size(); ++i) {
+      if ((value[i] == '#' || value[i] == ';') &&
           std::isspace(static_cast<unsigned char>(value[i - 1]))) {
         value = trim(value.substr(0, i));
         break;
@@ -721,7 +857,7 @@ bool lupine_quota_parse_file_text(const std::string &text,
       return false;
     }
   }
-  flush_section();
+  flush();
   return true;
 }
 
@@ -745,8 +881,7 @@ bool lupine_quota_parse_overrides_string(const std::string &spec,
   if (config == nullptr) {
     return false;
   }
-  size_t pos = 0;
-  while (pos < spec.size()) {
+  for (size_t pos = 0; pos < spec.size();) {
     size_t semi = spec.find(';', pos);
     std::string rule_str =
         trim(spec.substr(pos, semi == std::string::npos ? semi : semi - pos));
@@ -754,24 +889,20 @@ bool lupine_quota_parse_overrides_string(const std::string &spec,
     if (rule_str.empty()) {
       continue;
     }
-
-    bool is_default = false;
+    bool is_default = false, has_target = false;
     std::string identity;
     lupine_quota_limits limits;
-    bool has_target = false;
 
-    size_t token_pos = 0;
-    while (token_pos < rule_str.size()) {
-      size_t comma = rule_str.find(',', token_pos);
-      std::string token = trim(rule_str.substr(
-          token_pos, comma == std::string::npos ? comma : comma - token_pos));
-      token_pos = comma == std::string::npos ? rule_str.size() : comma + 1;
+    for (size_t tp = 0; tp < rule_str.size();) {
+      size_t comma = rule_str.find(',', tp);
+      std::string token = trim(
+          rule_str.substr(tp, comma == std::string::npos ? comma : comma - tp));
+      tp = comma == std::string::npos ? rule_str.size() : comma + 1;
       if (token.empty()) {
         continue;
       }
       if (!has_target && to_lower(token) == "default") {
-        is_default = true;
-        has_target = true;
+        is_default = has_target = true;
         continue;
       }
       size_t eq = token.find('=');
@@ -799,7 +930,6 @@ bool lupine_quota_parse_overrides_string(const std::string &spec,
         return false;
       }
     }
-
     if (!has_target) {
       if (error != nullptr) {
         *error =
@@ -825,6 +955,21 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
   }
   *config = {};
 
+  static constexpr struct {
+    const char *flag;
+    const char *key;
+  } kCliFlags[] = {
+      {"--quota-gpu-memory-bytes", "gpu_memory_bytes"},
+      {"--quota-gpu-memory", "gpu_memory_bytes"},
+      {"--quota-host-staging-bytes", "host_staging_bytes"},
+      {"--quota-host-staging", "host_staging_bytes"},
+      {"--quota-max-handles", "max_handles"},
+      {"--quota-max-lanes", "max_lanes"},
+      {"--quota-max-callbacks", "max_callbacks"},
+      {"--quota-max-sidecar-objects", "max_sidecar_objects"},
+      {"--quota-max-outstanding-requests", "max_outstanding_requests"},
+  };
+
   std::string cli_config_path;
   std::vector<std::pair<std::string, std::string>> cli_defaults;
   std::vector<std::string> cli_overrides;
@@ -834,8 +979,9 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
       continue;
     }
     std::string arg = argv[i];
+    size_t eq = arg.find('=');
+    std::string flag_name = eq == std::string::npos ? arg : arg.substr(0, eq);
     auto take_value = [&](std::string *out_val) -> bool {
-      size_t eq = arg.find('=');
       if (eq != std::string::npos) {
         *out_val = arg.substr(eq + 1);
         return true;
@@ -848,26 +994,6 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
         *error = "Missing value for CLI option '" + arg + "'";
       }
       return false;
-    };
-    std::string flag_name = arg;
-    size_t eq = arg.find('=');
-    if (eq != std::string::npos) {
-      flag_name = arg.substr(0, eq);
-    }
-
-    static constexpr struct {
-      const char *flag;
-      const char *key;
-    } kCliFlags[] = {
-        {"--quota-gpu-memory-bytes", "gpu_memory_bytes"},
-        {"--quota-gpu-memory", "gpu_memory_bytes"},
-        {"--quota-host-staging-bytes", "host_staging_bytes"},
-        {"--quota-host-staging", "host_staging_bytes"},
-        {"--quota-max-handles", "max_handles"},
-        {"--quota-max-lanes", "max_lanes"},
-        {"--quota-max-callbacks", "max_callbacks"},
-        {"--quota-max-sidecar-objects", "max_sidecar_objects"},
-        {"--quota-max-outstanding-requests", "max_outstanding_requests"},
     };
 
     std::string val;
@@ -901,24 +1027,22 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
     }
   }
 
-  // Layer 1: config file (CLI path takes precedence over env path).
+  // Layer 1: config file (CLI path overrides env path).
   const char *env_config = std::getenv("LUPINE_QUOTA_CONFIG");
   std::string config_path = !cli_config_path.empty()
                                 ? cli_config_path
                                 : (env_config != nullptr ? env_config : "");
-  if (!config_path.empty()) {
-    if (!lupine_quota_parse_file(config_path, config, error)) {
-      return false;
-    }
+  if (!config_path.empty() &&
+      !lupine_quota_parse_file(config_path, config, error)) {
+    return false;
   }
 
-  // Layer 2: global env vars override config file [default].
-  struct env_binding {
-    const char *env_primary;
-    const char *env_alias;
+  // Layer 2: global env vars + inline env overrides.
+  static constexpr struct {
+    const char *primary;
+    const char *alias;
     const char *key;
-  };
-  static constexpr env_binding kEnvBindings[] = {
+  } kEnvBindings[] = {
       {"LUPINE_QUOTA_GPU_MEMORY_BYTES", "LUPINE_QUOTA_GPU_MEMORY",
        "gpu_memory_bytes"},
       {"LUPINE_QUOTA_HOST_STAGING_BYTES", "LUPINE_QUOTA_HOST_STAGING",
@@ -930,27 +1054,24 @@ bool lupine_quota_load_config_from_env_and_args(int argc, char **argv,
       {"LUPINE_QUOTA_MAX_OUTSTANDING_REQUESTS", nullptr,
        "max_outstanding_requests"},
   };
-  for (const auto &binding : kEnvBindings) {
-    const char *val = std::getenv(binding.env_primary);
-    if ((val == nullptr || val[0] == '\0') && binding.env_alias != nullptr) {
-      val = std::getenv(binding.env_alias);
+  for (const auto &b : kEnvBindings) {
+    const char *val = std::getenv(b.primary);
+    if ((val == nullptr || val[0] == '\0') && b.alias != nullptr) {
+      val = std::getenv(b.alias);
     }
-    if (val != nullptr && val[0] != '\0') {
-      if (!apply_key_value(binding.key, val, &config->defaults, error)) {
-        return false;
-      }
+    if (val != nullptr && val[0] != '\0' &&
+        !apply_key_value(b.key, val, &config->defaults, error)) {
+      return false;
     }
   }
-
-  // Layer 2b: inline identity overrides env var.
-  if (const char *env_overrides = std::getenv("LUPINE_QUOTA_OVERRIDES")) {
-    if (env_overrides[0] != '\0' &&
-        !lupine_quota_parse_overrides_string(env_overrides, config, error)) {
+  if (const char *env_ov = std::getenv("LUPINE_QUOTA_OVERRIDES")) {
+    if (env_ov[0] != '\0' &&
+        !lupine_quota_parse_overrides_string(env_ov, config, error)) {
       return false;
     }
   }
 
-  // Layer 3: CLI global defaults and overrides take highest precedence.
+  // Layer 3: CLI defaults and overrides take highest precedence.
   for (const auto &[key, val] : cli_defaults) {
     if (!apply_key_value(key, val, &config->defaults, error)) {
       return false;
@@ -968,10 +1089,13 @@ bool lupine_quota_initialize(const lupine_quota_config &config) {
   if (g_registry != nullptr) {
     lupine_quota_shutdown();
   }
+  g_init_failed.store(false, std::memory_order_release);
   if (config.overrides.size() > kMaxQuotaRules) {
     LUPINE_LOG_ERROR("Too many quota override rules ("
                      << config.overrides.size() << " > " << kMaxQuotaRules
                      << ")");
+    g_init_failed.store(true, std::memory_order_release);
+    g_lupine_quota_active.store(true, std::memory_order_release);
     return false;
   }
 
@@ -980,43 +1104,46 @@ bool lupine_quota_initialize(const lupine_quota_config &config) {
                       MAP_SHARED | MAP_ANONYMOUS, -1, 0);
   if (memory == MAP_FAILED) {
     LUPINE_LOG_ERROR("Unable to allocate quota registry: " << strerror(errno));
+    g_init_failed.store(true, std::memory_order_release);
+    g_lupine_quota_active.store(true, std::memory_order_release);
     return false;
   }
   g_registry = new (memory) quota_registry();
+  pthread_mutexattr_t attrs;
+  pthread_mutexattr_init(&attrs);
+  pthread_mutexattr_setpshared(&attrs, PTHREAD_PROCESS_SHARED);
+#ifdef __linux__
+  pthread_mutexattr_setrobust(&attrs, PTHREAD_MUTEX_ROBUST);
+#endif
+  pthread_mutex_init(&g_registry->registry_mutex, &attrs);
+  pthread_mutexattr_destroy(&attrs);
 #else
   g_registry = new (std::nothrow) quota_registry();
   if (g_registry == nullptr) {
+    g_init_failed.store(true, std::memory_order_release);
+    g_lupine_quota_active.store(true, std::memory_order_release);
     return false;
   }
 #endif
 
-#ifndef _WIN32
-  pthread_mutexattr_t attrs;
-  pthread_mutexattr_init(&attrs);
-  pthread_mutexattr_setpshared(&attrs, PTHREAD_PROCESS_SHARED);
-  pthread_mutexattr_setrobust(&attrs, PTHREAD_MUTEX_ROBUST);
-  pthread_mutex_init(&g_registry->registry_mutex, &attrs);
-  pthread_mutexattr_destroy(&attrs);
-#endif
-
+  g_registry->next_generation.store(1, std::memory_order_relaxed);
   g_registry->default_present_mask = config.defaults.present_mask;
-  for (uint32_t i = 0; i < LUPINE_QUOTA_RESOURCE_COUNT; ++i) {
-    g_registry->default_values[i] = config.defaults.values[i];
-  }
+  std::memcpy(g_registry->default_values, config.defaults.values,
+              sizeof(g_registry->default_values));
   g_registry->rule_count = static_cast<uint32_t>(config.overrides.size());
   for (size_t i = 0; i < config.overrides.size(); ++i) {
     auto &dst = g_registry->rules[i];
     copy_identity(dst.pattern, config.overrides[i].pattern.c_str());
     dst.present_mask = config.overrides[i].limits.present_mask;
-    for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
-      dst.values[r] = config.overrides[i].limits.values[r];
-    }
+    std::memcpy(dst.values, config.overrides[i].limits.values,
+                sizeof(dst.values));
   }
 
   bool active = config.any_configured();
   g_registry->active_flag = active ? 1u : 0u;
   g_lupine_quota_active.store(active, std::memory_order_release);
   g_process_slot.store(-1, std::memory_order_release);
+  g_process_generation.store(0, std::memory_order_release);
   return true;
 }
 
@@ -1024,17 +1151,21 @@ bool lupine_quota_initialize_from_env_and_args(int argc, char **argv,
                                                std::string *error) {
   lupine_quota_config config;
   if (!lupine_quota_load_config_from_env_and_args(argc, argv, &config, error)) {
+    g_init_failed.store(true, std::memory_order_release);
+    g_lupine_quota_active.store(true, std::memory_order_release);
     return false;
   }
   return lupine_quota_initialize(config);
 }
 
 void lupine_quota_shutdown() {
+  g_init_failed.store(false, std::memory_order_release);
   g_lupine_quota_active.store(false, std::memory_order_release);
   g_process_slot.store(-1, std::memory_order_release);
+  g_process_generation.store(0, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(g_tracking_map_mutex);
-    g_tracking_by_slot.clear();
+    g_tracking_by_gen.clear();
   }
   if (g_registry == nullptr) {
     return;
@@ -1049,27 +1180,28 @@ void lupine_quota_shutdown() {
   g_registry = nullptr;
 }
 
-int lupine_quota_register_session(conn_t *conn, const char *identity) {
+bool lupine_quota_register_session(conn_t *conn, const char *identity) {
   if (conn != nullptr) {
     conn->quota_slot = -1;
+    conn->quota_generation = 0;
   }
-  // Support embedded single-connection entrypoints
-  // (lupine_server_serve_connection_v1 or LUPINE_CONNECTION_FD) that bypass
-  // lupine_server_main().
+  if (g_init_failed.load(std::memory_order_acquire)) {
+    return false;
+  }
   if (g_registry == nullptr) {
     std::string err;
     if (!lupine_quota_initialize_from_env_and_args(0, nullptr, &err)) {
       LUPINE_LOG_ERROR("Quota initialization failed: " << err);
-      return -1;
+      return false;
     }
   }
   if (!lupine_quota_enabled()) {
-    return -1;
+    return true;
   }
 
   registry_lock_guard lock(g_registry);
   if (!lock) {
-    return -1;
+    return false;
   }
 
   int32_t pid = current_pid();
@@ -1079,7 +1211,6 @@ int lupine_quota_register_session(conn_t *conn, const char *identity) {
   } else {
     std::snprintf(effective_id, sizeof(effective_id), "session:%d", pid);
   }
-
   lupine_quota_limits resolved =
       resolve_from_registry_locked(g_registry, effective_id);
 
@@ -1088,65 +1219,54 @@ int lupine_quota_register_session(conn_t *conn, const char *identity) {
     if (slot.state.load(std::memory_order_acquire) != kSlotFree) {
       continue;
     }
+    uint64_t gen =
+        g_registry->next_generation.fetch_add(1, std::memory_order_acq_rel);
+    if (gen == 0) {
+      gen = g_registry->next_generation.fetch_add(1, std::memory_order_acq_rel);
+    }
     slot.server_pid = pid;
     copy_identity(slot.identity, effective_id);
     for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
       slot.used[r].store(0, std::memory_order_relaxed);
       slot.limit[r].store(resolved.values[r], std::memory_order_relaxed);
     }
+    slot.generation.store(gen, std::memory_order_release);
     slot.state.store(kSlotActive, std::memory_order_release);
     int idx = static_cast<int>(i);
     if (conn != nullptr) {
       conn->quota_slot = idx;
+      conn->quota_generation = gen;
     }
 #ifndef _WIN32
     g_process_slot.store(idx, std::memory_order_release);
+    g_process_generation.store(gen, std::memory_order_release);
 #endif
-    (void)tracking_for_slot(idx, true);
-    return idx;
+    (void)tracking_for_conn(conn, true);
+    return true;
   }
   g_registry->dropped_sessions.fetch_add(1, std::memory_order_relaxed);
-  return -1;
-}
-
-void lupine_quota_update_session_identity(conn_t *conn, const char *identity) {
-  if (!lupine_quota_enabled() || g_registry == nullptr || identity == nullptr ||
-      identity[0] == '\0') {
-    return;
-  }
-  int slot_index = resolve_slot_index(conn);
-  if (slot_index < 0 || static_cast<size_t>(slot_index) >= kMaxQuotaSessions) {
-    return;
-  }
-  registry_lock_guard lock(g_registry);
-  if (!lock) {
-    return;
-  }
-  quota_slot &slot = g_registry->slots[slot_index];
-  if (slot.state.load(std::memory_order_acquire) != kSlotActive) {
-    return;
-  }
-  copy_identity(slot.identity, identity);
-  lupine_quota_limits resolved =
-      resolve_from_registry_locked(g_registry, slot.identity);
-  for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
-    slot.limit[r].store(resolved.values[r], std::memory_order_release);
-  }
+  LUPINE_LOG_ERROR("Quota session registry full; rejecting new session.");
+  return false;
 }
 
 void lupine_quota_unregister_session(conn_t *conn) {
-  int slot_index = resolve_slot_index(conn);
+  int slot_index = -1;
+  uint64_t gen = 0;
+  resolve_slot_ref(conn, &slot_index, &gen);
   if (conn != nullptr) {
     conn->quota_slot = -1;
+    conn->quota_generation = 0;
   }
 #ifndef _WIN32
-  if (g_process_slot.load(std::memory_order_acquire) == slot_index) {
+  if (g_process_slot.load(std::memory_order_acquire) == slot_index &&
+      g_process_generation.load(std::memory_order_acquire) == gen) {
     g_process_slot.store(-1, std::memory_order_release);
+    g_process_generation.store(0, std::memory_order_release);
   }
 #endif
-  erase_tracking_for_slot(slot_index);
+  erase_tracking_for_gen(gen);
   if (g_registry == nullptr || slot_index < 0 ||
-      static_cast<size_t>(slot_index) >= kMaxQuotaSessions) {
+      static_cast<size_t>(slot_index) >= kMaxQuotaSessions || gen == 0) {
     return;
   }
   registry_lock_guard lock(g_registry);
@@ -1154,7 +1274,8 @@ void lupine_quota_unregister_session(conn_t *conn) {
     return;
   }
   quota_slot &slot = g_registry->slots[slot_index];
-  if (slot.state.load(std::memory_order_acquire) == kSlotActive) {
+  if (slot.state.load(std::memory_order_acquire) == kSlotActive &&
+      slot.generation.load(std::memory_order_acquire) == gen) {
     reset_slot_locked(slot);
   }
 }
@@ -1182,28 +1303,27 @@ bool lupine_quota_try_acquire(conn_t *conn, lupine_quota_resource resource,
     return true;
   }
   int slot_index = -1;
-  quota_slot *slot = active_slot_for(conn, &slot_index);
+  uint64_t gen = 0;
+  quota_slot *slot = active_slot_for(conn, &slot_index, &gen);
   if (slot == nullptr) {
-    return true;
+    // Fail closed when quotas are active and the session has no valid slot.
+    if (record_rejection) {
+      record_rejection_in_registry(-1, 0, resource);
+    }
+    return false;
   }
   uint32_t r = static_cast<uint32_t>(resource);
   uint64_t limit = slot->limit[r].load(std::memory_order_acquire);
   uint64_t current = slot->used[r].load(std::memory_order_relaxed);
   for (;;) {
-    if (amount > std::numeric_limits<uint64_t>::max() - current) {
+    if (amount > std::numeric_limits<uint64_t>::max() - current ||
+        (limit != 0 && current + amount > limit)) {
       if (record_rejection) {
-        record_rejection_in_registry(slot_index, resource);
+        record_rejection_in_registry(slot_index, gen, resource);
       }
       return false;
     }
-    uint64_t next = current + amount;
-    if (limit != 0 && next > limit) {
-      if (record_rejection) {
-        record_rejection_in_registry(slot_index, resource);
-      }
-      return false;
-    }
-    if (slot->used[r].compare_exchange_weak(current, next,
+    if (slot->used[r].compare_exchange_weak(current, current + amount,
                                             std::memory_order_acq_rel,
                                             std::memory_order_relaxed)) {
       return true;
@@ -1232,6 +1352,17 @@ void lupine_quota_release(conn_t *conn, lupine_quota_resource resource,
   }
 }
 
+void lupine_quota_record_rejection(conn_t *conn,
+                                   lupine_quota_resource resource) {
+  if (!lupine_quota_enabled()) {
+    return;
+  }
+  int slot_index = -1;
+  uint64_t gen = 0;
+  (void)active_slot_for(conn, &slot_index, &gen);
+  record_rejection_in_registry(slot_index, gen, resource);
+}
+
 uint64_t lupine_quota_current_usage(conn_t *conn,
                                     lupine_quota_resource resource) {
   const quota_slot *slot = active_slot_for(conn);
@@ -1250,99 +1381,39 @@ uint64_t lupine_quota_effective_limit(conn_t *conn,
 
 void lupine_quota_track_device_alloc(conn_t *conn, uint64_t key, uint64_t bytes,
                                      uint64_t context_key) {
-  if (!lupine_quota_enabled() || key == 0 || bytes == 0) {
-    return;
-  }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), true);
-  if (state == nullptr) {
-    return;
-  }
-  uint64_t replaced_bytes = 0;
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    auto it = state->device_allocs.find(key);
-    if (it != state->device_allocs.end()) {
-      replaced_bytes = it->second.bytes;
-      it->second = {bytes, context_key};
-    } else {
-      state->device_allocs.emplace(key,
-                                   device_alloc_record{bytes, context_key});
-    }
-  }
-  if (replaced_bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, replaced_bytes);
-  }
+  track_alloc_impl(conn, key, bytes, context_key, LUPINE_QUOTA_GPU_MEMORY_BYTES,
+                   &session_tracking_state::device_allocs);
 }
 
-uint64_t lupine_quota_untrack_device_alloc(conn_t *conn, uint64_t key) {
-  if (!lupine_quota_enabled() || key == 0) {
-    return 0;
-  }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), false);
-  if (state == nullptr) {
-    return 0;
-  }
-  uint64_t bytes = 0;
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    auto it = state->device_allocs.find(key);
-    if (it != state->device_allocs.end()) {
-      bytes = it->second.bytes;
-      state->device_allocs.erase(it);
-    }
-  }
-  if (bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, bytes);
-  }
-  return bytes;
+lupine_quota_alloc_record lupine_quota_take_device_alloc(conn_t *conn,
+                                                         uint64_t key) {
+  return take_alloc_impl(conn, key, LUPINE_QUOTA_GPU_MEMORY_BYTES,
+                         &session_tracking_state::device_allocs);
 }
 
-void lupine_quota_track_host_alloc(conn_t *conn, uintptr_t key,
-                                   uint64_t bytes) {
-  if (!lupine_quota_enabled() || key == 0 || bytes == 0) {
-    return;
-  }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), true);
-  if (state == nullptr) {
-    return;
-  }
-  uint64_t replaced_bytes = 0;
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    auto it = state->host_allocs.find(key);
-    if (it != state->host_allocs.end()) {
-      replaced_bytes = it->second;
-      it->second = bytes;
-    } else {
-      state->host_allocs.emplace(key, bytes);
-    }
-  }
-  if (replaced_bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, replaced_bytes);
-  }
+void lupine_quota_restore_device_alloc(conn_t *conn, uint64_t key,
+                                       const lupine_quota_alloc_record &rec) {
+  restore_alloc_impl(conn, key, rec, LUPINE_QUOTA_GPU_MEMORY_BYTES,
+                     &session_tracking_state::device_allocs);
 }
 
-uint64_t lupine_quota_untrack_host_alloc(conn_t *conn, uintptr_t key) {
-  if (!lupine_quota_enabled() || key == 0) {
-    return 0;
-  }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), false);
-  if (state == nullptr) {
-    return 0;
-  }
-  uint64_t bytes = 0;
-  {
-    std::lock_guard<std::mutex> lock(state->mutex);
-    auto it = state->host_allocs.find(key);
-    if (it != state->host_allocs.end()) {
-      bytes = it->second;
-      state->host_allocs.erase(it);
-    }
-  }
-  if (bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, bytes);
-  }
-  return bytes;
+void lupine_quota_track_host_alloc(conn_t *conn, uintptr_t key, uint64_t bytes,
+                                   uint64_t context_key) {
+  track_alloc_impl(conn, key, bytes, context_key,
+                   LUPINE_QUOTA_HOST_STAGING_BYTES,
+                   &session_tracking_state::host_allocs);
+}
+
+lupine_quota_alloc_record lupine_quota_take_host_alloc(conn_t *conn,
+                                                       uintptr_t key) {
+  return take_alloc_impl(conn, key, LUPINE_QUOTA_HOST_STAGING_BYTES,
+                         &session_tracking_state::host_allocs);
+}
+
+void lupine_quota_restore_host_alloc(conn_t *conn, uintptr_t key,
+                                     const lupine_quota_alloc_record &rec) {
+  restore_alloc_impl(conn, key, rec, LUPINE_QUOTA_HOST_STAGING_BYTES,
+                     &session_tracking_state::host_allocs);
 }
 
 void lupine_quota_track_handle(conn_t *conn, lupine_handle_kind kind,
@@ -1351,7 +1422,7 @@ void lupine_quota_track_handle(conn_t *conn, lupine_handle_kind kind,
   if (!lupine_quota_enabled() || handle == 0) {
     return;
   }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), true);
+  auto *state = tracking_for_conn(conn, true);
   if (state == nullptr) {
     return;
   }
@@ -1364,9 +1435,10 @@ void lupine_quota_track_handle(conn_t *conn, lupine_handle_kind kind,
     if (it != state->handles.end()) {
       duplicate = true;
       replaced_gpu_bytes = it->second.aux_gpu_bytes;
-      it->second = {context_key, aux_gpu_bytes};
+      it->second = {context_key, aux_gpu_bytes, true};
     } else {
-      state->handles.emplace(k, handle_record{context_key, aux_gpu_bytes});
+      state->handles.emplace(
+          k, lupine_quota_handle_record{context_key, aux_gpu_bytes, true});
     }
   }
   if (duplicate) {
@@ -1378,41 +1450,234 @@ void lupine_quota_track_handle(conn_t *conn, lupine_handle_kind kind,
   }
 }
 
-bool lupine_quota_untrack_handle(conn_t *conn, lupine_handle_kind kind,
-                                 uint64_t handle,
-                                 uint64_t *released_gpu_bytes) {
-  if (released_gpu_bytes != nullptr) {
-    *released_gpu_bytes = 0;
-  }
+lupine_quota_handle_record lupine_quota_take_handle(conn_t *conn,
+                                                    lupine_handle_kind kind,
+                                                    uint64_t handle) {
+  lupine_quota_handle_record rec;
   if (!lupine_quota_enabled() || handle == 0) {
-    return false;
+    return rec;
   }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), false);
+  auto *state = tracking_for_conn(conn, false);
   if (state == nullptr) {
-    return false;
+    return rec;
   }
-  bool found = false;
-  uint64_t aux_bytes = 0;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     handle_key k{handle, static_cast<uint8_t>(kind)};
     auto it = state->handles.find(k);
     if (it != state->handles.end()) {
-      found = true;
-      aux_bytes = it->second.aux_gpu_bytes;
+      rec = it->second;
+      rec.found = true;
       state->handles.erase(it);
     }
   }
-  if (found) {
+  if (rec.found) {
     lupine_quota_release(conn, LUPINE_QUOTA_HANDLES, 1);
-    if (aux_bytes != 0) {
-      lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, aux_bytes);
-    }
-    if (released_gpu_bytes != nullptr) {
-      *released_gpu_bytes = aux_bytes;
+    if (rec.aux_gpu_bytes != 0) {
+      lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
+                           rec.aux_gpu_bytes);
     }
   }
-  return found;
+  return rec;
+}
+
+void lupine_quota_restore_handle(conn_t *conn, lupine_handle_kind kind,
+                                 uint64_t handle,
+                                 const lupine_quota_handle_record &rec) {
+  if (!lupine_quota_enabled() || handle == 0 || !rec.found) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    handle_key k{handle, static_cast<uint8_t>(kind)};
+    inserted = state->handles.emplace(k, rec).second;
+  }
+  if (inserted) {
+    force_add_usage(conn, LUPINE_QUOTA_HANDLES, 1);
+    if (rec.aux_gpu_bytes != 0) {
+      force_add_usage(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, rec.aux_gpu_bytes);
+    }
+  }
+}
+
+void lupine_quota_track_vmm_alloc(conn_t *conn, uint64_t handle,
+                                  uint64_t bytes) {
+  if (!lupine_quota_enabled() || handle == 0) {
+    return;
+  }
+  lupine_quota_track_handle(conn, lupine_handle_kind::mem_handle, handle, 0, 0);
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  uint64_t replaced_bytes = 0;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto it = state->vmm_backings.find(handle);
+    if (it != state->vmm_backings.end()) {
+      replaced_bytes = it->second.bytes;
+      it->second = {bytes, true, 0};
+    } else {
+      state->vmm_backings.emplace(handle, vmm_backing_record{bytes, true, 0});
+    }
+  }
+  if (replaced_bytes != 0) {
+    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, replaced_bytes);
+  }
+}
+
+lupine_quota_vmm_release_token lupine_quota_take_vmm_handle(conn_t *conn,
+                                                            uint64_t handle) {
+  lupine_quota_vmm_release_token tok;
+  tok.handle = handle;
+  if (!lupine_quota_enabled() || handle == 0) {
+    return tok;
+  }
+  tok.released_handle =
+      lupine_quota_take_handle(conn, lupine_handle_kind::mem_handle, handle)
+          .found;
+  auto *state = tracking_for_conn(conn, false);
+  if (state == nullptr) {
+    return tok;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto it = state->vmm_backings.find(handle);
+    if (it != state->vmm_backings.end() && it->second.handle_alive) {
+      tok.bytes = it->second.bytes;
+      it->second.handle_alive = false;
+      if (it->second.map_refs == 0) {
+        tok.released_bytes = true;
+        state->vmm_backings.erase(it);
+      }
+    }
+  }
+  if (tok.released_bytes && tok.bytes != 0) {
+    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, tok.bytes);
+  }
+  return tok;
+}
+
+void lupine_quota_restore_vmm_handle(
+    conn_t *conn, const lupine_quota_vmm_release_token &token) {
+  if (!lupine_quota_enabled() || token.handle == 0) {
+    return;
+  }
+  if (token.released_handle) {
+    lupine_quota_restore_handle(conn, lupine_handle_kind::mem_handle,
+                                token.handle, {0, 0, true});
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  bool restored_bytes = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto it = state->vmm_backings.find(token.handle);
+    if (it != state->vmm_backings.end()) {
+      it->second.handle_alive = true;
+    } else if (token.released_bytes) {
+      state->vmm_backings.emplace(token.handle,
+                                  vmm_backing_record{token.bytes, true, 0});
+      restored_bytes = true;
+    }
+  }
+  if (restored_bytes && token.bytes != 0) {
+    force_add_usage(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, token.bytes);
+  }
+}
+
+void lupine_quota_track_vmm_map(conn_t *conn, uint64_t ptr, uint64_t size,
+                                uint64_t handle) {
+  if (!lupine_quota_enabled() || ptr == 0 || handle == 0) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  std::lock_guard<std::mutex> lock(state->mutex);
+  auto bit = state->vmm_backings.find(handle);
+  if (bit == state->vmm_backings.end()) {
+    return;
+  }
+  if (state->vmm_maps.emplace(ptr, vmm_map_record{handle, size}).second) {
+    ++bit->second.map_refs;
+  }
+}
+
+lupine_quota_vmm_unmap_token lupine_quota_take_vmm_unmap(conn_t *conn,
+                                                         uint64_t ptr) {
+  lupine_quota_vmm_unmap_token tok;
+  tok.ptr = ptr;
+  if (!lupine_quota_enabled() || ptr == 0) {
+    return tok;
+  }
+  auto *state = tracking_for_conn(conn, false);
+  if (state == nullptr) {
+    return tok;
+  }
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    auto mit = state->vmm_maps.find(ptr);
+    if (mit != state->vmm_maps.end()) {
+      tok.found = true;
+      tok.handle = mit->second.handle;
+      tok.size = mit->second.size;
+      state->vmm_maps.erase(mit);
+      auto bit = state->vmm_backings.find(tok.handle);
+      if (bit != state->vmm_backings.end()) {
+        if (bit->second.map_refs > 0) {
+          --bit->second.map_refs;
+        }
+        if (!bit->second.handle_alive && bit->second.map_refs == 0) {
+          tok.bytes = bit->second.bytes;
+          tok.released_bytes = true;
+          state->vmm_backings.erase(bit);
+        }
+      }
+    }
+  }
+  if (tok.released_bytes && tok.bytes != 0) {
+    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, tok.bytes);
+  }
+  return tok;
+}
+
+void lupine_quota_restore_vmm_unmap(conn_t *conn,
+                                    const lupine_quota_vmm_unmap_token &token) {
+  if (!lupine_quota_enabled() || !token.found || token.ptr == 0) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  bool restored_bytes = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    if (state->vmm_maps
+            .emplace(token.ptr, vmm_map_record{token.handle, token.size})
+            .second) {
+      auto bit = state->vmm_backings.find(token.handle);
+      if (bit != state->vmm_backings.end()) {
+        ++bit->second.map_refs;
+      } else if (token.released_bytes) {
+        state->vmm_backings.emplace(token.handle,
+                                    vmm_backing_record{token.bytes, false, 1});
+        restored_bytes = true;
+      }
+    }
+  }
+  if (restored_bytes && token.bytes != 0) {
+    force_add_usage(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, token.bytes);
+  }
 }
 
 void lupine_quota_release_context_resources(conn_t *conn,
@@ -1420,26 +1685,34 @@ void lupine_quota_release_context_resources(conn_t *conn,
   if (!lupine_quota_enabled() || context_key == 0) {
     return;
   }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), false);
+  auto *state = tracking_for_conn(conn, false);
   if (state == nullptr) {
     return;
   }
-  uint64_t released_gpu_bytes = 0;
-  uint64_t released_handles = 0;
+  uint64_t released_gpu = 0, released_host = 0, released_handles = 0;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
     for (auto it = state->device_allocs.begin();
          it != state->device_allocs.end();) {
       if (it->second.context_key == context_key) {
-        released_gpu_bytes += it->second.bytes;
+        released_gpu += it->second.bytes;
         it = state->device_allocs.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    for (auto it = state->host_allocs.begin();
+         it != state->host_allocs.end();) {
+      if (it->second.context_key == context_key) {
+        released_host += it->second.bytes;
+        it = state->host_allocs.erase(it);
       } else {
         ++it;
       }
     }
     for (auto it = state->handles.begin(); it != state->handles.end();) {
       if (it->second.context_key == context_key) {
-        released_gpu_bytes += it->second.aux_gpu_bytes;
+        released_gpu += it->second.aux_gpu_bytes;
         ++released_handles;
         it = state->handles.erase(it);
       } else {
@@ -1447,9 +1720,11 @@ void lupine_quota_release_context_resources(conn_t *conn,
       }
     }
   }
-  if (released_gpu_bytes != 0) {
-    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES,
-                         released_gpu_bytes);
+  if (released_gpu != 0) {
+    lupine_quota_release(conn, LUPINE_QUOTA_GPU_MEMORY_BYTES, released_gpu);
+  }
+  if (released_host != 0) {
+    lupine_quota_release(conn, LUPINE_QUOTA_HOST_STAGING_BYTES, released_host);
   }
   if (released_handles != 0) {
     lupine_quota_release(conn, LUPINE_QUOTA_HANDLES, released_handles);
@@ -1461,35 +1736,36 @@ void lupine_quota_track_sidecar(conn_t *conn, lupine_sidecar_kind kind,
   if (!lupine_quota_enabled() || handle == 0) {
     return;
   }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), true);
+  auto *state = tracking_for_conn(conn, true);
   if (state == nullptr) {
     return;
   }
   bool duplicate = false;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    handle_key k{handle, static_cast<uint8_t>(kind)};
-    duplicate = !state->sidecars.emplace(k, 1).second;
+    duplicate = !state->sidecars
+                     .emplace(handle_key{handle, static_cast<uint8_t>(kind)}, 1)
+                     .second;
   }
   if (duplicate) {
     lupine_quota_release(conn, LUPINE_QUOTA_SIDECAR_OBJECTS, 1);
   }
 }
 
-bool lupine_quota_untrack_sidecar(conn_t *conn, lupine_sidecar_kind kind,
-                                  uint64_t handle) {
+bool lupine_quota_take_sidecar(conn_t *conn, lupine_sidecar_kind kind,
+                               uint64_t handle) {
   if (!lupine_quota_enabled() || handle == 0) {
     return false;
   }
-  auto *state = tracking_for_slot(resolve_slot_index(conn), false);
+  auto *state = tracking_for_conn(conn, false);
   if (state == nullptr) {
     return false;
   }
   bool found = false;
   {
     std::lock_guard<std::mutex> lock(state->mutex);
-    handle_key k{handle, static_cast<uint8_t>(kind)};
-    found = state->sidecars.erase(k) != 0;
+    found = state->sidecars.erase(
+                handle_key{handle, static_cast<uint8_t>(kind)}) != 0;
   }
   if (found) {
     lupine_quota_release(conn, LUPINE_QUOTA_SIDECAR_OBJECTS, 1);
@@ -1497,13 +1773,34 @@ bool lupine_quota_untrack_sidecar(conn_t *conn, lupine_sidecar_kind kind,
   return found;
 }
 
+void lupine_quota_restore_sidecar(conn_t *conn, lupine_sidecar_kind kind,
+                                  uint64_t handle) {
+  if (!lupine_quota_enabled() || handle == 0) {
+    return;
+  }
+  auto *state = tracking_for_conn(conn, true);
+  if (state == nullptr) {
+    return;
+  }
+  bool inserted = false;
+  {
+    std::lock_guard<std::mutex> lock(state->mutex);
+    inserted = state->sidecars
+                   .emplace(handle_key{handle, static_cast<uint8_t>(kind)}, 1)
+                   .second;
+  }
+  if (inserted) {
+    force_add_usage(conn, LUPINE_QUOTA_SIDECAR_OBJECTS, 1);
+  }
+}
+
 std::string lupine_quota_render_metrics() {
   if (g_registry == nullptr) {
     return {};
   }
-
   struct slot_snap {
     int32_t server_pid = 0;
+    uint64_t session = 0;
     std::string identity;
     std::array<uint64_t, LUPINE_QUOTA_RESOURCE_COUNT> used = {};
     std::array<uint64_t, LUPINE_QUOTA_RESOURCE_COUNT> limit = {};
@@ -1516,6 +1813,7 @@ std::string lupine_quota_render_metrics() {
   std::vector<slot_snap> sessions;
   std::vector<rej_snap> session_rejections;
   std::array<uint64_t, LUPINE_QUOTA_RESOURCE_COUNT> rejected_totals = {};
+  std::array<uint64_t, LUPINE_QUOTA_RESOURCE_COUNT> overflow_rejected = {};
   uint64_t dropped_sessions = 0;
   bool active = false;
 
@@ -1530,6 +1828,7 @@ std::string lupine_quota_render_metrics() {
     for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
       rejected_totals[r] =
           g_registry->rejected_total[r].load(std::memory_order_acquire);
+      overflow_rejected[r] = g_registry->overflow_rejected[r];
     }
     for (size_t i = 0; i < kMaxQuotaSessions; ++i) {
       const quota_slot &slot = g_registry->slots[i];
@@ -1538,6 +1837,7 @@ std::string lupine_quota_render_metrics() {
       }
       slot_snap snap;
       snap.server_pid = slot.server_pid;
+      snap.session = slot.generation.load(std::memory_order_acquire);
       snap.identity = slot.identity[0] != '\0' ? slot.identity : "unknown";
       for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
         snap.used[r] = slot.used[r].load(std::memory_order_acquire);
@@ -1564,7 +1864,7 @@ std::string lupine_quota_render_metrics() {
          "configured.\n"
       << "# TYPE lupine_quota_enabled gauge\n"
       << "lupine_quota_enabled " << (active ? 1 : 0) << "\n"
-      << "# HELP lupine_quota_dropped_sessions_total Sessions not tracked "
+      << "# HELP lupine_quota_dropped_sessions_total Sessions rejected "
          "because the quota registry was full.\n"
       << "# TYPE lupine_quota_dropped_sessions_total counter\n"
       << "lupine_quota_dropped_sessions_total " << dropped_sessions << "\n"
@@ -1574,24 +1874,22 @@ std::string lupine_quota_render_metrics() {
   for (const auto &s : sessions) {
     for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
       out << "lupine_quota_usage{" << prom_label("identity", s.identity.c_str())
-          << ",server_pid=\"" << s.server_pid << "\","
-          << prom_label("quota", kResourceNames[r]) << "} " << s.used[r]
-          << "\n";
+          << ",server_pid=\"" << s.server_pid << "\",session=\"" << s.session
+          << "\"," << prom_label("quota", kResourceNames[r]) << "} "
+          << s.used[r] << "\n";
     }
   }
-
   out << "# HELP lupine_quota_limit Configured per-session resource limit "
          "(0 means unlimited).\n"
       << "# TYPE lupine_quota_limit gauge\n";
   for (const auto &s : sessions) {
     for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
       out << "lupine_quota_limit{" << prom_label("identity", s.identity.c_str())
-          << ",server_pid=\"" << s.server_pid << "\","
-          << prom_label("quota", kResourceNames[r]) << "} " << s.limit[r]
-          << "\n";
+          << ",server_pid=\"" << s.server_pid << "\",session=\"" << s.session
+          << "\"," << prom_label("quota", kResourceNames[r]) << "} "
+          << s.limit[r] << "\n";
     }
   }
-
   out << "# HELP lupine_quota_rejected_total Cumulative operations rejected "
          "by quota type.\n"
       << "# TYPE lupine_quota_rejected_total counter\n";
@@ -1600,21 +1898,25 @@ std::string lupine_quota_render_metrics() {
         << prom_label("quota", kResourceNames[r]) << "} " << rejected_totals[r]
         << "\n";
   }
-
   out << "# HELP lupine_quota_session_rejected_total Cumulative operations "
          "rejected by identity and quota type.\n"
       << "# TYPE lupine_quota_session_rejected_total counter\n";
   for (const auto &entry : session_rejections) {
     for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
-      if (entry.rejected[r] == 0) {
-        continue;
+      if (entry.rejected[r] != 0) {
+        out << "lupine_quota_session_rejected_total{"
+            << prom_label("identity", entry.identity.c_str()) << ","
+            << prom_label("quota", kResourceNames[r]) << "} "
+            << entry.rejected[r] << "\n";
       }
-      out << "lupine_quota_session_rejected_total{"
-          << prom_label("identity", entry.identity.c_str()) << ","
-          << prom_label("quota", kResourceNames[r]) << "} " << entry.rejected[r]
-          << "\n";
     }
   }
-
+  for (uint32_t r = 0; r < LUPINE_QUOTA_RESOURCE_COUNT; ++r) {
+    if (overflow_rejected[r] != 0) {
+      out << "lupine_quota_session_rejected_total{identity=\"__other__\","
+          << prom_label("quota", kResourceNames[r]) << "} "
+          << overflow_rejected[r] << "\n";
+    }
+  }
   return out.str();
 }

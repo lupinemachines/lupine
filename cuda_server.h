@@ -9,7 +9,6 @@ void lupine_server_cleanup_connection(conn_t *conn);
 void lupine_server_cleanup_identity_allocations(conn_t *conn);
 RequestHandler lupine_cuda_quota_handler_lookup(int op);
 bool lupine_cuda_op_exempt_from_request_quota(int op);
-void lupine_cuda_note_async_quota_error(conn_t *conn);
 // Fails every copy still waiting for chunks: a lost bulk connection can never
 // deliver them.
 void lupine_server_bulk_connection_lost();

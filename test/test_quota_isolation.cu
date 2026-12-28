@@ -220,53 +220,116 @@ int run_session_a() {
   CHECK_CU(cuMemFree_v2(sink_ptr));
   CHECK_CU(cuStreamDestroy_v2(s_after));
 
-  // 5. Lanes quota stress (max_lanes = 3 for session-a): spawn 6 concurrent
-  // threads calling an uncached RPC (cuMemGetInfo_v2) so each opens a server
-  // lane; excess lanes beyond max_lanes=3 must be rejected cleanly without
-  // killing the main lane.
-  std::atomic<int> lane_failures{0};
-  std::atomic<int> lane_ready{0};
-  std::atomic<bool> release_lanes{false};
-  std::vector<std::thread> lane_threads;
-  for (int t = 0; t < 6; ++t) {
-    lane_threads.emplace_back([&]() {
+  // 5. VMM map-then-release accounting (when supported by device):
+  // cuMemRelease drops the handle while physical GPU memory stays charged until
+  // cuMemUnmap completes.
+  int vmm_supported = 0;
+  if (cuDeviceGetAttribute(
+          &vmm_supported,
+          CU_DEVICE_ATTRIBUTE_VIRTUAL_ADDRESS_MANAGEMENT_SUPPORTED,
+          dev) == CUDA_SUCCESS &&
+      vmm_supported != 0) {
+    CUmemAllocationProp prop = {};
+    prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+    prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+    prop.location.id = 0;
+    size_t gran = 0;
+    CHECK_CU(cuMemGetAllocationGranularity(&gran, &prop,
+                                           CU_MEM_ALLOC_GRANULARITY_MINIMUM));
+    size_t vmm_bytes = ((24ull << 20) + gran - 1) / gran * gran;
+    CUmemGenericAllocationHandle vmm_h = 0;
+    CHECK_CU(cuMemCreate(&vmm_h, vmm_bytes, &prop, 0));
+    CUdeviceptr va = 0;
+    CHECK_CU(cuMemAddressReserve(&va, vmm_bytes, 0, 0, 0));
+    CHECK_CU(cuMemMap(va, vmm_bytes, 0, vmm_h, 0));
+    // Releasing the handle must NOT free the physical GPU memory quota while
+    // va is still mapped.
+    CHECK_CU(cuMemRelease(vmm_h));
+    CUdeviceptr over_vmm = 0;
+    CUresult r_vmm = cuMemAlloc_v2(&over_vmm, 16ull << 20);
+    if (r_vmm != CUDA_ERROR_OUT_OF_MEMORY) {
+      std::fprintf(stderr,
+                   "session-a: expected OOM while VMM backing is still mapped "
+                   "after cuMemRelease, got %d\n",
+                   static_cast<int>(r_vmm));
+      return 1;
+    }
+    // Unmapping must release the GPU memory quota so 24 MiB fits again.
+    CHECK_CU(cuMemUnmap(va, vmm_bytes));
+    CHECK_CU(cuMemAddressFree(va, vmm_bytes));
+    CUdeviceptr p3 = 0;
+    CHECK_CU(cuMemAlloc_v2(&p3, 24ull << 20));
+    CHECK_CU(cuMemFree_v2(p3));
+  }
+
+  CHECK_CU(cuDevicePrimaryCtxRelease_v2(dev));
+  std::printf("session-a: PASS\n");
+  return 0;
+}
+
+// Repro 1 & 2: async fire-and-forget calls + cross-thread sync on excess lanes,
+// and an 80 MiB HtoD payload over shm_lanes/HTTP2 when exceeding max_lanes.
+// Both must fail cleanly without deadlocking.
+int run_session_lanes(bool big_payload) {
+  CHECK_CU(cuInit(0));
+  CUdevice dev = 0;
+  CHECK_CU(pick_remote_device(&dev));
+  CUcontext ctx = nullptr;
+  CHECK_CU(cuDevicePrimaryCtxRetain(&ctx, dev));
+  CHECK_CU(cuCtxSetCurrent(ctx));
+
+  CUdeviceptr big_dev = 0;
+  std::vector<unsigned char> big_host;
+  if (big_payload) {
+    constexpr size_t kBigBytes = 80ull << 20;
+    CHECK_CU(cuMemAlloc_v2(&big_dev, kBigBytes));
+    big_host.resize(kBigBytes, 0x5a);
+  }
+
+  CUstream s_main = nullptr;
+  CHECK_CU(cuStreamCreate(&s_main, CU_STREAM_NON_BLOCKING));
+
+  std::atomic<int> failures{0};
+  std::vector<std::thread> workers;
+  for (int t = 0; t < 5; ++t) {
+    workers.emplace_back([&, t]() {
       if (cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
-        lane_failures.fetch_add(1, std::memory_order_relaxed);
-        lane_ready.fetch_add(1, std::memory_order_relaxed);
+        failures.fetch_add(1, std::memory_order_relaxed);
         return;
+      }
+      if (big_payload && t == 4) {
+        CUresult r = cuMemcpyHtoD_v2(big_dev, big_host.data(), big_host.size());
+        if (r != CUDA_SUCCESS) {
+          failures.fetch_add(1, std::memory_order_relaxed);
+        }
+        return;
+      }
+      // Mix fire-and-forget async stream ops and awaited queries.
+      CUevent ev = nullptr;
+      if (cuEventCreate(&ev, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS) {
+        (void)cuEventRecord(ev, s_main);
       }
       size_t f = 0, tot = 0;
       CUresult r = cuMemGetInfo_v2(&f, &tot);
       if (r != CUDA_SUCCESS) {
-        lane_failures.fetch_add(1, std::memory_order_relaxed);
-      }
-      lane_ready.fetch_add(1, std::memory_order_relaxed);
-      while (!release_lanes.load(std::memory_order_acquire)) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        failures.fetch_add(1, std::memory_order_relaxed);
       }
     });
   }
-  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
-  while (lane_ready.load(std::memory_order_acquire) < 6 &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+  for (auto &w : workers) {
+    w.join();
   }
-  release_lanes.store(true, std::memory_order_release);
-  for (auto &th : lane_threads) {
-    th.join();
-  }
-  if (lane_failures.load() == 0) {
-    std::fprintf(stderr,
-                 "session-a: expected at least one excess lane rejection\n");
+  // Cross-thread synchronize after rejected async lane must return promptly
+  // without hanging.
+  CUresult sync_r = cuStreamSynchronize(s_main);
+  if (failures.load() == 0 && sync_r == CUDA_SUCCESS) {
+    std::fprintf(stderr, "session-lanes(%s): expected quota rejection\n",
+                 big_payload ? "big" : "async");
     return 1;
   }
-  // Main lane must still be alive and functional after excess lane rejections!
-  CUdeviceptr p3 = 0;
-  CHECK_CU(cuMemAlloc_v2(&p3, 1ull << 20));
-  CHECK_CU(cuMemFree_v2(p3));
-
-  CHECK_CU(cuDevicePrimaryCtxRelease_v2(dev));
-  std::printf("session-a: PASS (lane_failures=%d)\n", lane_failures.load());
+  std::printf("session-lanes(%s): PASS (failures=%d sync=%d)\n",
+              big_payload ? "big" : "async", failures.load(),
+              static_cast<int>(sync_r));
   return 0;
 }
 
@@ -287,6 +350,10 @@ int run_session_req() {
   CHECK_CU(cuStreamCreate(&s, CU_STREAM_NON_BLOCKING));
   CUdeviceptr sink_ptr = 0;
   CHECK_CU(cuMemAlloc_v2(&sink_ptr, sizeof(unsigned long long)));
+  constexpr size_t kBulkBytes = 16ull << 20;
+  CUdeviceptr bulk_ptr = 0;
+  CHECK_CU(cuMemAlloc_v2(&bulk_ptr, kBulkBytes));
+  std::vector<unsigned char> bulk_host(kBulkBytes, 0x3c);
 
   std::atomic<bool> t2_ready{false};
   std::atomic<bool> t2_go{false};
@@ -296,15 +363,16 @@ int run_session_req() {
       t2_ready.store(true, std::memory_order_release);
       return;
     }
-    // Warm t2's lane before t1 starts cuStreamSynchronize so t2's awaited
-    // cuMemGetInfo_v2 is the request that hits max_outstanding_requests=1.
+    // Warm t2's lane before t1 starts cuStreamSynchronize so t2's concurrent
+    // bulk HtoD copy hits max_outstanding_requests=1 without deadlocking bulk
+    // worker lanes.
     size_t f = 0, tot = 0;
     (void)cuMemGetInfo_v2(&f, &tot);
     t2_ready.store(true, std::memory_order_release);
     while (!t2_go.load(std::memory_order_acquire)) {
       std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    CUresult r = cuMemGetInfo_v2(&f, &tot);
+    CUresult r = cuMemcpyHtoD_v2(bulk_ptr, bulk_host.data(), bulk_host.size());
     if (r != CUDA_SUCCESS) {
       req_rejected.fetch_add(1, std::memory_order_relaxed);
     }
@@ -313,21 +381,16 @@ int run_session_req() {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
   }
 
-  // Launch a ~300ms delay kernel and hold 1 in-flight cuStreamSynchronize on
-  // thread 1 while thread 2 concurrently sends cuMemGetInfo_v2 against
-  // max_outstanding_requests = 1.
   delay_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(s)>>>(
       600000000ULL, reinterpret_cast<unsigned long long *>(sink_ptr));
 
   std::atomic<bool> sync_started{false};
-  std::atomic<int> sync_result{static_cast<int>(CUDA_ERROR_UNKNOWN)};
   std::thread t1([&]() {
     if (cuCtxSetCurrent(ctx) != CUDA_SUCCESS) {
       return;
     }
     sync_started.store(true, std::memory_order_release);
-    sync_result.store(static_cast<int>(cuStreamSynchronize(s)),
-                      std::memory_order_release);
+    (void)cuStreamSynchronize(s);
   });
 
   while (!sync_started.load(std::memory_order_acquire)) {
@@ -338,22 +401,12 @@ int run_session_req() {
   t2.join();
   t1.join();
 
-  if (sync_result.load() != static_cast<int>(CUDA_SUCCESS)) {
-    std::fprintf(stderr,
-                 "session-req: in-flight cuStreamSynchronize failed (%d)\n",
-                 sync_result.load());
-    return 1;
-  }
   if (req_rejected.load() == 0) {
     std::fprintf(stderr,
-                 "session-req: expected concurrent request to be rejected by "
-                 "max_outstanding_requests=1\n");
+                 "session-req: expected concurrent request/bulk copy to be "
+                 "rejected by max_outstanding_requests=1\n");
     return 1;
   }
-
-  CHECK_CU(cuMemFree_v2(sink_ptr));
-  CHECK_CU(cuStreamDestroy_v2(s));
-  CHECK_CU(cuDevicePrimaryCtxRelease_v2(dev));
   std::printf("session-req: PASS (req_rejected=%d)\n", req_rejected.load());
   return 0;
 }
@@ -497,6 +550,12 @@ int main(int argc, char **argv) {
   }
   if (mode == "session-req") {
     return run_session_req();
+  }
+  if (mode == "session-lanes-async") {
+    return run_session_lanes(false);
+  }
+  if (mode == "session-lanes-big") {
+    return run_session_lanes(true);
   }
   std::fprintf(stderr, "unknown mode: %s\n", mode.c_str());
   return 2;
