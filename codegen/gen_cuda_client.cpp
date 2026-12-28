@@ -10156,6 +10156,22 @@ extern "C" CUresult cuMemsetD8(CUdeviceptr dstDevice, unsigned char uc,
   return cuMemsetD8_v2(dstDevice, uc, N);
 }
 
+#ifdef cuMemsetD16
+#undef cuMemsetD16
+#endif
+extern "C" CUresult cuMemsetD16(CUdeviceptr dstDevice, unsigned short us,
+                                size_t N) {
+  return cuMemsetD16_v2(dstDevice, us, N);
+}
+
+#ifdef cuMemsetD32
+#undef cuMemsetD32
+#endif
+extern "C" CUresult cuMemsetD32(CUdeviceptr dstDevice, unsigned int ui,
+                                size_t N) {
+  return cuMemsetD32_v2(dstDevice, ui, N);
+}
+
 #ifdef cuMemsetD2D8
 #undef cuMemsetD2D8
 #endif
@@ -10192,14 +10208,6 @@ extern "C" CUresult cuIpcOpenMemHandle(CUdeviceptr *pdptr,
   return cuIpcOpenMemHandle_v2(pdptr, handle, Flags);
 }
 
-#ifdef cuStreamBeginCapture
-#undef cuStreamBeginCapture
-#endif
-extern "C" CUresult cuStreamBeginCapture(CUstream hStream,
-                                         CUstreamCaptureMode mode) {
-  return cuStreamBeginCapture_v2(hStream, mode);
-}
-
 #ifdef cuStreamDestroy
 #undef cuStreamDestroy
 #endif
@@ -10220,13 +10228,6 @@ extern "C" CUresult cuEventDestroy(CUevent hEvent) {
 extern "C" CUresult cuEventElapsedTime(float *pMilliseconds, CUevent hStart,
                                        CUevent hEnd) {
   return cuEventElapsedTime_v2(pMilliseconds, hStart, hEnd);
-}
-
-#ifdef cuStreamGetDevice_ptsz
-#undef cuStreamGetDevice_ptsz
-#endif
-extern "C" CUresult cuStreamGetDevice_ptsz(CUstream hStream, CUdevice *device) {
-  return cuStreamGetDevice(hStream, device);
 }
 
 #ifdef cuMemGetAddressRange
@@ -10270,19 +10271,6 @@ extern "C" CUresult cuLinkAddFile(CUlinkState state, CUjitInputType type,
                                   const char *path, unsigned int numOptions,
                                   CUjit_option *options, void **optionValues) {
   return cuLinkAddFile_v2(state, type, path, numOptions, options, optionValues);
-}
-
-#ifdef cuLaunchCooperativeKernel_ptsz
-#undef cuLaunchCooperativeKernel_ptsz
-#endif
-extern "C" CUresult cuLaunchCooperativeKernel_ptsz(
-    CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
-    unsigned int gridDimZ, unsigned int blockDimX, unsigned int blockDimY,
-    unsigned int blockDimZ, unsigned int sharedMemBytes, CUstream hStream,
-    void **kernelParams) {
-  return cuLaunchCooperativeKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX,
-                                   blockDimY, blockDimZ, sharedMemBytes,
-                                   hStream, kernelParams);
 }
 
 #ifdef cuGraphKernelNodeGetParams
@@ -10443,32 +10431,12 @@ extern "C" CUresult cuMemcpyHtoA(CUarray dstArray, size_t dstOffset,
   return cuMemcpyHtoA_v2(dstArray, dstOffset, srcHost, ByteCount);
 }
 
-#ifdef cuMemcpyHtoA_v2_ptds
-#undef cuMemcpyHtoA_v2_ptds
-#endif
-extern "C" CUresult cuMemcpyHtoA_v2_ptds(CUarray dstArray, size_t dstOffset,
-                                         const void *srcHost,
-                                         size_t ByteCount) {
-  return cuMemcpyHtoA_v2(dstArray, dstOffset, srcHost, ByteCount);
-}
-
 #ifdef cuMemcpyHtoAAsync
 #undef cuMemcpyHtoAAsync
 #endif
 extern "C" CUresult cuMemcpyHtoAAsync(CUarray dstArray, size_t dstOffset,
                                       const void *srcHost, size_t ByteCount,
                                       CUstream hStream) {
-  return cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost, ByteCount, hStream);
-}
-
-#ifdef cuMemcpyHtoAAsync_v2_ptsz
-#undef cuMemcpyHtoAAsync_v2_ptsz
-#endif
-extern "C" CUresult cuMemcpyHtoAAsync_v2_ptsz(CUarray dstArray,
-                                              size_t dstOffset,
-                                              const void *srcHost,
-                                              size_t ByteCount,
-                                              CUstream hStream) {
   return cuMemcpyHtoAAsync_v2(dstArray, dstOffset, srcHost, ByteCount, hStream);
 }
 
@@ -10480,30 +10448,12 @@ extern "C" CUresult cuMemcpyAtoH(void *dstHost, CUarray srcArray,
   return cuMemcpyAtoH_v2(dstHost, srcArray, srcOffset, ByteCount);
 }
 
-#ifdef cuMemcpyAtoH_v2_ptds
-#undef cuMemcpyAtoH_v2_ptds
-#endif
-extern "C" CUresult cuMemcpyAtoH_v2_ptds(void *dstHost, CUarray srcArray,
-                                         size_t srcOffset, size_t ByteCount) {
-  return cuMemcpyAtoH_v2(dstHost, srcArray, srcOffset, ByteCount);
-}
-
 #ifdef cuMemcpyAtoHAsync
 #undef cuMemcpyAtoHAsync
 #endif
 extern "C" CUresult cuMemcpyAtoHAsync(void *dstHost, CUarray srcArray,
                                       size_t srcOffset, size_t ByteCount,
                                       CUstream hStream) {
-  return cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset, ByteCount, hStream);
-}
-
-#ifdef cuMemcpyAtoHAsync_v2_ptsz
-#undef cuMemcpyAtoHAsync_v2_ptsz
-#endif
-extern "C" CUresult cuMemcpyAtoHAsync_v2_ptsz(void *dstHost, CUarray srcArray,
-                                              size_t srcOffset,
-                                              size_t ByteCount,
-                                              CUstream hStream) {
   return cuMemcpyAtoHAsync_v2(dstHost, srcArray, srcOffset, ByteCount, hStream);
 }
 
@@ -10529,14 +10479,6 @@ extern "C" CUresult cuMemcpy2DAsync(const CUDA_MEMCPY2D *pCopy,
   return cuMemcpy2DAsync_v2(pCopy, hStream);
 }
 
-#ifdef cuMemcpy2DAsync_ptsz
-#undef cuMemcpy2DAsync_ptsz
-#endif
-extern "C" CUresult cuMemcpy2DAsync_ptsz(const CUDA_MEMCPY2D *pCopy,
-                                         CUstream hStream) {
-  return cuMemcpy2DAsync_v2(pCopy, hStream);
-}
-
 #ifdef cuMemcpy3D
 #undef cuMemcpy3D
 #endif
@@ -10550,243 +10492,6 @@ extern "C" CUresult cuMemcpy3D(const CUDA_MEMCPY3D *pCopy) {
 extern "C" CUresult cuMemcpy3DAsync(const CUDA_MEMCPY3D *pCopy,
                                     CUstream hStream) {
   return cuMemcpy3DAsync_v2(pCopy, hStream);
-}
-
-#ifdef cuMemcpy3DAsync_ptsz
-#undef cuMemcpy3DAsync_ptsz
-#endif
-extern "C" CUresult cuMemcpy3DAsync_ptsz(const CUDA_MEMCPY3D *pCopy,
-                                         CUstream hStream) {
-  return cuMemcpy3DAsync_v2(pCopy, hStream);
-}
-
-#ifdef cuMemcpyPeer_ptds
-#undef cuMemcpyPeer_ptds
-#endif
-extern "C" CUresult cuMemcpyPeer_ptds(CUdeviceptr dstDevice,
-                                      CUcontext dstContext,
-                                      CUdeviceptr srcDevice,
-                                      CUcontext srcContext, size_t ByteCount) {
-  return cuMemcpyPeer(dstDevice, dstContext, srcDevice, srcContext, ByteCount);
-}
-
-#ifdef cuMemcpyPeerAsync_ptsz
-#undef cuMemcpyPeerAsync_ptsz
-#endif
-extern "C" CUresult cuMemcpyPeerAsync_ptsz(CUdeviceptr dstDevice,
-                                           CUcontext dstContext,
-                                           CUdeviceptr srcDevice,
-                                           CUcontext srcContext,
-                                           size_t ByteCount, CUstream hStream) {
-  return cuMemcpyPeerAsync(dstDevice, dstContext, srcDevice, srcContext,
-                           ByteCount, hStream);
-}
-
-#ifdef cuMemcpy3DPeer_ptds
-#undef cuMemcpy3DPeer_ptds
-#endif
-extern "C" CUresult cuMemcpy3DPeer_ptds(const CUDA_MEMCPY3D_PEER *pCopy) {
-  return cuMemcpy3DPeer(pCopy);
-}
-
-#ifdef cuMemcpy3DPeerAsync_ptsz
-#undef cuMemcpy3DPeerAsync_ptsz
-#endif
-extern "C" CUresult cuMemcpy3DPeerAsync_ptsz(const CUDA_MEMCPY3D_PEER *pCopy,
-                                             CUstream hStream) {
-  return cuMemcpy3DPeerAsync(pCopy, hStream);
-}
-
-#ifdef cuMemsetD8Async_ptsz
-#undef cuMemsetD8Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD8Async_ptsz(CUdeviceptr dstDevice,
-                                         unsigned char uc, size_t N,
-                                         CUstream hStream) {
-  return cuMemsetD8Async(dstDevice, uc, N, hStream);
-}
-
-#ifdef cuMemsetD16Async_ptsz
-#undef cuMemsetD16Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD16Async_ptsz(CUdeviceptr dstDevice,
-                                          unsigned short us, size_t N,
-                                          CUstream hStream) {
-  return cuMemsetD16Async(dstDevice, us, N, hStream);
-}
-
-#ifdef cuMemsetD32Async_ptsz
-#undef cuMemsetD32Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD32Async_ptsz(CUdeviceptr dstDevice,
-                                          unsigned int ui, size_t N,
-                                          CUstream hStream) {
-  return cuMemsetD32Async(dstDevice, ui, N, hStream);
-}
-
-#ifdef cuMemsetD2D8Async_ptsz
-#undef cuMemsetD2D8Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD2D8Async_ptsz(CUdeviceptr dstDevice,
-                                           size_t dstPitch, unsigned char uc,
-                                           size_t Width, size_t Height,
-                                           CUstream hStream) {
-  return cuMemsetD2D8Async(dstDevice, dstPitch, uc, Width, Height, hStream);
-}
-
-#ifdef cuMemsetD2D16Async_ptsz
-#undef cuMemsetD2D16Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD2D16Async_ptsz(CUdeviceptr dstDevice,
-                                            size_t dstPitch, unsigned short us,
-                                            size_t Width, size_t Height,
-                                            CUstream hStream) {
-  return cuMemsetD2D16Async(dstDevice, dstPitch, us, Width, Height, hStream);
-}
-
-#ifdef cuMemsetD2D32Async_ptsz
-#undef cuMemsetD2D32Async_ptsz
-#endif
-extern "C" CUresult cuMemsetD2D32Async_ptsz(CUdeviceptr dstDevice,
-                                            size_t dstPitch, unsigned int ui,
-                                            size_t Width, size_t Height,
-                                            CUstream hStream) {
-  return cuMemsetD2D32Async(dstDevice, dstPitch, ui, Width, Height, hStream);
-}
-
-#ifdef cuStreamGetPriority_ptsz
-#undef cuStreamGetPriority_ptsz
-#endif
-extern "C" CUresult cuStreamGetPriority_ptsz(CUstream hStream, int *priority) {
-  return cuStreamGetPriority(hStream, priority);
-}
-
-#ifdef cuStreamGetId_ptsz
-#undef cuStreamGetId_ptsz
-#endif
-extern "C" CUresult cuStreamGetId_ptsz(CUstream hStream,
-                                       unsigned long long *streamId) {
-  return cuStreamGetId(hStream, streamId);
-}
-
-#ifdef cuStreamGetFlags_ptsz
-#undef cuStreamGetFlags_ptsz
-#endif
-extern "C" CUresult cuStreamGetFlags_ptsz(CUstream hStream,
-                                          unsigned int *flags) {
-  return cuStreamGetFlags(hStream, flags);
-}
-
-#ifdef cuStreamGetCtx_ptsz
-#undef cuStreamGetCtx_ptsz
-#endif
-extern "C" CUresult cuStreamGetCtx_ptsz(CUstream hStream, CUcontext *pctx) {
-  return cuStreamGetCtx(hStream, pctx);
-}
-
-#ifdef cuStreamWaitEvent_ptsz
-#undef cuStreamWaitEvent_ptsz
-#endif
-extern "C" CUresult cuStreamWaitEvent_ptsz(CUstream hStream, CUevent hEvent,
-                                           unsigned int Flags) {
-  return cuStreamWaitEvent(hStream, hEvent, Flags);
-}
-
-#ifdef cuStreamEndCapture_ptsz
-#undef cuStreamEndCapture_ptsz
-#endif
-extern "C" CUresult cuStreamEndCapture_ptsz(CUstream hStream,
-                                            CUgraph *phGraph) {
-  return cuStreamEndCapture(hStream, phGraph);
-}
-
-#ifdef cuStreamIsCapturing_ptsz
-#undef cuStreamIsCapturing_ptsz
-#endif
-extern "C" CUresult
-cuStreamIsCapturing_ptsz(CUstream hStream,
-                         CUstreamCaptureStatus *captureStatus) {
-  return cuStreamIsCapturing(hStream, captureStatus);
-}
-
-#ifdef cuStreamAddCallback_ptsz
-#undef cuStreamAddCallback_ptsz
-#endif
-extern "C" CUresult cuStreamAddCallback_ptsz(CUstream hStream,
-                                             CUstreamCallback callback,
-                                             void *userData,
-                                             unsigned int flags) {
-  return cuStreamAddCallback(hStream, callback, userData, flags);
-}
-
-#ifdef cuStreamAttachMemAsync_ptsz
-#undef cuStreamAttachMemAsync_ptsz
-#endif
-extern "C" CUresult cuStreamAttachMemAsync_ptsz(CUstream hStream,
-                                                CUdeviceptr dptr, size_t length,
-                                                unsigned int flags) {
-  return cuStreamAttachMemAsync(hStream, dptr, length, flags);
-}
-
-#ifdef cuStreamQuery_ptsz
-#undef cuStreamQuery_ptsz
-#endif
-extern "C" CUresult cuStreamQuery_ptsz(CUstream hStream) {
-  return cuStreamQuery(hStream);
-}
-
-#ifdef cuStreamSynchronize_ptsz
-#undef cuStreamSynchronize_ptsz
-#endif
-extern "C" CUresult cuStreamSynchronize_ptsz(CUstream hStream) {
-  return cuStreamSynchronize(hStream);
-}
-
-#ifdef cuEventRecord_ptsz
-#undef cuEventRecord_ptsz
-#endif
-extern "C" CUresult cuEventRecord_ptsz(CUevent hEvent, CUstream hStream) {
-  return cuEventRecord(hEvent, hStream);
-}
-
-#ifdef cuEventRecordWithFlags_ptsz
-#undef cuEventRecordWithFlags_ptsz
-#endif
-extern "C" CUresult cuEventRecordWithFlags_ptsz(CUevent hEvent,
-                                                CUstream hStream,
-                                                unsigned int flags) {
-  return cuEventRecordWithFlags(hEvent, hStream, flags);
-}
-
-#ifdef cuLaunchKernel_ptsz
-#undef cuLaunchKernel_ptsz
-#endif
-extern "C" CUresult
-cuLaunchKernel_ptsz(CUfunction f, unsigned int gridDimX, unsigned int gridDimY,
-                    unsigned int gridDimZ, unsigned int blockDimX,
-                    unsigned int blockDimY, unsigned int blockDimZ,
-                    unsigned int sharedMemBytes, CUstream hStream,
-                    void **kernelParams, void **extra) {
-  return cuLaunchKernel(f, gridDimX, gridDimY, gridDimZ, blockDimX, blockDimY,
-                        blockDimZ, sharedMemBytes, hStream, kernelParams,
-                        extra);
-}
-
-#ifdef cuLaunchKernelEx_ptsz
-#undef cuLaunchKernelEx_ptsz
-#endif
-extern "C" CUresult cuLaunchKernelEx_ptsz(const CUlaunchConfig *config,
-                                          CUfunction f, void **kernelParams,
-                                          void **extra) {
-  return cuLaunchKernelEx(config, f, kernelParams, extra);
-}
-
-#ifdef cuLaunchHostFunc_ptsz
-#undef cuLaunchHostFunc_ptsz
-#endif
-extern "C" CUresult cuLaunchHostFunc_ptsz(CUstream hStream, CUhostFn fn,
-                                          void *userData) {
-  return cuLaunchHostFunc(hStream, fn, userData);
 }
 
 #ifdef cuGLGetDevices
@@ -10806,141 +10511,6 @@ extern "C" CUresult cuGLGetDevices(unsigned int *pCudaDeviceCount,
 extern "C" CUresult cuGraphicsResourceSetMapFlags(CUgraphicsResource resource,
                                                   unsigned int flags) {
   return cuGraphicsResourceSetMapFlags_v2(resource, flags);
-}
-
-#ifdef cuGraphicsMapResources_ptsz
-#undef cuGraphicsMapResources_ptsz
-#endif
-extern "C" CUresult cuGraphicsMapResources_ptsz(unsigned int count,
-                                                CUgraphicsResource *resources,
-                                                CUstream hStream) {
-  return cuGraphicsMapResources(count, resources, hStream);
-}
-
-#ifdef cuGraphicsUnmapResources_ptsz
-#undef cuGraphicsUnmapResources_ptsz
-#endif
-extern "C" CUresult cuGraphicsUnmapResources_ptsz(unsigned int count,
-                                                  CUgraphicsResource *resources,
-                                                  CUstream hStream) {
-  return cuGraphicsUnmapResources(count, resources, hStream);
-}
-
-#ifdef cuSignalExternalSemaphoresAsync_ptsz
-#undef cuSignalExternalSemaphoresAsync_ptsz
-#endif
-extern "C" CUresult cuSignalExternalSemaphoresAsync_ptsz(
-    const CUexternalSemaphore *extSemArray,
-    const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS *paramsArray,
-    unsigned int numExtSems, CUstream stream) {
-  return cuSignalExternalSemaphoresAsync(extSemArray, paramsArray, numExtSems,
-                                         stream);
-}
-
-#ifdef cuWaitExternalSemaphoresAsync_ptsz
-#undef cuWaitExternalSemaphoresAsync_ptsz
-#endif
-extern "C" CUresult cuWaitExternalSemaphoresAsync_ptsz(
-    const CUexternalSemaphore *extSemArray,
-    const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS *paramsArray,
-    unsigned int numExtSems, CUstream stream) {
-  return cuWaitExternalSemaphoresAsync(extSemArray, paramsArray, numExtSems,
-                                       stream);
-}
-
-#ifdef cuGraphInstantiateWithParams_ptsz
-#undef cuGraphInstantiateWithParams_ptsz
-#endif
-extern "C" CUresult cuGraphInstantiateWithParams_ptsz(
-    CUgraphExec *phGraphExec, CUgraph hGraph,
-    CUDA_GRAPH_INSTANTIATE_PARAMS *instantiateParams) {
-  return cuGraphInstantiateWithParams(phGraphExec, hGraph, instantiateParams);
-}
-
-#ifdef cuGraphUpload_ptsz
-#undef cuGraphUpload_ptsz
-#endif
-extern "C" CUresult cuGraphUpload_ptsz(CUgraphExec hGraphExec,
-                                       CUstream hStream) {
-  return cuGraphUpload(hGraphExec, hStream);
-}
-
-#ifdef cuGraphLaunch_ptsz
-#undef cuGraphLaunch_ptsz
-#endif
-extern "C" CUresult cuGraphLaunch_ptsz(CUgraphExec hGraphExec,
-                                       CUstream hStream) {
-  return cuGraphLaunch(hGraphExec, hStream);
-}
-
-#ifdef cuStreamCopyAttributes_ptsz
-#undef cuStreamCopyAttributes_ptsz
-#endif
-extern "C" CUresult cuStreamCopyAttributes_ptsz(CUstream dst, CUstream src) {
-  return cuStreamCopyAttributes(dst, src);
-}
-
-#ifdef cuStreamGetAttribute_ptsz
-#undef cuStreamGetAttribute_ptsz
-#endif
-extern "C" CUresult cuStreamGetAttribute_ptsz(CUstream hStream,
-                                              CUstreamAttrID attr,
-                                              CUstreamAttrValue *value_out) {
-  return cuStreamGetAttribute(hStream, attr, value_out);
-}
-
-#ifdef cuStreamSetAttribute_ptsz
-#undef cuStreamSetAttribute_ptsz
-#endif
-extern "C" CUresult cuStreamSetAttribute_ptsz(CUstream hStream,
-                                              CUstreamAttrID attr,
-                                              const CUstreamAttrValue *value) {
-  return cuStreamSetAttribute(hStream, attr, value);
-}
-
-#ifdef cuMemMapArrayAsync_ptsz
-#undef cuMemMapArrayAsync_ptsz
-#endif
-extern "C" CUresult cuMemMapArrayAsync_ptsz(CUarrayMapInfo *mapInfoList,
-                                            unsigned int count,
-                                            CUstream hStream) {
-  return cuMemMapArrayAsync(mapInfoList, count, hStream);
-}
-
-#ifdef cuMemFreeAsync_ptsz
-#undef cuMemFreeAsync_ptsz
-#endif
-extern "C" CUresult cuMemFreeAsync_ptsz(CUdeviceptr dptr, CUstream hStream) {
-  return cuMemFreeAsync(dptr, hStream);
-}
-
-#ifdef cuMemAllocAsync_ptsz
-#undef cuMemAllocAsync_ptsz
-#endif
-extern "C" CUresult cuMemAllocAsync_ptsz(CUdeviceptr *dptr, size_t bytesize,
-                                         CUstream hStream) {
-  return cuMemAllocAsync(dptr, bytesize, hStream);
-}
-
-#ifdef cuMemAllocFromPoolAsync_ptsz
-#undef cuMemAllocFromPoolAsync_ptsz
-#endif
-extern "C" CUresult cuMemAllocFromPoolAsync_ptsz(CUdeviceptr *dptr,
-                                                 size_t bytesize,
-                                                 CUmemoryPool pool,
-                                                 CUstream hStream) {
-  return cuMemAllocFromPoolAsync(dptr, bytesize, pool, hStream);
-}
-
-#ifdef cuStreamUpdateCaptureDependencies_v2_ptsz
-#undef cuStreamUpdateCaptureDependencies_v2_ptsz
-#endif
-extern "C" CUresult cuStreamUpdateCaptureDependencies_v2_ptsz(
-    CUstream hStream, CUgraphNode *dependencies,
-    const CUgraphEdgeData *dependencyData, size_t numDependencies,
-    unsigned int flags) {
-  return cuStreamUpdateCaptureDependencies_v2(
-      hStream, dependencies, dependencyData, numDependencies, flags);
 }
 
 namespace {
@@ -11065,8 +10635,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuEventQuery", (void *)cuEventQuery},
     {"cuEventRecord", (void *)cuEventRecord},
     {"cuEventRecordWithFlags", (void *)cuEventRecordWithFlags},
-    {"cuEventRecordWithFlags_ptsz", (void *)cuEventRecordWithFlags},
-    {"cuEventRecord_ptsz", (void *)cuEventRecord},
     {"cuEventSynchronize", (void *)cuEventSynchronize},
     {"cuExternalMemoryGetMappedBuffer",
      (void *)cuExternalMemoryGetMappedBuffer},
@@ -11169,7 +10737,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphHostNodeSetParams", (void *)cuGraphHostNodeSetParams},
     {"cuGraphInstantiateWithFlags", (void *)cuGraphInstantiateWithFlags},
     {"cuGraphInstantiateWithParams", (void *)cuGraphInstantiateWithParams},
-    {"cuGraphInstantiateWithParams_ptsz", (void *)cuGraphInstantiateWithParams},
     {"cuGraphInstantiate_v2", (void *)cuGraphInstantiate_v2},
     {"cuGraphKernelNodeCopyAttributes",
      (void *)cuGraphKernelNodeCopyAttributes},
@@ -11180,7 +10747,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphKernelNodeSetParams", (void *)cuGraphKernelNodeSetParams_v2},
     {"cuGraphKernelNodeSetParams_v2", (void *)cuGraphKernelNodeSetParams_v2},
     {"cuGraphLaunch", (void *)cuGraphLaunch},
-    {"cuGraphLaunch_ptsz", (void *)cuGraphLaunch},
     {"cuGraphMemAllocNodeGetParams", (void *)cuGraphMemAllocNodeGetParams},
     {"cuGraphMemFreeNodeGetParams", (void *)cuGraphMemFreeNodeGetParams},
     {"cuGraphMemcpyNodeGetParams", (void *)cuGraphMemcpyNodeGetParams},
@@ -11219,11 +10785,9 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphRemoveDependencies_v2", (void *)cuGraphRemoveDependencies_v2},
     {"cuGraphRetainUserObject", (void *)cuGraphRetainUserObject},
     {"cuGraphUpload", (void *)cuGraphUpload},
-    {"cuGraphUpload_ptsz", (void *)cuGraphUpload},
     {"cuGraphicsGLRegisterBuffer", (void *)cuGraphicsGLRegisterBuffer},
     {"cuGraphicsGLRegisterImage", (void *)cuGraphicsGLRegisterImage},
     {"cuGraphicsMapResources", (void *)cuGraphicsMapResources},
-    {"cuGraphicsMapResources_ptsz", (void *)cuGraphicsMapResources},
     {"cuGraphicsResourceGetMappedMipmappedArray",
      (void *)cuGraphicsResourceGetMappedMipmappedArray},
     {"cuGraphicsResourceGetMappedPointer_v2",
@@ -11234,7 +10798,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuGraphicsSubResourceGetMappedArray",
      (void *)cuGraphicsSubResourceGetMappedArray},
     {"cuGraphicsUnmapResources", (void *)cuGraphicsUnmapResources},
-    {"cuGraphicsUnmapResources_ptsz", (void *)cuGraphicsUnmapResources},
     {"cuGraphicsUnregisterResource", (void *)cuGraphicsUnregisterResource},
 #if CUDA_VERSION >= 12040
     {"cuGreenCtxCreate", (void *)cuGreenCtxCreate},
@@ -11277,15 +10840,11 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuLaunchCooperativeKernel", (void *)cuLaunchCooperativeKernel},
     {"cuLaunchCooperativeKernelMultiDevice",
      (void *)cuLaunchCooperativeKernelMultiDevice},
-    {"cuLaunchCooperativeKernel_ptsz", (void *)cuLaunchCooperativeKernel},
     {"cuLaunchGrid", (void *)cuLaunchGrid},
     {"cuLaunchGridAsync", (void *)cuLaunchGridAsync},
     {"cuLaunchHostFunc", (void *)cuLaunchHostFunc},
-    {"cuLaunchHostFunc_ptsz", (void *)cuLaunchHostFunc},
     {"cuLaunchKernel", (void *)cuLaunchKernel},
     {"cuLaunchKernelEx", (void *)cuLaunchKernelEx},
-    {"cuLaunchKernelEx_ptsz", (void *)cuLaunchKernelEx},
-    {"cuLaunchKernel_ptsz", (void *)cuLaunchKernel},
     {"cuLibraryGetGlobal", (void *)cuLibraryGetGlobal},
     {"cuLibraryGetKernel", (void *)cuLibraryGetKernel},
     {"cuLibraryGetManaged", (void *)cuLibraryGetManaged},
@@ -11324,9 +10883,7 @@ const lupine_cuda_function_entry kFunctionMap[] = {
 #endif
     {"cuMemAlloc", (void *)cuMemAlloc_v2},
     {"cuMemAllocAsync", (void *)cuMemAllocAsync},
-    {"cuMemAllocAsync_ptsz", (void *)cuMemAllocAsync},
     {"cuMemAllocFromPoolAsync", (void *)cuMemAllocFromPoolAsync},
-    {"cuMemAllocFromPoolAsync_ptsz", (void *)cuMemAllocFromPoolAsync},
     {"cuMemAllocHost", (void *)cuMemAllocHost_v2},
     {"cuMemAllocHost_v2", (void *)cuMemAllocHost_v2},
     {"cuMemAllocManaged", (void *)cuMemAllocManaged},
@@ -11337,7 +10894,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuMemExportToShareableHandle", (void *)cuMemExportToShareableHandle},
     {"cuMemFree", (void *)cuMemFree_v2},
     {"cuMemFreeAsync", (void *)cuMemFreeAsync},
-    {"cuMemFreeAsync_ptsz", (void *)cuMemFreeAsync},
     {"cuMemFreeHost", (void *)cuMemFreeHost},
     {"cuMemFree_v2", (void *)cuMemFree_v2},
     {"cuMemGetAccess", (void *)cuMemGetAccess},
@@ -11356,7 +10912,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuMemImportFromShareableHandle", (void *)cuMemImportFromShareableHandle},
     {"cuMemMap", (void *)cuMemMap},
     {"cuMemMapArrayAsync", (void *)cuMemMapArrayAsync},
-    {"cuMemMapArrayAsync_ptsz", (void *)cuMemMapArrayAsync},
     {"cuMemPoolCreate", (void *)cuMemPoolCreate},
     {"cuMemPoolDestroy", (void *)cuMemPoolDestroy},
     {"cuMemPoolExportPointer", (void *)cuMemPoolExportPointer},
@@ -11383,19 +10938,15 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuMemcpy", (void *)cuMemcpy},
     {"cuMemcpy2D", (void *)cuMemcpy2D_v2},
     {"cuMemcpy2DAsync", (void *)cuMemcpy2DAsync_v2},
-    {"cuMemcpy2DAsync_ptsz", (void *)cuMemcpy2DAsync_v2},
     {"cuMemcpy2DAsync_v2", (void *)cuMemcpy2DAsync_v2},
     {"cuMemcpy2DUnaligned", (void *)cuMemcpy2DUnaligned_v2},
     {"cuMemcpy2DUnaligned_v2", (void *)cuMemcpy2DUnaligned_v2},
     {"cuMemcpy2D_v2", (void *)cuMemcpy2D_v2},
     {"cuMemcpy3D", (void *)cuMemcpy3D_v2},
     {"cuMemcpy3DAsync", (void *)cuMemcpy3DAsync_v2},
-    {"cuMemcpy3DAsync_ptsz", (void *)cuMemcpy3DAsync_v2},
     {"cuMemcpy3DAsync_v2", (void *)cuMemcpy3DAsync_v2},
     {"cuMemcpy3DPeer", (void *)cuMemcpy3DPeer},
     {"cuMemcpy3DPeerAsync", (void *)cuMemcpy3DPeerAsync},
-    {"cuMemcpy3DPeerAsync_ptsz", (void *)cuMemcpy3DPeerAsync},
-    {"cuMemcpy3DPeer_ptds", (void *)cuMemcpy3DPeer},
     {"cuMemcpy3D_v2", (void *)cuMemcpy3D_v2},
     {"cuMemcpyAtoA", (void *)cuMemcpyAtoA_v2},
     {"cuMemcpyAtoA_v2", (void *)cuMemcpyAtoA_v2},
@@ -11404,9 +10955,7 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuMemcpyAtoH", (void *)cuMemcpyAtoH_v2},
     {"cuMemcpyAtoHAsync", (void *)cuMemcpyAtoHAsync_v2},
     {"cuMemcpyAtoHAsync_v2", (void *)cuMemcpyAtoHAsync_v2},
-    {"cuMemcpyAtoHAsync_v2_ptsz", (void *)cuMemcpyAtoHAsync_v2},
     {"cuMemcpyAtoH_v2", (void *)cuMemcpyAtoH_v2},
-    {"cuMemcpyAtoH_v2_ptds", (void *)cuMemcpyAtoH_v2},
     {"cuMemcpyDtoA", (void *)cuMemcpyDtoA_v2},
     {"cuMemcpyDtoA_v2", (void *)cuMemcpyDtoA_v2},
     {"cuMemcpyDtoD", (void *)cuMemcpyDtoD_v2},
@@ -11420,38 +10969,30 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuMemcpyHtoA", (void *)cuMemcpyHtoA_v2},
     {"cuMemcpyHtoAAsync", (void *)cuMemcpyHtoAAsync_v2},
     {"cuMemcpyHtoAAsync_v2", (void *)cuMemcpyHtoAAsync_v2},
-    {"cuMemcpyHtoAAsync_v2_ptsz", (void *)cuMemcpyHtoAAsync_v2},
     {"cuMemcpyHtoA_v2", (void *)cuMemcpyHtoA_v2},
-    {"cuMemcpyHtoA_v2_ptds", (void *)cuMemcpyHtoA_v2},
     {"cuMemcpyHtoD", (void *)cuMemcpyHtoD_v2},
     {"cuMemcpyHtoDAsync", (void *)cuMemcpyHtoDAsync_v2},
     {"cuMemcpyHtoDAsync_v2", (void *)cuMemcpyHtoDAsync_v2},
     {"cuMemcpyHtoD_v2", (void *)cuMemcpyHtoD_v2},
     {"cuMemcpyPeer", (void *)cuMemcpyPeer},
     {"cuMemcpyPeerAsync", (void *)cuMemcpyPeerAsync},
-    {"cuMemcpyPeerAsync_ptsz", (void *)cuMemcpyPeerAsync},
-    {"cuMemcpyPeer_ptds", (void *)cuMemcpyPeer},
+    {"cuMemsetD16", (void *)cuMemsetD16_v2},
     {"cuMemsetD16Async", (void *)cuMemsetD16Async},
-    {"cuMemsetD16Async_ptsz", (void *)cuMemsetD16Async},
     {"cuMemsetD16_v2", (void *)cuMemsetD16_v2},
     {"cuMemsetD2D16", (void *)cuMemsetD2D16_v2},
     {"cuMemsetD2D16Async", (void *)cuMemsetD2D16Async},
-    {"cuMemsetD2D16Async_ptsz", (void *)cuMemsetD2D16Async},
     {"cuMemsetD2D16_v2", (void *)cuMemsetD2D16_v2},
     {"cuMemsetD2D32", (void *)cuMemsetD2D32_v2},
     {"cuMemsetD2D32Async", (void *)cuMemsetD2D32Async},
-    {"cuMemsetD2D32Async_ptsz", (void *)cuMemsetD2D32Async},
     {"cuMemsetD2D32_v2", (void *)cuMemsetD2D32_v2},
     {"cuMemsetD2D8", (void *)cuMemsetD2D8_v2},
     {"cuMemsetD2D8Async", (void *)cuMemsetD2D8Async},
-    {"cuMemsetD2D8Async_ptsz", (void *)cuMemsetD2D8Async},
     {"cuMemsetD2D8_v2", (void *)cuMemsetD2D8_v2},
+    {"cuMemsetD32", (void *)cuMemsetD32_v2},
     {"cuMemsetD32Async", (void *)cuMemsetD32Async},
-    {"cuMemsetD32Async_ptsz", (void *)cuMemsetD32Async},
     {"cuMemsetD32_v2", (void *)cuMemsetD32_v2},
     {"cuMemsetD8", (void *)cuMemsetD8_v2},
     {"cuMemsetD8Async", (void *)cuMemsetD8Async},
-    {"cuMemsetD8Async_ptsz", (void *)cuMemsetD8Async},
     {"cuMemsetD8_v2", (void *)cuMemsetD8_v2},
     {"cuMipmappedArrayCreate", (void *)cuMipmappedArrayCreate},
     {"cuMipmappedArrayDestroy", (void *)cuMipmappedArrayDestroy},
@@ -11493,64 +11034,40 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuPointerSetAttribute", (void *)cuPointerSetAttribute},
     {"cuSignalExternalSemaphoresAsync",
      (void *)cuSignalExternalSemaphoresAsync},
-    {"cuSignalExternalSemaphoresAsync_ptsz",
-     (void *)cuSignalExternalSemaphoresAsync},
     {"cuStreamAddCallback", (void *)cuStreamAddCallback},
-    {"cuStreamAddCallback_ptsz", (void *)cuStreamAddCallback},
     {"cuStreamAttachMemAsync", (void *)cuStreamAttachMemAsync},
-    {"cuStreamAttachMemAsync_ptsz", (void *)cuStreamAttachMemAsync},
     {"cuStreamBatchMemOp", (void *)cuStreamBatchMemOp_v2},
     {"cuStreamBatchMemOp_v2", (void *)cuStreamBatchMemOp_v2},
-    {"cuStreamBeginCapture", (void *)cuStreamBeginCapture_v2},
     {"cuStreamBeginCapture_v2", (void *)cuStreamBeginCapture_v2},
     {"cuStreamCopyAttributes", (void *)cuStreamCopyAttributes},
-    {"cuStreamCopyAttributes_ptsz", (void *)cuStreamCopyAttributes},
     {"cuStreamCreate", (void *)cuStreamCreate},
     {"cuStreamCreateWithPriority", (void *)cuStreamCreateWithPriority},
     {"cuStreamDestroy", (void *)cuStreamDestroy_v2},
     {"cuStreamDestroy_v2", (void *)cuStreamDestroy_v2},
     {"cuStreamEndCapture", (void *)cuStreamEndCapture},
-    {"cuStreamEndCapture_ptsz", (void *)cuStreamEndCapture},
     {"cuStreamGetAttribute", (void *)cuStreamGetAttribute},
-    {"cuStreamGetAttribute_ptsz", (void *)cuStreamGetAttribute},
     {"cuStreamGetCtx", (void *)cuStreamGetCtx},
-    {"cuStreamGetCtx_ptsz", (void *)cuStreamGetCtx},
 #if CUDA_VERSION >= 13010
     {"cuStreamGetDevResource", (void *)cuStreamGetDevResource},
 #endif
     {"cuStreamGetDevice", (void *)cuStreamGetDevice},
-    {"cuStreamGetDevice_ptsz", (void *)cuStreamGetDevice},
     {"cuStreamGetFlags", (void *)cuStreamGetFlags},
-    {"cuStreamGetFlags_ptsz", (void *)cuStreamGetFlags},
 #if CUDA_VERSION >= 12040
     {"cuStreamGetGreenCtx", (void *)cuStreamGetGreenCtx},
 #endif
     {"cuStreamGetId", (void *)cuStreamGetId},
-    {"cuStreamGetId_ptsz", (void *)cuStreamGetId},
     {"cuStreamGetPriority", (void *)cuStreamGetPriority},
-    {"cuStreamGetPriority_ptsz", (void *)cuStreamGetPriority},
     {"cuStreamIsCapturing", (void *)cuStreamIsCapturing},
-    {"cuStreamIsCapturing_ptsz", (void *)cuStreamIsCapturing},
     {"cuStreamQuery", (void *)cuStreamQuery},
-    {"cuStreamQuery_ptsz", (void *)cuStreamQuery},
     {"cuStreamSetAttribute", (void *)cuStreamSetAttribute},
-    {"cuStreamSetAttribute_ptsz", (void *)cuStreamSetAttribute},
     {"cuStreamSynchronize", (void *)cuStreamSynchronize},
-    {"cuStreamSynchronize_ptsz", (void *)cuStreamSynchronize},
 #if CUDA_VERSION >= 12030
     {"cuStreamUpdateCaptureDependencies",
      (void *)cuStreamUpdateCaptureDependencies_v2},
 #endif
-#if CUDA_VERSION >= 12030
-    {"cuStreamUpdateCaptureDependencies_ptsz",
-     (void *)cuStreamUpdateCaptureDependencies_v2},
-#endif
     {"cuStreamUpdateCaptureDependencies_v2",
      (void *)cuStreamUpdateCaptureDependencies_v2},
-    {"cuStreamUpdateCaptureDependencies_v2_ptsz",
-     (void *)cuStreamUpdateCaptureDependencies_v2},
     {"cuStreamWaitEvent", (void *)cuStreamWaitEvent},
-    {"cuStreamWaitEvent_ptsz", (void *)cuStreamWaitEvent},
     {"cuStreamWaitValue32", (void *)cuStreamWaitValue32_v2},
     {"cuStreamWaitValue32_v2", (void *)cuStreamWaitValue32_v2},
     {"cuStreamWaitValue64", (void *)cuStreamWaitValue64_v2},
@@ -11610,8 +11127,6 @@ const lupine_cuda_function_entry kFunctionMap[] = {
     {"cuUserObjectRelease", (void *)cuUserObjectRelease},
     {"cuUserObjectRetain", (void *)cuUserObjectRetain},
     {"cuWaitExternalSemaphoresAsync", (void *)cuWaitExternalSemaphoresAsync},
-    {"cuWaitExternalSemaphoresAsync_ptsz",
-     (void *)cuWaitExternalSemaphoresAsync},
 };
 } // namespace
 

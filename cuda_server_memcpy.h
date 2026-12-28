@@ -15,6 +15,15 @@
 
 using lupine_capture_id = uint64_t;
 
+// Each server lane thread has its own per-thread default stream, so stream
+// bookkeeping keys that sentinel by lane. A lane key's low bits are 0b11, which
+// no handle has; compute it on the lane thread, not in a CUDA callback.
+inline CUstream lupine_stream_key(CUstream stream) {
+  alignas(4) static thread_local char lane;
+  auto key = reinterpret_cast<CUstream>(reinterpret_cast<uintptr_t>(&lane) | 3);
+  return stream == CU_STREAM_PER_THREAD ? key : stream;
+}
+
 template <typename T, typename Tag> static T &lupine_leaked(Tag) {
   static T *instance = new T();
   return *instance;

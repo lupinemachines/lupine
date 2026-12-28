@@ -2893,25 +2893,9 @@ extern "C" CUresult cuMemcpy(CUdeviceptr dst, CUdeviceptr src,
   return lupine_memcpy(dst, src, ByteCount, nullptr, false);
 }
 
-#ifdef cuMemcpy_ptds
-#undef cuMemcpy_ptds
-#endif
-extern "C" CUresult cuMemcpy_ptds(CUdeviceptr dst, CUdeviceptr src,
-                                  size_t ByteCount) {
-  return lupine_memcpy(dst, src, ByteCount, CU_STREAM_PER_THREAD, false);
-}
-
 extern "C" CUresult cuMemcpyAsync(CUdeviceptr dst, CUdeviceptr src,
                                   size_t ByteCount, CUstream hStream) {
   return lupine_memcpy(dst, src, ByteCount, hStream, true);
-}
-
-#ifdef cuMemcpyAsync_ptsz
-#undef cuMemcpyAsync_ptsz
-#endif
-extern "C" CUresult cuMemcpyAsync_ptsz(CUdeviceptr dst, CUdeviceptr src,
-                                       size_t ByteCount, CUstream hStream) {
-  return cuMemcpyAsync(dst, src, ByteCount, hStream);
 }
 
 // Reads a device-to-host response sent as LUPINE_RPC_TRANSFER_CHUNK_BYTES
@@ -5710,7 +5694,10 @@ static CUresult lupine_copy_dtoh_pageable(conn_t *conn, void *dstHost,
                          &staged)) {
     return staged;
   }
-  lupine_bulk_lanes *lanes = !fetch_sentinel && !lupine_in_host_callback
+  // Bulk readers copy on their own server lanes, where CU_STREAM_PER_THREAD
+  // names a different stream.
+  lupine_bulk_lanes *lanes = !fetch_sentinel && !lupine_in_host_callback &&
+                                     hStream != CU_STREAM_PER_THREAD
                                  ? lupine_bulk_lanes_for(conn, ByteCount)
                                  : nullptr;
   if (lanes != nullptr) {

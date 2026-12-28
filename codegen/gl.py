@@ -15,8 +15,6 @@ CUDA_DECLARATIONS = {
 CUDA_ALIASES = (
     ("cuGLGetDevices", "cuGLGetDevices_v2"),
     ("cuGraphicsResourceSetMapFlags", "cuGraphicsResourceSetMapFlags_v2"),
-    ("cuGraphicsMapResources_ptsz", "cuGraphicsMapResources"),
-    ("cuGraphicsUnmapResources_ptsz", "cuGraphicsUnmapResources"),
 )
 
 HEADER = "GL/glcorearb.h"

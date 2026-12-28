@@ -915,6 +915,13 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
         target_link_libraries(lupine_dlsym_hook_test PRIVATE ${CMAKE_DL_LIBS})
         add_test(NAME lupine_dlsym_hook_test
             COMMAND lupine_dlsym_hook_test $<TARGET_FILE:lupine_cuda_client>)
+        add_executable(lupine_ptds_proc_address_test
+            test/test_ptds_proc_address.cpp)
+        target_link_libraries(lupine_ptds_proc_address_test PRIVATE
+            ${CMAKE_DL_LIBS})
+        add_test(NAME lupine_ptds_proc_address_test
+            COMMAND lupine_ptds_proc_address_test
+                    $<TARGET_FILE:lupine_cuda_client>)
         add_test(NAME self_local_libcuda_test COMMAND python3
             ${CMAKE_CURRENT_SOURCE_DIR}/test/test_self_local_libcuda.py
             $<TARGET_FILE:lupine_cuda_client>)

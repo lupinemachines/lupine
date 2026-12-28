@@ -257,6 +257,7 @@ static lupine_capture_tracker &lupine_capture_resources() {
 }
 
 lupine_capture_id lupine_begin_stream_capture_resources(CUstream stream) {
+  stream = lupine_stream_key(stream);
   lupine_capture_id id = lupine_next_capture_id();
   auto &t = lupine_capture_resources();
   std::lock_guard<std::mutex> lock(t.mutex);
@@ -270,6 +271,7 @@ static lupine_capture_id lupine_captured_stream_resources(CUstream stream) {
   auto &t = lupine_capture_resources();
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0)
     return 0;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   auto it = t.stream_to_capture.find(stream);
   return it == t.stream_to_capture.end() ? 0 : it->second;
@@ -288,6 +290,7 @@ void lupine_finish_stream_capture_resources(CUstream stream, CUgraph graph,
   auto &t = lupine_capture_resources();
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0)
     return;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   auto it = t.stream_to_capture.find(stream);
   if (it == t.stream_to_capture.end() || it->second == 0)
@@ -306,6 +309,7 @@ void lupine_record_event_capture_resources(CUevent event, CUstream stream) {
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0 &&
       t.active_event_captures.load(std::memory_order_acquire) == 0)
     return;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   auto sit = t.stream_to_capture.find(stream);
   if (sit == t.stream_to_capture.end()) {
@@ -334,6 +338,7 @@ void lupine_wait_event_capture_resources(CUstream stream, CUevent event) {
   auto &t = lupine_capture_resources();
   if (t.active_event_captures.load(std::memory_order_acquire) == 0)
     return;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   if (auto eit = t.event_to_capture.find(event);
       eit != t.event_to_capture.end() &&

@@ -12,11 +12,13 @@ from types import SimpleNamespace
 import argparse
 import io
 import os
+import cuda_ptds
 import glob
 import re
 import subprocess
 import textwrap
 import zlib
+import cuda_ptds
 import gl
 from client_templates import collect_client_call_templates
 from emit import (
@@ -127,21 +129,20 @@ MANUAL_REMAPPINGS = [
     ("cuMemcpyDtoD", "cuMemcpyDtoD_v2"),
     ("cuMemcpyDtoDAsync", "cuMemcpyDtoDAsync_v2"),
     ("cuMemsetD8", "cuMemsetD8_v2"),
+    ("cuMemsetD16", "cuMemsetD16_v2"),
+    ("cuMemsetD32", "cuMemsetD32_v2"),
     ("cuMemsetD2D8", "cuMemsetD2D8_v2"),
     ("cuMemsetD2D16", "cuMemsetD2D16_v2"),
     ("cuMemsetD2D32", "cuMemsetD2D32_v2"),
     ("cuIpcOpenMemHandle", "cuIpcOpenMemHandle_v2"),
-    ("cuStreamBeginCapture", "cuStreamBeginCapture_v2"),
     ("cuStreamDestroy", "cuStreamDestroy_v2"),
     ("cuEventDestroy", "cuEventDestroy_v2"),
     ("cuEventElapsedTime", "cuEventElapsedTime_v2"),
-    ("cuStreamGetDevice_ptsz", "cuStreamGetDevice"),
     ("cuMemGetAddressRange", "cuMemGetAddressRange_v2"),
     ("cuMemGetInfo", "cuMemGetInfo_v2"),
     ("cuLinkCreate", "cuLinkCreate_v2"),
     ("cuLinkAddData", "cuLinkAddData_v2"),
     ("cuLinkAddFile", "cuLinkAddFile_v2"),
-    ("cuLaunchCooperativeKernel_ptsz", "cuLaunchCooperativeKernel"),
     ("cuGraphKernelNodeGetParams", "cuGraphKernelNodeGetParams_v2"),
     ("cuGraphKernelNodeSetParams", "cuGraphKernelNodeSetParams_v2"),
     ("cuGraphAddKernelNode", "cuGraphAddKernelNode_v2"),
@@ -161,60 +162,15 @@ MANUAL_REMAPPINGS = [
     ("cuMemcpyAtoD", "cuMemcpyAtoD_v2"),
     ("cuMemcpyAtoA", "cuMemcpyAtoA_v2"),
     ("cuMemcpyHtoA", "cuMemcpyHtoA_v2"),
-    ("cuMemcpyHtoA_v2_ptds", "cuMemcpyHtoA_v2"),
     ("cuMemcpyHtoAAsync", "cuMemcpyHtoAAsync_v2"),
-    ("cuMemcpyHtoAAsync_v2_ptsz", "cuMemcpyHtoAAsync_v2"),
     ("cuMemcpyAtoH", "cuMemcpyAtoH_v2"),
-    ("cuMemcpyAtoH_v2_ptds", "cuMemcpyAtoH_v2"),
     ("cuMemcpyAtoHAsync", "cuMemcpyAtoHAsync_v2"),
-    ("cuMemcpyAtoHAsync_v2_ptsz", "cuMemcpyAtoHAsync_v2"),
     ("cuMemcpy2D", "cuMemcpy2D_v2"),
     ("cuMemcpy2DUnaligned", "cuMemcpy2DUnaligned_v2"),
     ("cuMemcpy2DAsync", "cuMemcpy2DAsync_v2"),
-    ("cuMemcpy2DAsync_ptsz", "cuMemcpy2DAsync_v2"),
     ("cuMemcpy3D", "cuMemcpy3D_v2"),
     ("cuMemcpy3DAsync", "cuMemcpy3DAsync_v2"),
-    ("cuMemcpy3DAsync_ptsz", "cuMemcpy3DAsync_v2"),
-    ("cuMemcpyPeer_ptds", "cuMemcpyPeer"),
-    ("cuMemcpyPeerAsync_ptsz", "cuMemcpyPeerAsync"),
-    ("cuMemcpy3DPeer_ptds", "cuMemcpy3DPeer"),
-    ("cuMemcpy3DPeerAsync_ptsz", "cuMemcpy3DPeerAsync"),
-    ("cuMemsetD8Async_ptsz", "cuMemsetD8Async"),
-    ("cuMemsetD16Async_ptsz", "cuMemsetD16Async"),
-    ("cuMemsetD32Async_ptsz", "cuMemsetD32Async"),
-    ("cuMemsetD2D8Async_ptsz", "cuMemsetD2D8Async"),
-    ("cuMemsetD2D16Async_ptsz", "cuMemsetD2D16Async"),
-    ("cuMemsetD2D32Async_ptsz", "cuMemsetD2D32Async"),
-    ("cuStreamGetPriority_ptsz", "cuStreamGetPriority"),
-    ("cuStreamGetId_ptsz", "cuStreamGetId"),
-    ("cuStreamGetFlags_ptsz", "cuStreamGetFlags"),
-    ("cuStreamGetCtx_ptsz", "cuStreamGetCtx"),
-    ("cuStreamWaitEvent_ptsz", "cuStreamWaitEvent"),
-    ("cuStreamEndCapture_ptsz", "cuStreamEndCapture"),
-    ("cuStreamIsCapturing_ptsz", "cuStreamIsCapturing"),
-    ("cuStreamAddCallback_ptsz", "cuStreamAddCallback"),
-    ("cuStreamAttachMemAsync_ptsz", "cuStreamAttachMemAsync"),
-    ("cuStreamQuery_ptsz", "cuStreamQuery"),
-    ("cuStreamSynchronize_ptsz", "cuStreamSynchronize"),
-    ("cuEventRecord_ptsz", "cuEventRecord"),
-    ("cuEventRecordWithFlags_ptsz", "cuEventRecordWithFlags"),
-    ("cuLaunchKernel_ptsz", "cuLaunchKernel"),
-    ("cuLaunchKernelEx_ptsz", "cuLaunchKernelEx"),
-    ("cuLaunchHostFunc_ptsz", "cuLaunchHostFunc"),
     *gl.CUDA_ALIASES,
-    ("cuSignalExternalSemaphoresAsync_ptsz", "cuSignalExternalSemaphoresAsync"),
-    ("cuWaitExternalSemaphoresAsync_ptsz", "cuWaitExternalSemaphoresAsync"),
-    ("cuGraphInstantiateWithParams_ptsz", "cuGraphInstantiateWithParams"),
-    ("cuGraphUpload_ptsz", "cuGraphUpload"),
-    ("cuGraphLaunch_ptsz", "cuGraphLaunch"),
-    ("cuStreamCopyAttributes_ptsz", "cuStreamCopyAttributes"),
-    ("cuStreamGetAttribute_ptsz", "cuStreamGetAttribute"),
-    ("cuStreamSetAttribute_ptsz", "cuStreamSetAttribute"),
-    ("cuMemMapArrayAsync_ptsz", "cuMemMapArrayAsync"),
-    ("cuMemFreeAsync_ptsz", "cuMemFreeAsync"),
-    ("cuMemAllocAsync_ptsz", "cuMemAllocAsync"),
-    ("cuMemAllocFromPoolAsync_ptsz", "cuMemAllocFromPoolAsync"),
-    ("cuStreamUpdateCaptureDependencies_v2_ptsz", "cuStreamUpdateCaptureDependencies_v2"),
 ]
 
 # Versioned graph-query ABIs are also exported under their public, unversioned
@@ -245,11 +201,6 @@ FUNCTION_MAP_ALIASES = [
     ),
     (
         "cuStreamUpdateCaptureDependencies",
-        "cuStreamUpdateCaptureDependencies_v2",
-        "CUDA_VERSION >= 12030",
-    ),
-    (
-        "cuStreamUpdateCaptureDependencies_ptsz",
         "cuStreamUpdateCaptureDependencies_v2",
         "CUDA_VERSION >= 12030",
     ),
@@ -2045,6 +1996,9 @@ def main():
         write_forwarding_backend(backend, target, functions, remappings)
 
     gl.write_bindings(find_header_file(gl.HEADER))
+    cuda_ptds.write_bindings(
+        cuda_header, cuda_ast.namespace.functions, functions_with_annotations
+    )
     write_cuda_client(functions_with_annotations, legacy_abi_functions)
 
     write_cuda_server(
@@ -2121,6 +2075,7 @@ def main():
             "clang-format",
             "-i",
             "gen_cuda_client.cpp",
+            str(cuda_ptds.OUTPUT),
             *gl.OUTPUTS,
             "gen_nvml_client.inc",
             "gen_nvml_server.h",
@@ -2140,7 +2095,7 @@ def main():
 
 def verify_backend_boundaries(backend: str) -> None:
     backend_files = {
-        "cuda": ["gen_cuda_client.cpp", "gen_cuda_server.cpp"],
+        "cuda": ["gen_cuda_client.cpp", "gen_cuda_ptds.inc", "gen_cuda_server.cpp"],
         "nvml": [
             "gen_nvml_client.inc",
             "gen_nvml_server.inc",
