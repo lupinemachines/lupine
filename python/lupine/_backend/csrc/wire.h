@@ -2,11 +2,11 @@
 // (cmake/aten_bridge.cpp). Each is built against its own C++ library, so no
 // C++ object crosses between them: a call is one flat buffer each way.
 //
-// Request: the storages of the arguments, then the operator's name and
-// overload, then its arguments. Reply: those storages, whose memory an operator
-// that resizes replaces, and the new ones; the shape each argument tensor has
-// now; the results. New memory in a reply belongs to the host, to free with
-// aten_api::free.
+// Request: the host's settings, the storages of the arguments, then the
+// operator's name and overload, then its arguments. Reply: those storages,
+// whose memory an operator that resizes replaces, and the new ones; the shape
+// each argument tensor has now; the results. New memory in a reply belongs to
+// the host, to free with aten_api::free.
 #ifndef LUPINE_TORCH_WIRE_H
 #define LUPINE_TORCH_WIRE_H
 
@@ -48,11 +48,47 @@ enum error_kind {
 // aten_api::generator's actions. Generator 0 is the device's default one.
 enum generator_action {
   generator_new, // value: the new generator's id
+  generator_delete,
   generator_get_seed,
   generator_set_seed,
   generator_random_seed,
   generator_get_offset,
   generator_set_offset
+};
+
+// What the user has set in the host's PyTorch that a CUDA operator reads.
+struct settings {
+  c10::ScalarType dtype = c10::get_default_dtype_as_scalartype();
+  bool deterministic = context().deterministicAlgorithms();
+  bool warn_only = context().deterministicAlgorithmsWarnOnly();
+  bool fill = context().deterministicFillUninitializedMemory();
+  bool cudnn = context().userEnabledCuDNN();
+  bool cudnn_benchmark = context().benchmarkCuDNN();
+  bool cudnn_deterministic = context().deterministicCuDNN();
+  bool cudnn_tf32 = context().allowTF32CuDNN();
+  bool cublas_tf32 = context().allowTF32CuBLAS();
+  bool flash_attention = context().userEnabledFlashSDP();
+  bool efficient_attention = context().userEnabledMemEfficientSDP();
+  bool math_attention = context().userEnabledMathSDP();
+  bool cudnn_attention = context().userEnabledCuDNNSDP();
+
+  void apply() const {
+    c10::set_default_dtype(c10::scalarTypeToTypeMeta(dtype));
+    context().setDeterministicAlgorithms(deterministic, warn_only);
+    context().setDeterministicFillUninitializedMemory(fill);
+    context().setUserEnabledCuDNN(cudnn);
+    context().setBenchmarkCuDNN(cudnn_benchmark);
+    context().setDeterministicCuDNN(cudnn_deterministic);
+    context().setAllowTF32CuDNN(cudnn_tf32);
+    context().setAllowTF32CuBLAS(cublas_tf32);
+    context().setSDPUseFlash(flash_attention);
+    context().setSDPUseMemEfficient(efficient_attention);
+    context().setSDPUseMath(math_attention);
+    context().setSDPUseCuDNN(cudnn_attention);
+  }
+
+private:
+  static at::Context &context() { return at::globalContext(); }
 };
 
 struct storage_ref {
@@ -167,6 +203,9 @@ struct value_codec {
     } else if (v.isInt() || v.isSymInt()) {
       out.put('i');
       out.put(v.isInt() ? v.toInt() : v.toSymInt().expect_int());
+    } else if (v.isUnsigned()) {
+      out.put('u');
+      out.put(v.toUInt());
     } else if (v.isDouble()) {
       out.put('d');
       out.put(v.toDouble());
@@ -181,6 +220,8 @@ struct value_codec {
       out.put(v.toStringRef());
     } else if (v.isDevice()) {
       out.put('D');
+      TORCH_CHECK(v.toDevice().index() <= 0, "lupine: invalid device ",
+                  v.toDevice());
       out.put(v.toDevice().is_cpu());
     } else if (v.isGenerator()) {
       out.put('g');
@@ -207,6 +248,8 @@ struct value_codec {
       return get_tensor();
     case 'i':
       return in.get<int64_t>();
+    case 'u':
+      return in.get<uint64_t>();
     case 'd':
       return in.get<double>();
     case 'b':

@@ -12,6 +12,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <ATen/native/DispatchStub.h>
+#include <ATen/native/TensorFactories.h>
 #include <ATen/native/transformers/attention.h>
 #include <ATen/ops/_fused_sdp_choice.h>
 #include <ATen/ops/_reshape_alias_native.h>
@@ -173,6 +174,7 @@ torch::jit::Stack invoke(const c10::OperatorName &op,
   }
 
   writer request;
+  request.put(settings{});
   request.put<int64_t>(storages.size());
   for (const c10::Storage &storage : storages) {
     request.put(storage_ref{const_cast<void *>(storage.data()),
@@ -281,6 +283,15 @@ c10::DeviceIndex resolve_index(const std::optional<c10::Device> &device) {
   return checked_device_index(d.has_index() ? d.index() : t_current_device);
 }
 
+// New memory, which deterministic mode has a value for.
+at::Tensor filled(at::Tensor t) {
+  if (at::globalContext().deterministicAlgorithms() &&
+      at::globalContext().deterministicFillUninitializedMemory()) {
+    at::native::fill_empty_deterministic_(t);
+  }
+  return t;
+}
+
 at::Tensor empty_memory_format(c10::IntArrayRef size,
                                std::optional<c10::ScalarType> dtype,
                                std::optional<c10::Layout> layout,
@@ -293,9 +304,9 @@ at::Tensor empty_memory_format(c10::IntArrayRef size,
               "lupine: pinned memory is a host allocation");
   c10::Device d = c10::device_or_default(device);
   t_alloc_device = c10::Device(d.type(), resolve_index(device));
-  return at::detail::empty_generic(size, &g_allocator,
-                                   c10::DispatchKeySet(key_for(d.type())),
-                                   c10::dtype_or_default(dtype), memory_format);
+  return filled(at::detail::empty_generic(
+      size, &g_allocator, c10::DispatchKeySet(key_for(d.type())),
+      c10::dtype_or_default(dtype), memory_format));
 }
 
 // Forward-mode gradients that are zero: PyTorch checks for the dispatch key,
@@ -325,9 +336,9 @@ at::Tensor empty_strided(c10::IntArrayRef size, c10::IntArrayRef stride,
               "lupine: pinned memory is a host allocation");
   c10::Device d = c10::device_or_default(device);
   t_alloc_device = c10::Device(d.type(), resolve_index(device));
-  return at::detail::empty_strided_generic(
+  return filled(at::detail::empty_strided_generic(
       size, stride, &g_allocator, c10::DispatchKeySet(key_for(d.type())),
-      c10::dtype_or_default(dtype));
+      c10::dtype_or_default(dtype)));
 }
 
 at::Tensor as_strided(const at::Tensor &self, c10::SymIntArrayRef size,
@@ -380,6 +391,9 @@ const at::Tensor &resize_(const at::Tensor &self, c10::SymIntArrayRef size,
 at::Tensor &set_storage(at::Tensor &self, c10::Storage storage,
                         int64_t storage_offset, c10::IntArrayRef size,
                         c10::IntArrayRef stride) {
+  TORCH_CHECK(self.device() == storage.device(),
+              "lupine: cannot set the storage of a tensor on ", self.device(),
+              " to one on ", storage.device());
   c10::TensorImpl *impl = self.unsafeGetTensorImpl();
   impl->set_storage_keep_dtype(std::move(storage));
   if (stride.empty()) {
@@ -544,6 +558,12 @@ struct generator_impl final : c10::GeneratorImpl {
       : c10::GeneratorImpl(c10::Device(g_device_type, 0),
                            c10::DispatchKeySet(key_for(g_device_type))),
         id(id) {}
+  ~generator_impl() override {
+    uint64_t unused = 0;
+    if (id != 0 && g_free.load() != nullptr) {
+      g_api.generator(id, generator_delete, &unused);
+    }
+  }
   void set_current_seed(uint64_t seed) override {
     ask(generator_set_seed, seed);
   }
@@ -555,9 +575,8 @@ struct generator_impl final : c10::GeneratorImpl {
   uint64_t seed() override { return ask(generator_random_seed); }
   // As CUDA's generator has it: the seed, then the offset.
   void set_state(const c10::TensorImpl &state) override {
-    TORCH_CHECK(state.numel() == 16 && state.device().is_cpu() &&
-                    state.dtype() == caffe2::TypeMeta::Make<uint8_t>(),
-                "RNG state must be a 16-byte CPU tensor");
+    at::detail::check_rng_state(state);
+    TORCH_CHECK(state.numel() == 16, "RNG state must be 16 bytes");
     uint64_t values[2];
     std::memcpy(values, state.data(), sizeof(values));
     set_current_seed(values[0]);
@@ -740,6 +759,13 @@ TORCH_LIBRARY_IMPL(aten, AutocastPrivateUse1, m) {
   AT_FORALL_DIFFERENT_REDISPATCH_SIGNATURE(
       KERNEL_DIFFERENT_REDISPATCH_SIGNATURE_PRIVATEUSEONE)
   AT_FORALL_PROMOTE(LUPINE_PROMOTE)
+  m.impl("binary_cross_entropy",
+         [](const Tensor &, const Tensor &, const std::optional<Tensor> &,
+            int64_t) -> Tensor {
+           TORCH_CHECK(false, "binary_cross_entropy and BCELoss are unsafe to "
+                              "autocast: use binary_cross_entropy_with_logits "
+                              "or BCEWithLogitsLoss");
+         });
 }
 
 void register_backend(int device_count, const void *const *entry_points) {

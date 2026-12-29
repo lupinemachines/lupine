@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <mutex>
+#include <unordered_map>
 
 namespace allocator = c10::cuda::CUDACachingAllocator;
 using namespace lupine_torch;
@@ -44,17 +45,22 @@ template <class F> int guarded(F work) {
 // The generators the host has made, after the default one.
 struct {
   std::mutex mutex;
-  std::vector<at::Generator> all;
+  std::unordered_map<int64_t, at::Generator> all;
+  int64_t last = 0;
 
   at::Generator get(int64_t id) {
     std::lock_guard<std::mutex> lock(mutex);
     return id == 0 ? at::detail::getCUDAHooks().getDefaultGenerator(0)
-                   : all.at(id - 1);
+                   : all.at(id);
   }
   int64_t add() {
     std::lock_guard<std::mutex> lock(mutex);
-    all.push_back(at::detail::getCUDAHooks().getNewGenerator(0));
-    return all.size();
+    all.emplace(++last, at::detail::getCUDAHooks().getNewGenerator(0));
+    return last;
+  }
+  void remove(int64_t id) {
+    std::lock_guard<std::mutex> lock(mutex);
+    all.erase(id);
   }
 } generators;
 
@@ -87,6 +93,7 @@ void *take(const c10::Storage &storage,
 }
 
 void call(reader in, writer &reply) {
+  in.get<settings>().apply();
   std::vector<c10::Storage> storages(in.get<int64_t>());
   for (c10::Storage &storage : storages) {
     storage = borrow(in.get<storage_ref>());
@@ -214,6 +221,10 @@ int lupine_aten_generator(int64_t id, int action, uint64_t *value) {
   return guarded([&] {
     if (action == generator_new) {
       *value = generators.add();
+      return;
+    }
+    if (action == generator_delete) {
+      generators.remove(id);
       return;
     }
     at::Generator g = generators.get(id);

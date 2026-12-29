@@ -632,11 +632,55 @@ def test_generators(torch):
         expected = draw(first)
         first.set_state(state)
         assert torch.equal(draw(first), expected)
+    with pytest.raises(RuntimeError, match="contiguous"):
+        first.set_state(torch.zeros(32, dtype=torch.uint8)[::2])
     torch.manual_seed(5)
     assert torch.lupine.initial_seed() == 5
     with torch.random.fork_rng(device_type="lupine"):
         expected = torch.rand(3, device="lupine")
     assert torch.equal(torch.rand(3, device="lupine"), expected)
+
+
+def test_operators_follow_the_host_settings(torch):
+    x = torch.tensor([1, 2], device="lupine")
+    index = torch.zeros(2, dtype=torch.int64, device="lupine")
+    try:
+        torch.set_default_dtype(torch.float64)
+        assert (x / 3).dtype == torch.float64
+        torch.use_deterministic_algorithms(True)
+        assert torch.empty(2, device="lupine").isnan().all()
+        with pytest.raises(RuntimeError, match="deterministic"):
+            torch.zeros(2, device="lupine").put_(index, x.double(), accumulate=False)
+        torch.use_deterministic_algorithms(True, warn_only=True)
+        torch.zeros(2, device="lupine").put_(index, x.double(), accumulate=False)
+    finally:
+        torch.use_deterministic_algorithms(False)
+        torch.set_default_dtype(torch.float32)
+    assert (x / 3).dtype == torch.float32
+    q = torch.rand(1, 2, 4, 8, device="lupine")
+    with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.MATH):
+        assert torch._fused_sdp_choice(q, q, q) == torch.nn.attention.SDPBackend.MATH.value
+
+
+def test_unsigned_scalars(torch):
+    x = torch.zeros(2, dtype=torch.uint64, device="lupine").fill_(2**63)
+    assert x[0].item() == 2**63
+
+
+def test_arguments_on_the_wrong_device(torch):
+    x = torch.zeros(3, device="lupine")
+    with pytest.raises(RuntimeError, match="storage"):
+        torch.zeros(3).set_(x)
+    with pytest.raises(RuntimeError, match="storage"):
+        x.set_(torch.zeros(3))
+    with pytest.raises(RuntimeError, match="invalid device"):
+        torch.zeros(3, device="lupine:1")
+
+
+def test_autocast_rejects_binary_cross_entropy(torch):
+    x = torch.rand(3, device="lupine")
+    with torch.autocast("lupine"), pytest.raises(RuntimeError, match="unsafe to autocast"):
+        torch.nn.functional.binary_cross_entropy(x, x)
 
 
 def test_checkpointing(torch):
