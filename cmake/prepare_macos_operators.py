@@ -76,8 +76,10 @@ def sdk_providers(report, signatures, directory):
             "soname": node["name"],
             "native_install_name": "@rpath/libcudart.dylib",
             "exports": names,
+            # A library that defines no versions satisfies any, and NVIDIA's are
+            # named for the library.
             "symbol_versions": {
-                s["name"]: s["version"] for s in symbols if s["version"]
+                s["name"]: s["version"] or node["name"] for s in symbols
             },
             # Adapted SDK entries are Darwin calls; unadapted entries retain
             # the original Linux ABI and can be called directly by Linux ATen.
