@@ -1,5 +1,5 @@
 diff --git a/cuSPARSE/cg/cg_example.c b/cuSPARSE/cg/cg_example.c
-index 237f1f4..18f8513 100644
+index 237f1f4..db6ad6b 100644
 --- a/cuSPARSE/cg/cg_example.c
 +++ b/cuSPARSE/cg/cg_example.c
 @@ -17,6 +17,10 @@
@@ -13,7 +13,7 @@ index 237f1f4..18f8513 100644
  #include <cusparse.h>
  #include <stdio.h>  // fopen
  #include <stdlib.h> // EXIT_FAILURE
-@@ -64,6 +68,98 @@ typedef struct VecStruct {
+@@ -64,6 +68,100 @@ typedef struct VecStruct {
      double*              ptr;
  } Vec;
  
@@ -55,6 +55,8 @@ index 237f1f4..18f8513 100644
 +    CHECK_CUSPARSE( cusparseCreateMatDescr(&solve->descr) )
 +    CHECK_CUSPARSE( cusparseSetMatFillMode(solve->descr,
 +                                           CUSPARSE_FILL_MODE_LOWER) )
++    CHECK_CUSPARSE( cusparseSetMatDiagType(solve->descr,
++                                           CUSPARSE_DIAG_TYPE_NON_UNIT) )
 +    CHECK_CUSPARSE( cusparseCreateCsrsv2Info(&solve->info) )
 +    int buffer_size;
 +    CHECK_CUSPARSE( cusparseDcsrsv2_bufferSize(handle, op, solve->rows,
@@ -112,7 +114,7 @@ index 237f1f4..18f8513 100644
  //==============================================================================
  
  /// A 5-point Laplacian on a g x g grid with Dirichlet boundary conditions.
-@@ -160,42 +256,23 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+@@ -160,42 +258,23 @@ int gpu_CG(cublasHandle_t       cublasHandle,
                                   d_bufferMV) )
      //--------------------------------------------------------------------------
      // ### 2 ### R_i_aux = L^-1 L^-T R_i
@@ -170,7 +172,7 @@ index 237f1f4..18f8513 100644
      //--------------------------------------------------------------------------
      // ### 3 ### P0 = R0_aux
      CHECK_CUDA( cudaMemcpy(d_P.ptr, d_R_aux.ptr, m * sizeof(double),
-@@ -253,19 +330,13 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+@@ -253,19 +332,13 @@ int gpu_CG(cublasHandle_t       cublasHandle,
          //    (a) L^-1 R_i+1 => tmp    (triangular solver)
          CHECK_CUDA( cudaMemset(d_tmp.ptr,   0x0, m * sizeof(double)) )
          CHECK_CUDA( cudaMemset(d_R_aux.ptr, 0x0, m * sizeof(double)) )
@@ -196,7 +198,7 @@ index 237f1f4..18f8513 100644
          //----------------------------------------------------------------------
          // ### 10 ### beta = (R_i+1, R_aux_i+1) / (R_i, R_aux_i)
          //    (a) delta_new => (R_i+1, R_aux_i+1)
-@@ -299,10 +370,9 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+@@ -299,10 +372,9 @@ int gpu_CG(cublasHandle_t       cublasHandle,
      CHECK_CUBLAS( cublasDnrm2(cublasHandle, m, d_R.ptr, 1, &nrm_R) )
      printf("Final error norm = %e\n", nrm_R);
      //--------------------------------------------------------------------------
@@ -210,7 +212,7 @@ index 237f1f4..18f8513 100644
      return EXIT_SUCCESS;
  }
  
-@@ -459,9 +529,10 @@ int main(int argc, char** argv) {
+@@ -459,9 +531,10 @@ int main(int argc, char** argv) {
      //--------------------------------------------------------------------------
      // ### Run CG computation ###
      printf("CG loop:\n");
