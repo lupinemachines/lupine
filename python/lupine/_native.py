@@ -1,11 +1,12 @@
 """Native LUPINE client library loader.
 
 Each platform wheel packages the native client in ``lupine/_libs``: the
-CUDA driver API and NVML shims, and on Linux the NCCL and nvSHMEM shims. The
-ARM64 macOS wheel also packages the converted CUDA runtime and operators. A
-development ``LUPINE_LIBDIR`` points at another client directory instead.
+CUDA driver API and NVML shims, and on Linux the NCCL and nvSHMEM shims. A
+development ``LUPINE_LIBDIR`` points at another client directory instead. On
+ARM64 macOS the converted CUDA runtime and operators come from the
+``lupine-macos-cuda`` and ``lupine-macos-torch`` packages (python/macos-runtime).
 
-``load()`` preloads the driver and NVML shims, then the packaged CUDA runtime:
+``load()`` preloads the driver and NVML shims, then that CUDA runtime:
 
 ============= ================== ====================
 Platform      driver shim        NVML shim
@@ -36,6 +37,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.util
+import importlib.metadata
 import importlib.util
 import os
 import sys
@@ -52,9 +54,18 @@ _REQUIRED = {
 
 _DRIVER = {"linux": "libcuda.so.1", "darwin": "libcuda.dylib", "win32": "nvcuda.dll"}
 
-# The ARM64 macOS wheel also packages these application libraries. Their
-# embedded Linux libc must stay local.
+# The application libraries of the macOS runtime packages. Their embedded Linux
+# libc must stay local.
 _RUNTIMES = {"darwin": ("libcudart.dylib", "liblupine_aten.dylib")}
+
+# The macOS runtime this version works with. It isn't on PyPI, so lupine can't
+# depend on it.
+MACOS_RUNTIME_VERSION = "1.0.0"
+MACOS_RUNTIME_URL = (
+    "https://github.com/lupinemachines/lupine/releases/download/"
+    f"macos-runtime-{MACOS_RUNTIME_VERSION}/"
+    f"lupine_macos_torch-{MACOS_RUNTIME_VERSION}-py3-none-macosx_26_0_arm64.whl"
+)
 
 # Shims loaded only when the client has them and no native library answers to
 # the same soname: soname stem -> (``nvidia.*`` wheel package,
@@ -74,6 +85,28 @@ def libdir() -> Path:
 
     override = os.environ.get("LUPINE_LIBDIR")
     return Path(override) if override else Path(__file__).parent / "_libs"
+
+
+def runtime_libdir() -> Path | None:
+    """Directory holding the macOS CUDA runtime: ``LUPINE_RUNTIME_LIBDIR``, else
+    the one the macOS runtime packages install into, if they are installed."""
+
+    override = os.environ.get("LUPINE_RUNTIME_LIBDIR")
+    if override:
+        return Path(override)
+    try:
+        version = importlib.metadata.version("lupine-macos-torch")
+    except importlib.metadata.PackageNotFoundError:
+        return None
+    if version != MACOS_RUNTIME_VERSION:
+        from . import LupineError
+
+        raise LupineError(
+            f"lupine-macos-torch {version} is installed, but this lupine needs "
+            f"{MACOS_RUNTIME_VERSION}: pip install {MACOS_RUNTIME_URL}"
+        )
+    spec = importlib.util.find_spec("lupine_macos_runtime")
+    return Path(spec.submodule_search_locations[0])
 
 
 def native_arm64_windows() -> bool:
@@ -169,10 +202,8 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
         ctypes.CDLL(str(path), mode=ctypes.RTLD_GLOBAL)
         _loaded[name] = str(path)
     runtime_names = _RUNTIMES.get(sys.platform, ())
-    runtime_directory = Path(
-        os.environ.get("LUPINE_RUNTIME_LIBDIR", Path(__file__).parent / "_libs")
-    )
-    if runtime_names and runtime_directory.is_dir():
+    runtime_directory = runtime_libdir() if runtime_names else None
+    if runtime_directory is not None:
         for name in runtime_names:
             if name in _loaded:
                 continue
@@ -180,7 +211,7 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
             if not path.is_file():
                 if missing_ok:
                     continue
-                raise LupineError(f"Packaged LUPINE runtime missing: {path}")
+                raise LupineError(f"LUPINE runtime missing: {path}")
             ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
             _loaded[name] = str(path)
     return dict(_loaded)

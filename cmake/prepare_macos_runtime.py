@@ -105,7 +105,7 @@ def main():
             requested.append("nvidia-cuda-runtime==" + args.version)
         libraries, packages = (
             download_libraries(
-                directory / "wheels", requested, inputs, args.requirements,
+                directory / "wheels", requested, inputs, args.output / "licenses", args.requirements,
                 headers if args.native_exports else None,
             )
             if requested or args.requirements
@@ -134,6 +134,7 @@ def main():
             operators = prepare_operators(
                 args.output / "torch-operators", report, interface, directory,
                 [headers, *args.api_include], paths, args.native_provider, provider,
+                args.output / "licenses",
             )
             report["torch_operators"] = operators["torch_input"]
         if args.runtime:

@@ -82,7 +82,7 @@ jobs:
           path: python/dist
 
   macos-package:
-    name: Package ARM64 macOS runtime wheel
+    name: Package ARM64 macOS runtime wheels
     needs: clients
     runs-on: lupine
     timeout-minutes: 20
@@ -95,21 +95,17 @@ jobs:
         with:
           name: lupine-macos-runtime
           path: macos-runtime
-      - uses: actions/download-artifact@v8
-        with:
-          name: lupine-client-macosx-arm64
-          path: macos-client
-      - name: Build wheel with the client and application dylibs
+      - name: Build a wheel per application dylib
         working-directory: python
         env:
-          LUPINE_WHEEL_TAG: py3-none-macosx_26_0_arm64
-          LUPINE_CLIENT_DIR: ${{ github.workspace }}/macos-client
           LUPINE_MACOS_RUNTIME_DIR: ${{ github.workspace }}/macos-runtime
         run: |
-          uv build --wheel --out-dir dist/macos
-          python verify_release.py --macos-dist dist/macos
+          set -euo pipefail
+          uv build --wheel macos-runtime/cuda --out-dir dist/macos
+          uv build --wheel macos-runtime/torch --out-dir dist/macos
+          python verify_release.py --macos-runtime dist/macos
       - uses: actions/upload-artifact@v7
         with:
           name: lupine-macos-python-package
-          path: python/dist/macos
+          path: python/dist/macos/*.whl
           if-no-files-found: error

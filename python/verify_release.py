@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import argparse
 import ast
-import hashlib
 import re
 import sys
 import zipfile
@@ -26,8 +25,8 @@ def _normalized(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-# Required driver providers stay stable; the ARM64 macOS wheel also packages
-# its application runtime.
+# Required driver providers stay stable. The macOS runtime wheels package the
+# RUNTIMES.
 REQUIRED = {
     "linux": ("libcuda.so.1", "libnvidia-ml.so.1"),
     "darwin": ("libcuda.dylib", "libnvidia-ml.dylib"),
@@ -43,7 +42,7 @@ PLATFORM_WHEELS = {
     "win_amd64": "win32",
     "win_arm64": "win32",
 }
-MACOS_RUNTIME_WHEEL = "macosx_26_0_arm64"
+RELEASE_ASSET_LIMIT = 2 * 1024**3
 
 
 def verify_loader(source: bytes) -> None:
@@ -100,12 +99,12 @@ def _wheel(path: Path, version: str) -> tuple[str, set[str]]:
     return path.name.removesuffix(".whl").rsplit("-", 1)[1], native
 
 
-def _client(native: set[str], platform: str, extra: tuple[str, ...] = ()) -> None:
-    """Native files form the platform's client: its required shims, NCCL and
-    nvSHMEM on Linux, and extra."""
+def _client(native: set[str], platform: str) -> None:
+    """Native files form the platform's client: its required shims, and NCCL
+    and nvSHMEM on Linux."""
 
     files = {name.removeprefix("lupine/_libs/") for name in native}
-    required = set(REQUIRED[platform]) | set(extra)
+    required = set(REQUIRED[platform])
     if not required <= files:
         raise ValueError(f"{platform} wheel is missing {sorted(required - files)}")
     stray = {
@@ -130,38 +129,53 @@ def verify_wheels(directory: Path, version: str) -> None:
         _client(native, PLATFORM_WHEELS[tag])
 
 
-def verify_macos_wheel(directory: Path, version: str) -> None:
-    wheels = list(directory.glob("*.whl"))
-    if len(wheels) != 1:
-        raise ValueError("expected one ARM64 macOS runtime wheel")
-    tag, native = _wheel(wheels[0], version)
-    if tag != MACOS_RUNTIME_WHEEL:
-        raise ValueError(f"the ARM64 macOS runtime wheel is tagged {tag}")
-    _client(native, "darwin", RUNTIMES["darwin"])
-    with zipfile.ZipFile(wheels[0]) as archive:
-        for name in sorted(native):
-            with archive.open(name) as source:
-                digest = hashlib.sha256()
-                size = 0
-                while block := source.read(1024 * 1024):
-                    digest.update(block)
-                    size += len(block)
-                print(f"Verified {name}: {size} bytes, sha256:{digest.hexdigest()}")
+def verify_macos_runtime(directory: Path) -> None:
+    """The macOS runtime wheels are the ones the loader and each other name,
+    can be release assets, and package their dylibs and licenses."""
+
+    source = (ROOT / "lupine" / "_native.py").read_text()
+    version = re.search(r'^MACOS_RUNTIME_VERSION = "(.+)"$', source, re.M).group(1)
+    cuda = f"lupine_macos_cuda-{version}-py3-none-macosx_26_0_arm64.whl"
+    torch = f"lupine_macos_torch-{version}-py3-none-macosx_26_0_arm64.whl"
+    wheels = {cuda: "libcudart.dylib", torch: "liblupine_aten.dylib"}
+    found = {path.name for path in directory.glob("*.whl")}
+    if found != set(wheels):
+        raise ValueError(f"expected {sorted(wheels)}, found {sorted(found)}")
+    for name, library in wheels.items():
+        path = directory / name
+        if path.stat().st_size >= RELEASE_ASSET_LIMIT:
+            raise ValueError(f"{name} is too large for a GitHub release asset")
+        with zipfile.ZipFile(path) as archive:
+            sizes = {info.filename: info.file_size for info in archive.infolist()}
+            metadata = next(n for n in sizes if n.endswith(".dist-info/METADATA"))
+            requires = BytesParser().parsebytes(archive.read(metadata)).get_all(
+                "Requires-Dist", []
+            )
+        if not sizes.get(f"lupine_macos_runtime/{library}"):
+            raise ValueError(f"{name} is missing {library}")
+        for package in ("nvidia-cublas", "torch", "libc6-arm64-cross"):
+            if not any(f"/{package}/" in member for member in sizes):
+                raise ValueError(f"{name} has no {package} license")
+        for requirement in requires:
+            if requirement.startswith("lupine-macos-cuda") and not requirement.endswith(
+                f"/macos-runtime-{version}/{cuda}"
+            ):
+                raise ValueError(f"{name} requires another CUDA wheel: {requirement}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", help="GitHub release tag to validate")
     parser.add_argument("--dist", type=Path, help="directory containing built wheels")
-    parser.add_argument("--macos-dist", type=Path, help="directory containing the ARM64 macOS runtime wheel")
+    parser.add_argument("--macos-runtime", type=Path, help="directory containing the macOS runtime wheels")
     args = parser.parse_args(argv)
 
     try:
         version = verify_metadata(args.tag)
         if args.dist is not None:
             verify_wheels(args.dist, version)
-        if args.macos_dist is not None:
-            verify_macos_wheel(args.macos_dist, version)
+        if args.macos_runtime is not None:
+            verify_macos_runtime(args.macos_runtime)
     except (KeyError, OSError, TypeError, ValueError, zipfile.BadZipFile) as exc:
         print(f"release validation failed: {exc}", file=sys.stderr)
         return 1

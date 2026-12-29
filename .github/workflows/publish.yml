@@ -49,8 +49,8 @@ jobs:
     with:
       checkout_ref: ${{ needs.release-metadata.outputs.revision }}
 
-  macos-assets:
-    name: Publish packaged ARM64 macOS runtime wheel
+  macos-runtime:
+    name: Publish the ARM64 macOS runtime wheels
     needs: [release-metadata, build-python]
     runs-on: lupine
     permissions:
@@ -63,18 +63,29 @@ jobs:
         with:
           name: lupine-macos-python-package
           path: macos-dist
-      - name: Validate and split the runtime wheel
-        run: |
-          python python/verify_release.py --tag '${{ needs.release-metadata.outputs.tag }}' --macos-dist macos-dist
-          python cmake/split_release_asset.py macos-dist/*.whl macos-assets
-      - name: Upload Mac wheel parts and checksums
+      - name: Validate the runtime wheels
+        run: python python/verify_release.py --macos-runtime macos-dist
+      # Users keep a published runtime across lupine releases, so each version is
+      # a release of its own that later runs leave alone.
+      - name: Release the runtime if its version is new
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload '${{ needs.release-metadata.outputs.tag }}' macos-assets/* --repo '${{ github.repository }}' --clobber
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="macos-runtime-$(basename macos-dist/lupine_macos_torch-*.whl | cut -d- -f2)"
+          published="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.draft | not) | .tag_name')"
+          if grep -qxF "$tag" <<< "$published"; then
+            echo "::notice::$tag is already published"
+            exit 0
+          fi
+          gh release create "$tag" macos-dist/*.whl --latest=false --title "$tag" \
+            --target '${{ needs.release-metadata.outputs.revision }}' \
+            --notes 'Runtime for the `lupine` Python package on Apple silicon. See python/macos-runtime/README.md.'
 
   pypi:
     name: Publish lupine to PyPI
-    needs: [release-metadata, build-python, macos-assets]
+    needs: [release-metadata, build-python, macos-runtime]
     runs-on: lupine
     permissions:
       id-token: write

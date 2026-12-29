@@ -106,6 +106,16 @@ jobs:
           --package nvidia-cusolver==12.3.4.7
           --package nvidia-cusparse==12.8.6.72
           --package nvidia-nvjitlink==13.3.33
+      - name: Collect the licenses of the Ubuntu libraries
+        run: |
+          set -euo pipefail
+          for copyright in \
+            /usr/share/doc/{libc6-arm64-cross,libgcc-s1-arm64-cross,libstdc++6-arm64-cross}/copyright \
+            build/macos-system-cache/extracted/*/usr/share/doc/*/copyright; do
+            package="$(basename "$(dirname "$copyright")")"
+            mkdir -p "build/macos-runtime/licenses/$package"
+            cp -L "$copyright" "build/macos-runtime/licenses/$package/"
+          done
       - name: Prepare native ABI regression fixture
         run: |
           aarch64-linux-gnu-gcc -shared -fPIC -O2 python/tests/fixtures/native_abi.c \
@@ -419,14 +429,18 @@ jobs:
           esac
           ls -1 client
 
+      - name: Collect the application runtime
+        if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
+        run: |
+          mkdir application-runtime
+          mv build/libcudart.dylib build/liblupine_aten.dylib build/macos-runtime/licenses application-runtime/
+
       - name: Upload the application runtime separately from the client
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
         uses: actions/upload-artifact@v7
         with:
           name: lupine-macos-runtime
-          path: |
-            build/libcudart.dylib
-            build/liblupine_aten.dylib
+          path: application-runtime
           if-no-files-found: error
           retention-days: 3
 

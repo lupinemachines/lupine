@@ -30,6 +30,21 @@ def write_manifest(output, report, packages):
     )
 
 
+def extract_licenses(archive, directory):
+    """Save a wheel's license files under its distribution's name."""
+    for name in archive.namelist():
+        info, _, path = name.partition(".dist-info/")
+        if path and not path.endswith("/") and any(
+            word in path.lower() for word in ("licen", "notice", "eula", "copying")
+        ):
+            package = info.split("-", 1)[0].replace("_", "-")
+            output = directory / package / path.removeprefix("licenses/")
+            if ".." in output.parts:
+                raise ValueError(f"invalid license path: {name}")
+            output.parent.mkdir(parents=True, exist_ok=True)
+            output.write_bytes(archive.read(name))
+
+
 def file_hash(path):
     digest = hashlib.sha256()
     with path.open("rb") as source:
@@ -38,7 +53,7 @@ def file_hash(path):
     return digest.hexdigest()
 
 
-def download_libraries(directory, requested, destination, requirements=None, headers=None):
+def download_libraries(directory, requested, destination, licenses, requirements=None, headers=None):
     if any("==" not in package or "*" in package for package in requested):
         raise ValueError("CUDA input packages must use an exact == version pin")
     directory.mkdir(parents=True)
@@ -77,6 +92,7 @@ def download_libraries(directory, requested, destination, requirements=None, hea
             package = BytesParser().parsebytes(archive.read(metadata[0]))
             if not package["Name"] or not package["Version"]:
                 raise ValueError(f"{wheel.name} has incomplete package metadata")
+            extract_licenses(archive, licenses)
             members, header_members = [], []
             for name in archive.namelist():
                 if headers is not None and "/include/" in name and not name.endswith("/"):

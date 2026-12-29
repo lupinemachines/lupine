@@ -22,7 +22,7 @@ def test_torch_wheel_hash_mismatch_prevents_extraction(tmp_path, monkeypatch):
         operators.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(b"untrusted")
     )
     with pytest.raises(ValueError, match="SHA256 mismatch"):
-        operators.torch_inputs(tmp_path)
+        operators.torch_inputs(tmp_path, tmp_path / "licenses")
     assert not (tmp_path / "torch").exists()
 
 
@@ -37,7 +37,7 @@ def test_only_operator_libraries_and_headers_are_extracted(tmp_path, monkeypatch
     monkeypatch.setattr(
         operators.urllib.request, "urlopen", lambda *a, **k: io.BytesIO(raw)
     )
-    torch = operators.torch_inputs(tmp_path)
+    torch = operators.torch_inputs(tmp_path, tmp_path / "licenses")
     assert (torch / "lib/libtorch_cuda.so").read_bytes() == b"binary"
     assert (torch / "include/ATen/ATen.h").read_bytes() == b"header"
     assert not (torch / "__init__.py").exists()
