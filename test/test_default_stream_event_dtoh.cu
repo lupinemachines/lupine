@@ -68,6 +68,9 @@ int main() {
           cudaStreamCreateWithFlags(&nonblocking_stream, cudaStreamNonBlocking),
           "create non-blocking stream") ||
       !check(cudaEventCreate(&event), "create event") ||
+      // A pageable upload can return before its bytes reach the device, and
+      // the non-blocking stream is not ordered behind the default stream.
+      !check(cudaStreamSynchronize(nullptr), "finish uploads") ||
       !check(cudaMemcpyAsync(first_host, first_device, kBytes,
                              cudaMemcpyDeviceToHost, first_stream),
              "first DtoH") ||
