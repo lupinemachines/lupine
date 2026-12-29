@@ -1,7 +1,7 @@
 # LUPINE: GPU-over-IP
 
-LUPINE is a GPU over IP bridge allowing GPUs on remote machines to be attached
-to CPU-only machines.
+LUPINE (formerly SCUDA) is a GPU over IP bridge allowing GPUs on remote machines
+to be attached to CPU-only machines.
 
 ## Quick Start
 
