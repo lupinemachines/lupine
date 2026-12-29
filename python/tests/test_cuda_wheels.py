@@ -125,3 +125,16 @@ def test_conflicting_headers_are_rejected(tmp_path, monkeypatch):
     libraries.mkdir()
     with pytest.raises(ValueError, match="conflicting header"):
         wheels.download_libraries(tmp_path / "wheels", ["one==1.0", "two==1.0"], libraries, headers=tmp_path / "headers")
+
+
+def test_collects_license_files_by_distribution(tmp_path):
+    wheel = tmp_path / "nvidia_sdk-1.0-py3-none-any.whl"
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr("nvidia_sdk-1.0.dist-info/METADATA", "Name: nvidia-sdk")
+        archive.writestr("nvidia_sdk-1.0.dist-info/licenses/third_party/NOTICE", "notice")
+        archive.writestr("nvidia/sdk/LICENSE", "not metadata")
+    output = tmp_path / "licenses"
+    wheels.extract_licenses([wheel], output)
+    files = [path for path in output.rglob("*") if path.is_file()]
+    assert files == [output / "nvidia_sdk/licenses/third_party/NOTICE"]
+    assert files[0].read_text() == "notice"

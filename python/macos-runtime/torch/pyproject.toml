@@ -1,0 +1,28 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "lupine-macos-torch"
+# See ../README.md before changing this.
+version = "1.0.0"
+description = "PyTorch's CUDA operators for the LUPINE client on Apple silicon"
+requires-python = ">=3.10"
+license = { text = "BSD-3-Clause, NVIDIA proprietary, LGPL-2.1-or-later and others; see lupine/_libs/licenses" }
+dependencies = [
+    "lupine>2.3.8",
+    "lupine-macos-cuda @ https://github.com/lupinemachines/lupine/releases/download/macos-runtime-1.0.0/lupine_macos_cuda-1.0.0-py3-none-macosx_26_0_arm64.whl",
+    # The release the operators come from (cmake/prepare_macos_operators.py).
+    "torch==2.14.1",
+    "ninja",
+    "numpy",
+]
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+bypass-selection = true
+
+[tool.hatch.build.hooks.custom]
+path = "../../hatch_build.py"

@@ -44,7 +44,6 @@ def torch_inputs(directory):
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"invalid PyTorch wheel member: {name}")
             archive.extract(name, directory)
-    wheel.unlink()
     return directory / "torch"
 
 

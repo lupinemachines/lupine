@@ -5,16 +5,18 @@ import subprocess
 import zipfile
 from pathlib import Path
 
+import pytest
+
 SOURCE = Path(__file__).resolve().parents[1]
 
 
-def _build(output, **env):
+def _build(output, project=SOURCE, **env):
     subprocess.run(
-        ["uv", "build", "--wheel", str(SOURCE), "--out-dir", str(output)],
+        ["uv", "build", "--wheel", str(project), "--out-dir", str(output)],
         env={
             key: value
             for key, value in os.environ.items()
-            if not key.startswith(("LUPINE_CLIENT_DIR", "LUPINE_WHEEL_TAG", "LUPINE_MACOS"))
+            if not key.startswith(("LUPINE_CLIENT_DIR", "LUPINE_WHEEL_TAG"))
         }
         | env,
         check=True,
@@ -53,24 +55,26 @@ def test_linux_wheel_packages_the_client(tmp_path):
     }
 
 
-def test_macos_runtime_wheel_packages_the_client_and_runtime(tmp_path):
-    client = _directory(tmp_path / "client", "libcuda.dylib", "libnvidia-ml.dylib")
-    # The runtime contributes its application dylibs only, never a driver.
-    runtime = _directory(
-        tmp_path / "runtime", "libcudart.dylib", "liblupine_aten.dylib", "libcuda.dylib",
-    )
+@pytest.mark.parametrize(
+    "project, library", [("cuda", "libcudart.dylib"), ("torch", "liblupine_aten.dylib")]
+)
+def test_macos_runtime_wheel_packages_its_dylib_and_licenses(tmp_path, project, library):
+    runtime = _directory(tmp_path / "runtime", library)
+    (runtime / "licenses" / "torch").mkdir(parents=True)
+    (runtime / "licenses" / "torch" / "LICENSE").write_bytes(b"terms")
     name, native = _build(
         tmp_path / "dist",
-        LUPINE_CLIENT_DIR=str(client),
-        LUPINE_MACOS_RUNTIME_DIR=str(runtime),
+        SOURCE / "macos-runtime" / project,
+        LUPINE_CLIENT_DIR=str(runtime),
         LUPINE_WHEEL_TAG="py3-none-macosx_26_0_arm64",
     )
-    assert name.endswith("-py3-none-macosx_26_0_arm64.whl")
+    url = f"/macos-runtime-{name.split('-')[1]}/{name}"
+    named = "torch/pyproject.toml" if project == "cuda" else "../lupine/_backend/native/runtime.py"
+    assert url in (SOURCE / "macos-runtime" / named).read_text().replace('"\n    "', "")
+    # Both wheels install into one directory, so they may share no file.
     assert native == {
-        "libcuda.dylib": (client / "libcuda.dylib").read_bytes(),
-        "libnvidia-ml.dylib": (client / "libnvidia-ml.dylib").read_bytes(),
-        "libcudart.dylib": (runtime / "libcudart.dylib").read_bytes(),
-        "liblupine_aten.dylib": (runtime / "liblupine_aten.dylib").read_bytes(),
+        library: (runtime / library).read_bytes(),
+        f"licenses/lupine-macos-{project}/torch/LICENSE": b"terms",
     }
 
 

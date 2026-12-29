@@ -3,6 +3,7 @@
 from email.parser import BytesParser
 import hashlib
 import json
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -28,6 +29,17 @@ def write_manifest(output, report, packages):
             for package in packages
         )
     )
+
+
+def extract_licenses(wheels, output):
+    """Save the license files of the wheels under each distribution's name."""
+    for wheel in wheels:
+        with zipfile.ZipFile(wheel) as archive:
+            for name in archive.namelist():
+                info, _, path = name.partition(".dist-info/")
+                if re.search("licen[cs]e|notice|eula|copying", path, re.I):
+                    archive.getinfo(name).filename = path
+                    archive.extract(name, output / info.split("-")[0])
 
 
 def file_hash(path):

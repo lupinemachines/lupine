@@ -2,8 +2,9 @@
 
 Each platform wheel packages the native client in ``lupine/_libs``: the
 CUDA driver API and NVML shims, and on Linux the NCCL and nvSHMEM shims. The
-ARM64 macOS wheel also packages the converted CUDA runtime and operators. A
-development ``LUPINE_LIBDIR`` points at another client directory instead.
+macOS runtime wheels (python/macos-runtime) add the converted CUDA runtime and
+operators there. A development ``LUPINE_LIBDIR`` points at another client
+directory instead.
 
 ``load()`` preloads the driver and NVML shims, then the packaged CUDA runtime:
 
@@ -52,8 +53,8 @@ _REQUIRED = {
 
 _DRIVER = {"linux": "libcuda.so.1", "darwin": "libcuda.dylib", "win32": "nvcuda.dll"}
 
-# The ARM64 macOS wheel also packages these application libraries. Their
-# embedded Linux libc must stay local.
+# The macOS runtime wheels package these application libraries. Their embedded
+# Linux libc must stay local.
 _RUNTIMES = {"darwin": ("libcudart.dylib", "liblupine_aten.dylib")}
 
 # Shims loaded only when the client has them and no native library answers to
@@ -178,9 +179,7 @@ def load(*, missing_ok: bool = True) -> dict[str, str]:
                 continue
             path = runtime_directory / name
             if not path.is_file():
-                if missing_ok:
-                    continue
-                raise LupineError(f"Packaged LUPINE runtime missing: {path}")
+                continue
             ctypes.CDLL(str(path), mode=ctypes.RTLD_LOCAL)
             _loaded[name] = str(path)
     return dict(_loaded)
