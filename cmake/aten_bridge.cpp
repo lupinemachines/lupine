@@ -94,10 +94,11 @@ void *take(const c10::Storage &storage,
 
 // PyTorch's settings are for the whole process and not synchronized, so other
 // threads' operators only see a write when the user changes one.
-void use(const settings &wanted) {
+void use_settings(reader &in) {
   static std::mutex mutex;
-  static settings current;
   std::lock_guard<std::mutex> lock(mutex);
+  static settings current;
+  auto wanted = in.get<settings>(); // reads PyTorch's before in's
   static_assert(std::has_unique_object_representations_v<settings>);
   if (std::memcmp(&current, &wanted, sizeof(settings)) != 0) {
     wanted.apply();
@@ -106,7 +107,7 @@ void use(const settings &wanted) {
 }
 
 void call(reader in, writer &reply) {
-  use(in.get<settings>());
+  use_settings(in);
   std::vector<c10::Storage> storages(in.get<int64_t>());
   for (c10::Storage &storage : storages) {
     storage = borrow(in.get<storage_ref>());
