@@ -281,27 +281,30 @@ SSL_CTX *client_tls_context() {
     if (created != nullptr) {
       SSL_CTX_set_min_proto_version(created, TLS1_2_VERSION);
       SSL_CTX_set_default_verify_paths(created);
-#ifdef __APPLE__
-      // Static OpenSSL's default CA path points into Homebrew. Use the OS
-      // trust bundle unless the caller explicitly selected other CA paths.
+      // Setting either is how a caller trusts only the CAs it names.
       if (std::getenv("SSL_CERT_FILE") == nullptr &&
           std::getenv("SSL_CERT_DIR") == nullptr) {
+#ifdef __APPLE__
+        // Static OpenSSL's default CA path points into Homebrew.
         SSL_CTX_load_verify_locations(created, "/etc/ssl/cert.pem", nullptr);
-      }
 #endif
 #ifdef __linux__
-      // Where Red Hat's images keep their CAs, not all of which link it from
-      // OpenSSL's default path.
-      SSL_CTX_load_verify_locations(created, "/etc/pki/tls/certs/ca-bundle.crt",
-                                    nullptr);
+        // Where Red Hat's images keep their CAs, not all of which link it from
+        // OpenSSL's default path.
+        SSL_CTX_load_verify_locations(
+            created, "/etc/pki/tls/certs/ca-bundle.crt", nullptr);
 #endif
-      // An image may have no CAs at all.
-      for (const char *pem : kCaCertificates) {
-        BIO *bio = BIO_new_mem_buf(pem, -1);
-        X509 *certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
-        X509_STORE_add_cert(SSL_CTX_get_cert_store(created), certificate);
-        X509_free(certificate);
-        BIO_free(bio);
+        // An image may have no CAs at all.
+        for (const char *pem : kCaCertificates) {
+          BIO *bio = BIO_new_mem_buf(pem, -1);
+          X509 *certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+          X509_STORE_add_cert(SSL_CTX_get_cert_store(created), certificate);
+          X509_free(certificate);
+          BIO_free(bio);
+        }
+        // Missing files and duplicate CAs, which an application sharing this
+        // OpenSSL would take for errors of its own.
+        ERR_clear_error();
       }
       SSL_CTX_set_verify(created, SSL_VERIFY_PEER, nullptr);
     }
