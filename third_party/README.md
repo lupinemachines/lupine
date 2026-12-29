@@ -28,3 +28,10 @@ transport tests, including ASan/UBSan and GPU integration.
 [machso](https://github.com/kevmo314/machso) is pinned as a Git submodule at
 `third_party/machso`. It compiles pinned ARM64 Linux CUDA runtime libraries
 into native macOS dylibs during the native-client CI workflow.
+
+## CA certificates
+
+`ca-certificates/cacert.pem` is [curl's extract](https://curl.se/docs/caextract.html)
+of Mozilla's CA certificates (`cacert-2026-12-03.pem`), which the client carries
+so that TLS works in containers without any. To update, replace it with a newer
+one after checking its published SHA-256.
