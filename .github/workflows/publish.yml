@@ -66,7 +66,12 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           tag="macos-runtime-$(basename macos-dist/lupine_macos_torch-*.whl | cut -d- -f2)"
-          gh release view "$tag" ||
+          draft="$(gh release view "$tag" --json isDraft --jq .isDraft || echo none)"
+          # An interrupted upload leaves a draft, whose assets aren't public.
+          if [ "$draft" = true ]; then
+            gh release delete "$tag" --yes
+          fi
+          [ "$draft" = false ] ||
             gh release create "$tag" macos-dist/*.whl --latest=false --title "$tag" \
               --target '${{ needs.release-metadata.outputs.revision }}' \
               --notes 'Runtime for the `lupine` Python package on Apple silicon.'

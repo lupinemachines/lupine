@@ -9,6 +9,9 @@ version = "1.0.0"
 description = "NVIDIA's CUDA libraries for the LUPINE client on Apple silicon"
 requires-python = ">=3.10"
 license = { text = "NVIDIA proprietary, LGPL-2.1-or-later and others; see lupine/_libs/licenses" }
+# Earlier lupine wheels hold this wheel's dylib, so upgrading from one has to
+# remove its files before this installs.
+dependencies = ["lupine>2.3.8"]
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
