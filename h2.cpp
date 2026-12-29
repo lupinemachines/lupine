@@ -186,6 +186,10 @@ struct h2_transport {
   bool write_failed = false;
   int response_waiters = 0;
   bool transport_failed = false;
+  // What failed the transport first, for rpc_http2_failure_reason. A local
+  // shutdown records nothing.
+  const char *failure_reason = nullptr;
+  int failure_error = 0;
   bool read_stop = false;
   bool checkpoint_pending = false;
   std::atomic<bool> requests_paused{false};
@@ -228,7 +232,12 @@ h2_stream &h2_get_stream(h2_transport *transport, int32_t stream_id) {
   return transport->streams.try_emplace(stream_id).first->second;
 }
 
-void h2_fail_transport_locked(h2_transport *transport) {
+void h2_fail_transport_locked(h2_transport *transport,
+                              const char *reason = nullptr, int error = 0) {
+  if (!transport->transport_failed) {
+    transport->failure_reason = reason;
+    transport->failure_error = error;
+  }
   transport->transport_failed = true;
   if (transport->conn != nullptr) {
     rpc_cancel_async_waits(transport->conn);
@@ -353,6 +362,17 @@ void h2_own_tls_socket(h2_transport *transport, bool owned) {
 #else
 void h2_own_tls_socket(h2_transport *, bool) {}
 #endif
+
+// The errno of a failed plain-socket send or receive, for a failure report.
+// TLS and Winsock failures don't leave a meaningful errno, so they report 0.
+int h2_socket_error(const h2_transport *transport) {
+#ifdef _WIN32
+  (void)transport;
+  return 0;
+#else
+  return transport->tls == nullptr ? errno : 0;
+#endif
+}
 
 int h2_write_socket(h2_transport *transport, const unsigned char *data,
                     size_t size) {
@@ -770,7 +790,7 @@ int h2_on_frame_recv_callback(nghttp2_session *, const nghttp2_frame *frame,
         h2_retryable_handshake_rejection(transport, stream);
     if (frame->hd.stream_id == transport->dispatch_stream_id &&
         !retryable_rejection) {
-      h2_fail_transport_locked(transport);
+      h2_fail_transport_locked(transport, "the peer ended the session");
     }
   }
   return 0;
@@ -811,7 +831,7 @@ int h2_on_stream_close_callback(nghttp2_session *, int32_t stream_id, uint32_t,
   bool retryable_rejection =
       h2_retryable_handshake_rejection(transport, stream);
   if (stream_id == transport->dispatch_stream_id && !retryable_rejection) {
-    h2_fail_transport_locked(transport);
+    h2_fail_transport_locked(transport, "the peer ended the session");
   }
   pthread_cond_broadcast(&transport->session_progress);
   return 0;
@@ -1217,6 +1237,7 @@ int h2_writer_flush_locked(h2_transport *transport) {
 int h2_send_outbound_locked(h2_transport *transport) {
   transport->write_busy = true;
   int result = h2_writer_flush_locked(transport);
+  int write_error = 0;
   if (result == 0 && !transport->outbound.empty()) {
     std::vector<unsigned char> &chunk = transport->sending;
     chunk.clear();
@@ -1235,13 +1256,14 @@ int h2_send_outbound_locked(h2_transport *transport) {
     pthread_cond_broadcast(&transport->outbound_progress);
     pthread_mutex_unlock(&transport->session_mutex);
     result = h2_write_socket(transport, chunk.data(), chunk.size());
+    write_error = result < 0 ? h2_socket_error(transport) : 0;
     pthread_mutex_lock(&transport->session_mutex);
     pthread_cond_broadcast(&transport->session_progress);
   }
   transport->write_busy = false;
   if (result < 0) {
     transport->write_failed = true;
-    h2_fail_transport_locked(transport);
+    h2_fail_transport_locked(transport, "send failed", write_error);
   } else if (!transport->outbound.empty() ||
              !transport->flush_pending.empty()) {
     h2_note_output_ready_locked(transport);
@@ -1415,6 +1437,17 @@ void *h2_read_main(void *arg) {
   unsigned char buffer[64 * 1024];
   for (;;) {
     ssize_t received = h2_read_socket(transport, buffer, sizeof(buffer));
+    if (received <= 0) {
+      int error = received < 0 ? h2_socket_error(transport) : 0;
+      pthread_mutex_lock(&transport->session_mutex);
+      if (!transport->read_stop) {
+        h2_fail_transport_locked(
+            transport, received == 0 ? "closed by the peer" : "receive failed",
+            error);
+      }
+      pthread_mutex_unlock(&transport->session_mutex);
+      return nullptr;
+    }
     pthread_mutex_lock(&transport->session_mutex);
     if (transport->read_stop) {
       pthread_mutex_unlock(&transport->session_mutex);
@@ -1431,14 +1464,19 @@ void *h2_read_main(void *arg) {
       }
       offset += static_cast<size_t>(consumed);
     }
-    if (received <= 0 || h2_flush_session_locked(transport) < 0) {
-      h2_fail_transport_locked(transport);
+    if (received <= 0) {
+      h2_fail_transport_locked(transport, "HTTP/2 protocol error");
+      pthread_mutex_unlock(&transport->session_mutex);
+      return nullptr;
+    }
+    if (h2_flush_session_locked(transport) < 0) {
+      h2_fail_transport_locked(transport, "send failed");
       pthread_mutex_unlock(&transport->session_mutex);
       return nullptr;
     }
     if (!transport->freeze_checkpoint.empty()) {
       if (h2_flush_pending_locked(transport) < 0) {
-        h2_fail_transport_locked(transport);
+        h2_fail_transport_locked(transport, "send failed");
         pthread_mutex_unlock(&transport->session_mutex);
         return nullptr;
       }
@@ -2162,6 +2200,24 @@ std::string rpc_http2_peer_bulk_tunnel(conn_t *conn) {
   auto token = transport->bulk_tunnel;
   pthread_mutex_unlock(&transport->session_mutex);
   return token;
+}
+
+std::string rpc_http2_failure_reason(conn_t *conn) {
+  if (conn == nullptr || conn->http2 == nullptr) {
+    return {};
+  }
+  auto *transport = static_cast<h2_transport *>(conn->http2);
+  pthread_mutex_lock(&transport->session_mutex);
+  std::string reason;
+  if (transport->transport_failed && transport->failure_reason != nullptr) {
+    reason = transport->failure_reason;
+    if (transport->failure_error != 0) {
+      reason += ": ";
+      reason += strerror(transport->failure_error);
+    }
+  }
+  pthread_mutex_unlock(&transport->session_mutex);
+  return reason;
 }
 
 bool rpc_http2_peer_bulk_raw(conn_t *conn) {
