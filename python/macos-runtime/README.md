@@ -10,7 +10,7 @@ They have their own version, so that upgrading `lupine` doesn't download them
 again. A `lupine` release also publishes them, as `macos-runtime-<version>`, if
 that version is new. When a dylib changes, bump the version in both
 `pyproject.toml` files, the URL in `torch/pyproject.toml`, and
-`MACOS_RUNTIME_URL` in `lupine/_backend/native/runtime.py`.
+`MACOS_RUNTIME_URL` in `lupine/_backend/operators.py`.
 
 Lupine's license doesn't cover the dylibs.
 [machso](https://github.com/kevmo314/machso) converts them from NVIDIA's and

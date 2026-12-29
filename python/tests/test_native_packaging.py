@@ -69,7 +69,7 @@ def test_macos_runtime_wheel_packages_its_dylib_and_licenses(tmp_path, project, 
         LUPINE_WHEEL_TAG="py3-none-macosx_26_0_arm64",
     )
     url = f"/macos-runtime-{name.split('-')[1]}/{name}"
-    named = "torch/pyproject.toml" if project == "cuda" else "../lupine/_backend/native/runtime.py"
+    named = "torch/pyproject.toml" if project == "cuda" else "../lupine/_backend/operators.py"
     assert url in (SOURCE / "macos-runtime" / named).read_text().replace('"\n    "', "")
     # Both wheels install into one directory, so they may share no file.
     assert native == {

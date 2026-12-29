@@ -21,7 +21,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def run_probe():
-    from lupine._backend.native.runtime import Runtime, I, P, F, S
+    from cuda_runtime import Runtime, I, P, F, S
 
     runtime = Runtime()
 
@@ -46,9 +46,7 @@ def run_probe():
         if status:
             raise RuntimeError(f"{operation}: cuDNN {status}: {error(status).decode()}")
 
-    with runtime.active(), ExitStack() as cleanup:
-        if runtime.blas is not None:
-            cleanup.callback(runtime.blas_destroy, runtime.blas)
+    with ExitStack() as cleanup:
         handle = P()
         check(create(ct.byref(handle)), "create")
         cleanup.callback(destroy, handle)

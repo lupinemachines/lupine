@@ -16,7 +16,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def run_probe():
-    from lupine._backend.native.runtime import Runtime, F, I, P, Q, S
+    from cuda_runtime import Runtime, F, I, P, Q, S
 
     r = Runtime()
     def bind(name, *args):
@@ -37,10 +37,7 @@ def run_probe():
     )
     spmv = bind("cusparseSpMV", P, I, P, P, P, P, P, I, I, P)
 
-    with r.active(), ExitStack() as resources:
-        if r.blas is not None:
-            resources.callback(r.blas_destroy, r.blas)
-
+    with ExitStack() as resources:
         def allocate(size):
             pointer = P(r.malloc(max(1, size)))
             resources.callback(r.free, pointer)

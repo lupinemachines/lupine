@@ -1,8 +1,7 @@
 // lupine._backend._C: the device registration behind a handful of plain
 // CPython calls. Built against the limited API so one artifact per torch
-// release serves every Python; tensors never cross this boundary (Python
-// reads handles back from storages and registers its kernels through
-// torch.library), so nothing from libtorch_python is needed.
+// release serves every Python; tensors never cross this boundary, so nothing
+// from libtorch_python is needed.
 #ifndef Py_LIMITED_API
 #define Py_LIMITED_API 0x03090000
 #endif
@@ -16,48 +15,6 @@
 
 namespace {
 
-PyObject *g_release = nullptr;
-PyObject *g_sync = nullptr;
-
-// Called from libtorch with or without the GIL (a storage dropped by an
-// autograd thread), possibly while a Python exception is propagating (the
-// tensors of a failed call are dropped as it unwinds), and never during
-// interpreter teardown: Python clears the callbacks at exit before that.
-void release_to_python(uint64_t handle) {
-  PyGILState_STATE state = PyGILState_Ensure();
-  if (g_release != nullptr) {
-    PyObject *type = nullptr;
-    PyObject *value = nullptr;
-    PyObject *traceback = nullptr;
-    PyErr_Fetch(&type, &value, &traceback);
-    PyObject *result = PyObject_CallFunction(
-        g_release, "K", static_cast<unsigned long long>(handle));
-    if (result == nullptr) {
-      PyErr_WriteUnraisable(g_release);
-    }
-    Py_XDECREF(result);
-    PyErr_Restore(type, value, traceback);
-  }
-  PyGILState_Release(state);
-}
-
-void sync_to_python() {
-  PyGILState_STATE state = PyGILState_Ensure();
-  if (g_sync != nullptr) {
-    PyObject *type = nullptr;
-    PyObject *value = nullptr;
-    PyObject *traceback = nullptr;
-    PyErr_Fetch(&type, &value, &traceback);
-    PyObject *result = PyObject_CallFunction(g_sync, nullptr);
-    if (result == nullptr) {
-      PyErr_WriteUnraisable(g_sync);
-    }
-    Py_XDECREF(result);
-    PyErr_Restore(type, value, traceback);
-  }
-  PyGILState_Release(state);
-}
-
 PyObject *raise(const std::exception &e) {
   if (const auto *error = dynamic_cast<const c10::Error *>(&e)) {
     PyErr_SetString(PyExc_RuntimeError, error->what_without_backtrace());
@@ -69,26 +26,18 @@ PyObject *raise(const std::exception &e) {
 
 PyObject *py_register(PyObject *, PyObject *args) {
   int device_count = 0;
-  PyObject *release = nullptr;
-  PyObject *sync = nullptr;
-  if (!PyArg_ParseTuple(args, "iOO", &device_count, &release, &sync)) {
+  unsigned long long addresses[lupine_torch::kEntryPoints];
+  if (!PyArg_ParseTuple(args, "i(KKKKKKK)", &device_count, &addresses[0],
+                        &addresses[1], &addresses[2], &addresses[3],
+                        &addresses[4], &addresses[5], &addresses[6])) {
     return nullptr;
   }
-  if (!PyCallable_Check(release) || !PyCallable_Check(sync)) {
-    PyErr_SetString(PyExc_TypeError, "register expects two callables");
-    return nullptr;
+  const void *entry_points[lupine_torch::kEntryPoints];
+  for (int i = 0; i < lupine_torch::kEntryPoints; ++i) {
+    entry_points[i] = reinterpret_cast<const void *>(addresses[i]);
   }
-  Py_INCREF(release);
-  Py_INCREF(sync);
-  PyObject *previous_release = g_release;
-  PyObject *previous_sync = g_sync;
-  g_release = release;
-  g_sync = sync;
-  Py_XDECREF(previous_release);
-  Py_XDECREF(previous_sync);
   try {
-    lupine_torch::register_backend(device_count, &release_to_python,
-                                   &sync_to_python);
+    lupine_torch::register_backend(device_count, entry_points);
   } catch (const std::exception &e) {
     return raise(e);
   }
@@ -96,9 +45,7 @@ PyObject *py_register(PyObject *, PyObject *args) {
 }
 
 PyObject *py_unregister(PyObject *, PyObject *) {
-  lupine_torch::clear_callbacks();
-  Py_CLEAR(g_release);
-  Py_CLEAR(g_sync);
+  lupine_torch::unregister();
   Py_RETURN_NONE;
 }
 
@@ -137,8 +84,8 @@ PyObject *py_exchange_device(PyObject *, PyObject *args) {
 
 PyMethodDef methods[] = {
     {"register", py_register, METH_VARARGS,
-     "register(device_count, release, sync): give torch the device"},
-    {"unregister", py_unregister, METH_NOARGS, "drop the Python callbacks"},
+     "register(device_count, entry_points): give torch the device"},
+    {"unregister", py_unregister, METH_NOARGS, "stop using the entry points"},
     {"device_count", py_device_count, METH_NOARGS, nullptr},
     {"current_device", py_current_device, METH_NOARGS, nullptr},
     {"set_device", py_set_device, METH_VARARGS, nullptr},
