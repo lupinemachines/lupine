@@ -51,7 +51,7 @@ PyTorch on Apple silicon needs macOS 26 or newer, the Xcode Command Line Tools,
 and this one install, a 2.9 GB download:
 
 ```bash
-pip install https://github.com/lupinemachines/lupine/releases/download/macos-runtime-1.0.0/lupine_macos_torch-1.0.0-py3-none-macosx_26_0_arm64.whl
+pip install https://github.com/lupinemachines/lupine/releases/download/macos-runtime-1.1.0/lupine_macos_torch-1.1.0-py3-none-macosx_26_0_arm64.whl
 ```
 
 It installs `lupine`, the PyTorch version it supports, and two
@@ -89,16 +89,13 @@ resolves their wheel dependencies, records exact versions and wheel hashes in
 `packages.lock`, and extracts every ELF library as an additional root. Use
 `--requirements packages.lock` to replay those inputs with hash verification. It discovers
 their dependency closure from ELF metadata, and builds one shared libc/TLS
-image. Late-loaded helper SONAMEs resolve to this image automatically. This
-runtime does not supply PyTorch's compiled CUDA operators. Native macOS PyTorch can
-use the custom Lupine backend below.
+image. Late-loaded helper SONAMEs resolve to this image automatically.
 
 The GPU integration checks in `tests/test_macos_runtime.py` cover discovery,
 allocation, copies, memset, and coexistence with native CPU PyTorch. Run them
 on ARM64 macOS with `LUPINE_SERVER` configured and
 `LUPINE_TEST_MACOS_RUNTIME=1`; `LUPINE_RUNTIME_LIBDIR` selects locally built application dylibs during
-development. `LUPINE_LIBDIR` is a separate development override for drivers. These checks do not validate PyTorch CUDA operators or kernel
-launches.
+development. `LUPINE_LIBDIR` is a separate development override for drivers.
 
 Additional CUDA packages can be prepared with the same pipeline. For example,
 `--package nvidia-cufft==12.3.0.29 --package nvidia-curand==10.4.3.29
@@ -115,64 +112,49 @@ to control the resolved dependency versions. With this bundle,
 `tests/test_macos_cuda_linalg.py`, which checks Cholesky factorization,
 sparse matrix-vector multiplication, and clean process teardown.
 
-## Native Lupine PyTorch backend (experimental)
+## PyTorch on Apple silicon
 
-`lupine.connect()` on ARM64 macOS starts the native PyTorch backend and
-runs supported operators through the dylibs, without a torch worker or container. Use
-`session.device()` or `device="lupine"`. This backend uses PyTorch's
-PrivateUse1 registration, leaving its built-in CUDA and MPS device names
-intact. Call `lupine.connect()` before importing torch.
+On ARM64 macOS `lupine.connect()` gives PyTorch a `lupine` device, whose
+operators are the ones in PyTorch's own CUDA build. Call it before importing
+torch, and use `session.device()` or `device="lupine"` where you would use
+`"cuda"`:
 
 ```python
 import lupine
 
 with lupine.connect(host="gpu-host:14833") as session:
     import torch
-    a = torch.arange(12, device=session.device(), dtype=torch.float32).reshape(3, 4)
-    a.requires_grad_()
-    b = torch.ones((4, 2), device=session.device())
-    loss = ((a @ b) * 2).sum()
+    device = session.device()
+    model = torch.nn.Linear(4, 2).to(device)
+    optimizer = torch.optim.AdamW(model.parameters())
+    with torch.autocast("lupine", dtype=torch.bfloat16):
+        loss = model(torch.rand(8, 4, device=device)).square().mean()
     loss.backward()
-    print(a.grad.cpu())
-    print(torch.lupine.get_device_name())
+    optimizer.step()
+    print(loss.item(), torch.lupine.get_device_name())
 ```
 
-The backend reuses the device guards, hooks, allocator handles, and metadata
-kernels introduced in commit `f64a5b8bd`. Each handle now owns a real CUDA
-allocation. Converted CUDART handles memory and transfers; cuBLAS and cuDNN
-handle matrix multiplication, convolution, and ordinary softmax. Other GPU
-operations use PyTorch's packaged CUDA operators through a host-only C API.
-`liblupine_aten.dylib` is converted from a hash-verified
-ARM64 Linux PyTorch CUDA wheel. The backend ships no CUDA kernel source or PTX.
-The host extension is compiled against the installed native torch; it requires a C++ compiler
-(Xcode Command Line Tools) and `ninja`.
+`liblupine_aten.dylib` is converted from a hash-verified ARM64 Linux PyTorch
+wheel, plus `cmake/aten_bridge.cpp`, which runs any operator by name.
+`lupine/_backend/csrc` registers each operator that library has a CUDA kernel
+for with the installed PyTorch, which does autograd, autocast and views itself.
+It is compiled on first use, which needs a C++ compiler (Xcode Command Line
+Tools) and `ninja`.
 
-The initial scope is one GPU, at most eight dimensions, float32 arithmetic,
-int64 transfers/fill/arange, broadcasting, views, in-place arithmetic, matrix
-multiplication, sum/mean, and backward passes composed from those operators.
-It also supports seeded GPU uniform/normal RNG, common unary functions,
-ReLU/sigmoid/tanh and their gradients, softmax/log-softmax and their gradients,
-batched matrix multiplication, concatenation, layer normalization with
-gradients, grouped 2D convolution and its gradients, math attention with
-float masks (including fully masked rows) and no dropout, and linear layer training.
-Unsupported operators raise `NotImplementedError`. Mixed precision,
-transposed/1D/3D convolution, fused attention, CUDA graphs, and `torch.compile`
-are not supported.
-Operations enqueue on the default CUDA stream, using ATen's caching allocator
-for tensor storage and temporary operator buffers. CPU transfers, explicit
-synchronization, and backend shutdown wait for queued work. Matrix multiplication
-requires converted cuBLAS.
-2D convolution and its input, weight, and bias gradients use converted cuDNN,
-including grouped and dilated convolutions. Softmax/log-softmax and their
-gradients also use cuDNN. Copies, integer fill/arange, elementwise math,
-reductions, RNG, activation gradients, and fully masked softmax use packaged
-PyTorch CUDA operators. The build prepares this library separately and links it
-against the converted SDK so NVIDIA library blobs are shared.
+What differs from `"cuda"`:
 
-Run `tests/test_native_torch.py` separately on the Mac with
-`LUPINE_TEST_NATIVE_TORCH=1`, the server configured, and the macOS runtime installed. It checks GPU arithmetic, strided views, exact int64
-copies, reductions, matrix multiplication and its gradients against CPU
-PyTorch results, and explicit rejection of unsupported operators.
+- One GPU, on its default stream; `torch.lupine` has `torch.cuda`'s seeding,
+  memory and device queries, but no events or additional streams.
+- `torch.compile` needs `backend="aot_eager"`: its default compiler generates
+  code for CUDA only.
+- `pin_memory` does nothing.
+- Sparse, quantized and non-jagged nested tensors, and `torch.distributed`, are
+  not supported.
+
+`tests/test_native_torch.py` compares operators, training, mixed precision and
+random numbers with PyTorch's CPU results. Run it on its own with
+`LUPINE_TEST_NATIVE_TORCH=1`, the server configured, and the macOS runtime
+installed.
 
 ## Windows on ARM
 

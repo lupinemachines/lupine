@@ -22,7 +22,7 @@ pytestmark = pytest.mark.skipif(
 
 
 def run_probe():
-    from lupine._backend.native.runtime import Runtime, P, I, S
+    from cuda_runtime import Runtime, P, I, S
 
     r = Runtime()
     version = I()
@@ -37,78 +37,75 @@ def run_probe():
     generate = r.bind(r.runtime, "curandGenerateUniform", P, P, S)
     destroy_rng = r.bind(r.runtime, "curandDestroyGenerator", P)
 
-    with r.active():
-        r.check(get_version(ct.byref(version)), "cufftGetVersion")
-        print("cuFFT version:", version.value, flush=True)
-        for n in (8, 13, 257, 16384):
-            plan = I()
-            status = plan_1d(ct.byref(plan), n, 0x29, 1)
-            print("cufftPlan1d size/status:", n, status, flush=True)
-            r.check(status, "cufftPlan1d")
-            values = (
-                [float(i % 7) - 3 for i in range(n)]
-                if n < 1024
-                else [1.0] + [0.0] * (n - 1)
-            )
-            source = (ct.c_float * (2 * n))(
-                *[value for x in values for value in (x, 0.0)]
-            )
-            result = (ct.c_float * (2 * n))()
-            data = P(r.malloc(ct.sizeof(source)))
-            try:
-                r.check(r.copy(data, source, ct.sizeof(source), 1), "FFT upload")
-                r.check(execute(plan, data, data, -1), "cufftExecC2C")
-                r.check(r.sync(), "FFT synchronize")
-                r.check(r.copy(result, data, ct.sizeof(result), 2), "FFT download")
-                expected = (
-                    [
-                        sum(
-                            x * cmath.exp(-2j * math.pi * i * k / n)
-                            for i, x in enumerate(values)
-                        )
-                        for k in range(n)
-                    ]
-                    if n < 1024
-                    else [1 + 0j] * n
-                )
-                actual = [complex(result[2 * k], result[2 * k + 1]) for k in range(n)]
-                error = max(abs(a - b) for a, b in zip(actual, expected))
-                assert error < 2e-3, (n, error)
-                r.check(execute(plan, data, data, 1), "inverse cufftExecC2C")
-                r.check(r.sync(), "inverse FFT synchronize")
-                r.check(
-                    r.copy(result, data, ct.sizeof(result), 2), "inverse FFT download"
-                )
-                error = max(
-                    abs(complex(result[2 * i], result[2 * i + 1]) - n * x)
-                    for i, x in enumerate(values)
-                )
-                assert error < max(2e-3, n * 2e-5), (n, error)
-                print("Converted cuFFT GPU forward/inverse size:", n, flush=True)
-            finally:
-                r.free(data)
-                destroy_plan(plan)
-        generator = P()
-        r.check(create_rng(ct.byref(generator), 100), "curandCreateGenerator")
-        data = P(r.malloc(1024 * 4))
-        result = (ct.c_float * 1024)()
+    r.check(get_version(ct.byref(version)), "cufftGetVersion")
+    print("cuFFT version:", version.value, flush=True)
+    for n in (8, 13, 257, 16384):
+        plan = I()
+        status = plan_1d(ct.byref(plan), n, 0x29, 1)
+        print("cufftPlan1d size/status:", n, status, flush=True)
+        r.check(status, "cufftPlan1d")
+        values = (
+            [float(i % 7) - 3 for i in range(n)]
+            if n < 1024
+            else [1.0] + [0.0] * (n - 1)
+        )
+        source = (ct.c_float * (2 * n))(
+            *[value for x in values for value in (x, 0.0)]
+        )
+        result = (ct.c_float * (2 * n))()
+        data = P(r.malloc(ct.sizeof(source)))
         try:
-            r.check(seed_rng(generator, 42), "curandSetSeed")
-            r.check(generate(generator, data, 1024), "curandGenerateUniform")
-            r.check(r.sync(), "RNG synchronize")
-            r.check(r.copy(result, data, ct.sizeof(result), 2), "RNG download")
-            assert all(0 < x <= 1 for x in result)
-            assert abs(sum(result) / len(result) - 0.5) < 0.05
-            print(
-                "Converted cuRAND GPU uniform mean:",
-                sum(result) / len(result),
-                flush=True,
+            r.check(r.copy(data, source, ct.sizeof(source), 1), "FFT upload")
+            r.check(execute(plan, data, data, -1), "cufftExecC2C")
+            r.check(r.sync(), "FFT synchronize")
+            r.check(r.copy(result, data, ct.sizeof(result), 2), "FFT download")
+            expected = (
+                [
+                    sum(
+                        x * cmath.exp(-2j * math.pi * i * k / n)
+                        for i, x in enumerate(values)
+                    )
+                    for k in range(n)
+                ]
+                if n < 1024
+                else [1 + 0j] * n
             )
+            actual = [complex(result[2 * k], result[2 * k + 1]) for k in range(n)]
+            error = max(abs(a - b) for a, b in zip(actual, expected))
+            assert error < 2e-3, (n, error)
+            r.check(execute(plan, data, data, 1), "inverse cufftExecC2C")
+            r.check(r.sync(), "inverse FFT synchronize")
+            r.check(
+                r.copy(result, data, ct.sizeof(result), 2), "inverse FFT download"
+            )
+            error = max(
+                abs(complex(result[2 * i], result[2 * i + 1]) - n * x)
+                for i, x in enumerate(values)
+            )
+            assert error < max(2e-3, n * 2e-5), (n, error)
+            print("Converted cuFFT GPU forward/inverse size:", n, flush=True)
         finally:
             r.free(data)
-            destroy_rng(generator)
-            if r.blas is not None:
-                r.blas_destroy(r.blas)
+            destroy_plan(plan)
+    generator = P()
+    r.check(create_rng(ct.byref(generator), 100), "curandCreateGenerator")
+    data = P(r.malloc(1024 * 4))
+    result = (ct.c_float * 1024)()
+    try:
+        r.check(seed_rng(generator, 42), "curandSetSeed")
+        r.check(generate(generator, data, 1024), "curandGenerateUniform")
+        r.check(r.sync(), "RNG synchronize")
+        r.check(r.copy(result, data, ct.sizeof(result), 2), "RNG download")
+        assert all(0 < x <= 1 for x in result)
+        assert abs(sum(result) / len(result) - 0.5) < 0.05
+        print(
+            "Converted cuRAND GPU uniform mean:",
+            sum(result) / len(result),
+            flush=True,
+        )
+    finally:
+        r.free(data)
+        destroy_rng(generator)
 
 
 def test_fft_rng_and_process_teardown():

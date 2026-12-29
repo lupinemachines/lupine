@@ -322,11 +322,6 @@ def _install_fake_torch(monkeypatch):
 
     fake_torch = ModuleType("torch")
     fake_torch.device = FakeDevice
-    fake_torch.cuda = SimpleNamespace(
-        get_device_name=None,
-        get_device_capability=None,
-        get_device_properties=None,
-    )
     fake_torch._C = SimpleNamespace(_get_privateuse1_backend_name=lambda: "lupine")
     monkeypatch.setitem(sys.modules, "torch", fake_torch)
     monkeypatch.delitem(sys.modules, "lupine._backend.device", raising=False)
@@ -336,92 +331,6 @@ def _install_fake_torch(monkeypatch):
     return device_mod
 
 
-def test_native_backend_caches_device_properties(monkeypatch):
-    import ctypes as ct
-    from contextlib import contextmanager
-
-    import lupine._backend as backend_pkg
-    from lupine._backend.native import Backend
-
-    device_mod = _install_fake_torch(monkeypatch)
-    calls = {"attribute": 0, "mem_info": 0, "bind": 0, "get_name": 0}
-
-    class FakeRuntime:
-        closed = False
-        driver = object()
-        _cudnn = None
-        _blas = None
-        _operators = None
-
-        @contextmanager
-        def active(self):
-            if self.closed:
-                raise RuntimeError("Lupine native runtime is closed")
-            yield
-
-        @staticmethod
-        def check(status, name):
-            if status:
-                raise RuntimeError(f"{name}: {status}")
-
-        def attribute(self, out_ptr, attr, dev):
-            calls["attribute"] += 1
-            assert dev == 0
-            ct.cast(out_ptr, ct.POINTER(ct.c_int))[0] = {75: 8, 76: 9, 16: 58}[attr]
-            return 0
-
-        def mem_info(self, free_ptr, total_ptr):
-            calls["mem_info"] += 1
-            ct.cast(free_ptr, ct.POINTER(ct.c_size_t))[0] = 20 * 1024**3
-            ct.cast(total_ptr, ct.POINTER(ct.c_size_t))[0] = 24 * 1024**3
-            return 0
-
-        def bind(self, library, symbol, *types):
-            calls["bind"] += 1
-            assert library is self.driver and symbol == "cuDeviceGetName"
-
-            def cu_device_get_name(buf, length, dev):
-                calls["get_name"] += 1
-                assert dev == 0 and length >= 10
-                buf.value = b"NVIDIA L4"
-                return 0
-
-            return cu_device_get_name
-
-        def sync(self):
-            return 0
-
-    backend = Backend.__new__(Backend)
-    backend.runtime = FakeRuntime()
-    backend.allocations = {}
-    monkeypatch.setitem(backend_pkg._started, "backend", backend)
-
-    assert backend.cuda_call("get_device_capability") == (8, 9)
-    assert calls == {"attribute": 3, "mem_info": 1, "bind": 1, "get_name": 1}
-
-    # Repeated queries (both direct and through device.__getattr__) hit the cache.
-    for _ in range(5):
-        assert backend.cuda_call("get_device_capability") == (8, 9)
-        assert backend.cuda_call("get_device_capability", 0) == (8, 9)
-        assert backend.cuda_call("get_device_name") == "NVIDIA L4"
-        props = backend.cuda_call("get_device_properties")
-        assert (props.name, props.major, props.minor) == ("NVIDIA L4", 8, 9)
-        assert props.multi_processor_count == 58
-        assert props.total_memory == 24 * 1024**3
-        assert device_mod.get_device_capability() == (8, 9)
-        assert device_mod.get_device_name() == "NVIDIA L4"
-    assert calls == {"attribute": 3, "mem_info": 1, "bind": 1, "get_name": 1}
-
-    with pytest.raises(ValueError, match="device 0"):
-        backend.cuda_call("get_device_capability", 1)
-
-    backend.close()
-    assert backend._device_properties is None
-    with pytest.raises(RuntimeError, match="closed"):
-        backend.cuda_call("get_device_capability")
-    monkeypatch.delitem(sys.modules, "lupine._backend.device", raising=False)
-
-
 def test_stream_query_synchronizes(monkeypatch):
     from types import SimpleNamespace
 
@@ -429,11 +338,8 @@ def test_stream_query_synchronizes(monkeypatch):
 
     device_mod = _install_fake_torch(monkeypatch)
     syncs = []
-    fake_backend = SimpleNamespace(
-        runtime=SimpleNamespace(closed=False),
-        synchronize=lambda: syncs.append(1),
-    )
-    monkeypatch.setitem(backend_pkg._started, "backend", fake_backend)
+    operators = SimpleNamespace(synchronize=lambda: syncs.append(1))
+    monkeypatch.setitem(backend_pkg._started, "operators", operators)
 
     stream = device_mod.Stream()
     assert syncs == []

@@ -16,16 +16,19 @@ pytestmark = pytest.mark.skipif(
 
 
 def run_probe():
-    from lupine._backend.native.runtime import Runtime, P, I, F
+    from cuda_runtime import Runtime, P, I, F
 
     runtime = Runtime()
     gemm = runtime.bind(runtime.runtime, "cublasGemmEx",
                         P, I, I, I, I, I, P, P, I, I, P, I, I, P, P, I, I, I, I)
+    create = runtime.bind(runtime.runtime, "cublasCreate_v2", ct.POINTER(P))
+    destroy = runtime.bind(runtime.runtime, "cublasDestroy_v2", P)
     entry = runtime.bind(runtime.runtime, "cudaGetDriverEntryPointByVersion", ct.c_char_p,
                          ct.POINTER(P), ct.c_uint, ct.c_ulonglong, ct.POINTER(I))
-    with runtime.active(), ExitStack() as resources:
-        assert runtime.blas is not None
-        resources.callback(runtime.blas_destroy, runtime.blas)
+    with ExitStack() as resources:
+        blas = P()
+        runtime.check(create(ct.byref(blas)), "cublasCreate_v2")
+        resources.callback(destroy, blas)
 
         def upload(host):
             pointer = P(runtime.malloc(ct.sizeof(host)))
@@ -39,7 +42,7 @@ def run_probe():
         result = (F * 4)()
         c = upload(result)
         alpha, beta = F(1), F(0)
-        runtime.check(gemm(runtime.blas, 0, 0, 2, 2, 3, ct.byref(alpha), a, 2, 2,
+        runtime.check(gemm(blas, 0, 0, 2, 2, 3, ct.byref(alpha), a, 2, 2,
                            b, 2, 3, ct.byref(beta), c, 0, 2, 68, -1), "cublasGemmEx")
         runtime.check(runtime.sync(), "GEMM synchronize")
         runtime.check(runtime.copy(result, c, ct.sizeof(result), 2), "GEMM download")

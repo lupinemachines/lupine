@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "lupine-macos-cuda"
 # See ../README.md before changing this.
-version = "1.0.0"
+version = "1.1.0"
 description = "NVIDIA's CUDA libraries for the LUPINE client on Apple silicon"
 requires-python = ">=3.10"
 license = { text = "NVIDIA proprietary, LGPL-2.1-or-later and others; see lupine/_libs/licenses" }

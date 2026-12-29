@@ -1,9 +1,9 @@
 """Where the ``_C`` extension is and how it gets built.
 
-The extension is the device registration only, a few hundred lines against
-libtorch (``csrc``); operator bindings are Python and kernels are GPU PTX. It still has to
-be compiled per torch release (major.minor) on each platform because libtorch
-has no stable ABI for what it does: torch's stable ABI (``torch/csrc/stable``,
+The extension registers the device with libtorch (``csrc``); the operators are
+in the packaged library it calls. It has to be compiled per torch release
+(major.minor) on each platform because libtorch has no stable ABI for what it
+does: torch's stable ABI (``torch/csrc/stable``,
 the ``aoti_torch_*`` shim) cannot register an allocator, a device guard,
 device hooks or a generator. It is built with the CPython limited API, so the
 artifact is one per torch release and platform, not per Python.

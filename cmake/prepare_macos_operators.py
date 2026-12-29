@@ -16,6 +16,21 @@ from aot.graph import exported
 TORCH_VERSION = "2.14.1+cu130"
 TORCH_URL = "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-cp312-manylinux_2_28_aarch64.whl"
 TORCH_SHA256 = "6afc5e5944fb0bd927e08d32a11f71d19154001f1c81fa00a6ed81a217451795"
+SIGNATURES = {
+    "lupine_aten_error": ("ptr", []),
+    "lupine_aten_torch_version": ("ptr", []),
+    "lupine_aten_call": ("i32", ["ptr", "i64", "ptr", "ptr"]),
+    "lupine_aten_has_kernel": ("i32", ["ptr", "ptr"]),
+    "lupine_aten_alloc": ("i32", ["i64", "ptr"]),
+    "lupine_aten_free": ("i32", ["ptr"]),
+    "lupine_aten_synchronize": ("i32", []),
+    "lupine_aten_generator": ("i32", ["i64", "i32", "ptr"]),
+    "lupine_aten_device": ("i32", ["ptr", "i64", "ptr"]),
+    "lupine_aten_free_memory": ("i32", ["ptr"]),
+    "lupine_aten_memory": ("i32", ["ptr"]),
+    "lupine_aten_empty_cache": ("i32", []),
+    "lupine_aten_reset_peak_memory": ("i32", []),
+}
 PACKAGES = (
     "nvidia-cusparselt-cu13==0.8.1",
     "nvidia-nccl-cu13==2.30.7",
@@ -62,8 +77,10 @@ def sdk_providers(report, signatures, directory):
             "soname": node["name"],
             "native_install_name": "@rpath/libcudart.dylib",
             "exports": names,
+            # A library that defines no versions satisfies any, and NVIDIA's are
+            # named for the library.
             "symbol_versions": {
-                s["name"]: s["version"] for s in symbols if s["version"]
+                s["name"]: s["version"] or node["name"] for s in symbols
             },
             # Adapted SDK entries are Darwin calls; unadapted entries retain
             # the original Linux ABI and can be called directly by Linux ATen.
@@ -102,6 +119,8 @@ def prepare_operators(
         str(torch / "include"),
         "-I",
         str(torch / "include/torch/csrc/api/include"),
+        "-I",
+        str(Path(__file__).parents[1] / "python/lupine/_backend/csrc"),
     ]
     for include in includes:
         command += ["-I", str(include)]
@@ -110,8 +129,10 @@ def prepare_operators(
         "-L",
         str(torch / "lib"),
         "-Wl,--no-as-needed",
+        "-ltorch_cuda_linalg",
         "-ltorch_cuda",
         "-ltorch_cpu",
+        "-lc10_cuda",
         "-lc10",
         "-Wl,-soname,liblupine_aten.so",
         "-o",
@@ -128,22 +149,10 @@ def prepare_operators(
             {
                 "schema": 1,
                 "architecture": "arm64",
-                "exports": [
-                    "lupine_aten_run",
-                    "lupine_aten_error",
-                    "lupine_aten_close",
-                    "lupine_aten_alloc",
-                    "lupine_aten_free",
-                ],
+                "exports": list(SIGNATURES),
                 "signatures": {
-                    "lupine_aten_run": {
-                        "result": "i32",
-                        "arguments": ["i32", "ptr", "ptr", "ptr", "ptr"],
-                    },
-                    "lupine_aten_error": {"result": "ptr", "arguments": []},
-                    "lupine_aten_close": {"result": "i32", "arguments": []},
-                    "lupine_aten_alloc": {"result": "i32", "arguments": ["i64", "ptr"]},
-                    "lupine_aten_free": {"result": "i32", "arguments": ["ptr"]},
+                    name: {"result": result, "arguments": arguments}
+                    for name, (result, arguments) in SIGNATURES.items()
                 },
             },
             indent=2,
