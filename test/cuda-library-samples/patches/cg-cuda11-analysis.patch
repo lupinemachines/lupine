@@ -1,0 +1,226 @@
+diff --git a/cuSPARSE/cg/cg_example.c b/cuSPARSE/cg/cg_example.c
+index 237f1f4..18f8513 100644
+--- a/cuSPARSE/cg/cg_example.c
++++ b/cuSPARSE/cg/cg_example.c
+@@ -17,6 +17,10 @@
+ 
+ #include <cublas_v2.h>
+ #include <cuda_runtime.h>
++#if CUDART_VERSION < 12000
++// The CUDA 11 path deliberately uses csrsv2 instead of SpSV.
++#define DISABLE_CUSPARSE_DEPRECATED
++#endif
+ #include <cusparse.h>
+ #include <stdio.h>  // fopen
+ #include <stdlib.h> // EXIT_FAILURE
+@@ -64,6 +68,98 @@ typedef struct VecStruct {
+     double*              ptr;
+ } Vec;
+ 
++// CUDA 11's SpSV analysis can hang in its GPU coloring kernel; csrsv2's level
++// analysis avoids that kernel. CUDA 12 removed csrsv2.
++typedef struct TriangularSolveStruct {
++    cusparseOperation_t  op;
++    cusparseSpMatDescr_t matrix;
++    void*                buffer;
++#if CUSPARSE_VER_MAJOR < 12
++    cusparseMatDescr_t   descr;
++    csrsv2Info_t         info;
++    int                  rows, nnz;
++    int*                 row_offsets;
++    int*                 columns;
++    double*              values;
++#else
++    cusparseSpSVDescr_t  info;
++#endif
++} TriangularSolve;
++
++/// Analyze op(L) y = x, for the lower triangle of a zero-based CSR matrix.
++int create_triangular_solve(cusparseHandle_t handle, cusparseOperation_t op,
++                            cusparseSpMatDescr_t matrix, Vec x, Vec y,
++                            TriangularSolve* solve) {
++    solve->op     = op;
++    solve->matrix = matrix;
++#if CUSPARSE_VER_MAJOR < 12
++    int64_t rows, columns, nnz;
++    cusparseIndexType_t row_type, column_type;
++    cusparseIndexBase_t base;
++    cudaDataType value_type;
++    CHECK_CUSPARSE( cusparseCsrGet(matrix, &rows, &columns, &nnz,
++                        (void**) &solve->row_offsets, (void**) &solve->columns,
++                        (void**) &solve->values, &row_type, &column_type,
++                        &base, &value_type) )
++    solve->rows = (int)rows;
++    solve->nnz  = (int)nnz;
++    CHECK_CUSPARSE( cusparseCreateMatDescr(&solve->descr) )
++    CHECK_CUSPARSE( cusparseSetMatFillMode(solve->descr,
++                                           CUSPARSE_FILL_MODE_LOWER) )
++    CHECK_CUSPARSE( cusparseCreateCsrsv2Info(&solve->info) )
++    int buffer_size;
++    CHECK_CUSPARSE( cusparseDcsrsv2_bufferSize(handle, op, solve->rows,
++                        solve->nnz, solve->descr, solve->values,
++                        solve->row_offsets, solve->columns, solve->info,
++                        &buffer_size) )
++    CHECK_CUDA( cudaMalloc(&solve->buffer, buffer_size) )
++    CHECK_CUSPARSE( cusparseDcsrsv2_analysis(handle, op, solve->rows,
++                        solve->nnz, solve->descr, solve->values,
++                        solve->row_offsets, solve->columns, solve->info,
++                        CUSPARSE_SOLVE_POLICY_USE_LEVEL, solve->buffer) )
++#else
++    const double one = 1.0;
++    size_t buffer_size;
++    CHECK_CUSPARSE( cusparseSpSV_createDescr(&solve->info) )
++    CHECK_CUSPARSE( cusparseSpSV_bufferSize(handle, op, &one, matrix, x.vec,
++                        y.vec, CUDA_R_64F, CUSPARSE_SPSV_ALG_DEFAULT,
++                        solve->info, &buffer_size) )
++    CHECK_CUDA( cudaMalloc(&solve->buffer, buffer_size) )
++    CHECK_CUSPARSE( cusparseSpSV_analysis(handle, op, &one, matrix, x.vec,
++                        y.vec, CUDA_R_64F, CUSPARSE_SPSV_ALG_DEFAULT,
++                        solve->info, solve->buffer) )
++#endif
++    return EXIT_SUCCESS;
++}
++
++int triangular_solve(cusparseHandle_t handle, TriangularSolve* solve,
++                     Vec x, Vec y) {
++    const double one = 1.0;
++#if CUSPARSE_VER_MAJOR < 12
++    CHECK_CUSPARSE( cusparseDcsrsv2_solve(handle, solve->op, solve->rows,
++                        solve->nnz, &one, solve->descr, solve->values,
++                        solve->row_offsets, solve->columns, solve->info,
++                        x.ptr, y.ptr, CUSPARSE_SOLVE_POLICY_USE_LEVEL,
++                        solve->buffer) )
++#else
++    CHECK_CUSPARSE( cusparseSpSV_solve(handle, solve->op, &one, solve->matrix,
++                        x.vec, y.vec, CUDA_R_64F, CUSPARSE_SPSV_ALG_DEFAULT,
++                        solve->info) )
++#endif
++    return EXIT_SUCCESS;
++}
++
++int destroy_triangular_solve(TriangularSolve* solve) {
++#if CUSPARSE_VER_MAJOR < 12
++    CHECK_CUSPARSE( cusparseDestroyCsrsv2Info(solve->info) )
++    CHECK_CUSPARSE( cusparseDestroyMatDescr(solve->descr) )
++#else
++    CHECK_CUSPARSE( cusparseSpSV_destroyDescr(solve->info) )
++#endif
++    CHECK_CUDA( cudaFree(solve->buffer) )
++    return EXIT_SUCCESS;
++}
++
+ //==============================================================================
+ 
+ /// A 5-point Laplacian on a g x g grid with Dirichlet boundary conditions.
+@@ -160,42 +256,23 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+                                  d_bufferMV) )
+     //--------------------------------------------------------------------------
+     // ### 2 ### R_i_aux = L^-1 L^-T R_i
+-    size_t              bufferSizeL, bufferSizeLT;
+-    void*               d_bufferL, *d_bufferLT;
+-    cusparseSpSVDescr_t spsvDescrL, spsvDescrLT;
+-    //    (a) L^-1 tmp => R_i_aux    (triangular solver)
+-    CHECK_CUSPARSE( cusparseSpSV_createDescr(&spsvDescrL) )
+-    CHECK_CUSPARSE( cusparseSpSV_bufferSize(
+-                        cusparseHandle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+-                        &one, matL, d_R.vec, d_tmp.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrL, &bufferSizeL) )
+-    CHECK_CUDA( cudaMalloc(&d_bufferL, bufferSizeL) )
+-    CHECK_CUSPARSE( cusparseSpSV_analysis(
+-                        cusparseHandle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+-                        &one, matL, d_R.vec, d_tmp.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrL, d_bufferL) )
++    TriangularSolve solveL, solveLT;
++    //    (a) L^-1 R_i => tmp    (triangular solver)
++    if (create_triangular_solve(cusparseHandle,
++                                CUSPARSE_OPERATION_NON_TRANSPOSE, matL, d_R,
++                                d_tmp, &solveL) != EXIT_SUCCESS)
++        return EXIT_FAILURE;
+     CHECK_CUDA( cudaMemset(d_tmp.ptr, 0x0, m * sizeof(double)) )
+-    CHECK_CUSPARSE( cusparseSpSV_solve(
+-                        cusparseHandle, CUSPARSE_OPERATION_NON_TRANSPOSE,
+-                        &one, matL, d_R.vec, d_tmp.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrL) )
+-
+-    //    (b) L^-T R_i => tmp    (triangular solver)
+-    CHECK_CUSPARSE( cusparseSpSV_createDescr(&spsvDescrLT) )
+-    CHECK_CUSPARSE( cusparseSpSV_bufferSize(
+-                        cusparseHandle, CUSPARSE_OPERATION_TRANSPOSE,
+-                        &one, matL, d_tmp.vec, d_R_aux.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrLT, &bufferSizeLT) )
+-    CHECK_CUDA( cudaMalloc(&d_bufferLT, bufferSizeLT) )
+-    CHECK_CUSPARSE( cusparseSpSV_analysis(
+-                        cusparseHandle, CUSPARSE_OPERATION_TRANSPOSE,
+-                        &one, matL, d_tmp.vec, d_R_aux.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrLT, d_bufferLT) )
++    if (triangular_solve(cusparseHandle, &solveL, d_R, d_tmp) != EXIT_SUCCESS)
++        return EXIT_FAILURE;
++    //    (b) L^-T tmp => R_i_aux    (triangular solver)
++    if (create_triangular_solve(cusparseHandle, CUSPARSE_OPERATION_TRANSPOSE,
++                                matL, d_tmp, d_R_aux, &solveLT) != EXIT_SUCCESS)
++        return EXIT_FAILURE;
+     CHECK_CUDA( cudaMemset(d_R_aux.ptr, 0x0, m * sizeof(double)) )
+-    CHECK_CUSPARSE( cusparseSpSV_solve(
+-                        cusparseHandle, CUSPARSE_OPERATION_TRANSPOSE,
+-                        &one, matL, d_tmp.vec, d_R_aux.vec, CUDA_R_64F,
+-                        CUSPARSE_SPSV_ALG_DEFAULT, spsvDescrLT) )
++    if (triangular_solve(cusparseHandle, &solveLT, d_tmp, d_R_aux) !=
++        EXIT_SUCCESS)
++        return EXIT_FAILURE;
+     //--------------------------------------------------------------------------
+     // ### 3 ### P0 = R0_aux
+     CHECK_CUDA( cudaMemcpy(d_P.ptr, d_R_aux.ptr, m * sizeof(double),
+@@ -253,19 +330,13 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+         //    (a) L^-1 R_i+1 => tmp    (triangular solver)
+         CHECK_CUDA( cudaMemset(d_tmp.ptr,   0x0, m * sizeof(double)) )
+         CHECK_CUDA( cudaMemset(d_R_aux.ptr, 0x0, m * sizeof(double)) )
+-        CHECK_CUSPARSE( cusparseSpSV_solve(cusparseHandle,
+-                                           CUSPARSE_OPERATION_NON_TRANSPOSE,
+-                                           &one, matL, d_R.vec, d_tmp.vec,
+-                                           CUDA_R_64F,
+-                                           CUSPARSE_SPSV_ALG_DEFAULT,
+-                                           spsvDescrL) )
++        if (triangular_solve(cusparseHandle, &solveL, d_R, d_tmp) !=
++            EXIT_SUCCESS)
++            return EXIT_FAILURE;
+         //    (b) L^-T tmp => R_aux_i+1    (triangular solver)
+-        CHECK_CUSPARSE( cusparseSpSV_solve(cusparseHandle,
+-                                           CUSPARSE_OPERATION_TRANSPOSE,
+-                                           &one, matL, d_tmp.vec,
+-                                           d_R_aux.vec, CUDA_R_64F,
+-                                           CUSPARSE_SPSV_ALG_DEFAULT,
+-                                           spsvDescrLT) )
++        if (triangular_solve(cusparseHandle, &solveLT, d_tmp, d_R_aux) !=
++            EXIT_SUCCESS)
++            return EXIT_FAILURE;
+         //----------------------------------------------------------------------
+         // ### 10 ### beta = (R_i+1, R_aux_i+1) / (R_i, R_aux_i)
+         //    (a) delta_new => (R_i+1, R_aux_i+1)
+@@ -299,10 +370,9 @@ int gpu_CG(cublasHandle_t       cublasHandle,
+     CHECK_CUBLAS( cublasDnrm2(cublasHandle, m, d_R.ptr, 1, &nrm_R) )
+     printf("Final error norm = %e\n", nrm_R);
+     //--------------------------------------------------------------------------
+-    CHECK_CUSPARSE( cusparseSpSV_destroyDescr(spsvDescrL) )
+-    CHECK_CUSPARSE( cusparseSpSV_destroyDescr(spsvDescrLT) )
+-    CHECK_CUDA( cudaFree(d_bufferL) )
+-    CHECK_CUDA( cudaFree(d_bufferLT) )
++    if (destroy_triangular_solve(&solveL) != EXIT_SUCCESS ||
++        destroy_triangular_solve(&solveLT) != EXIT_SUCCESS)
++        return EXIT_FAILURE;
+     return EXIT_SUCCESS;
+ }
+ 
+@@ -459,9 +529,10 @@ int main(int argc, char** argv) {
+     //--------------------------------------------------------------------------
+     // ### Run CG computation ###
+     printf("CG loop:\n");
+-    gpu_CG(cublasHandle, cusparseHandle, m,
+-           matA, matL, d_B, d_X, d_R, d_R_aux, d_P, d_T,
+-           d_tmp, d_bufferMV, maxIterations, tolerance);
++    if (gpu_CG(cublasHandle, cusparseHandle, m,
++               matA, matL, d_B, d_X, d_R, d_R_aux, d_P, d_T,
++               d_tmp, d_bufferMV, maxIterations, tolerance) != EXIT_SUCCESS)
++        return EXIT_FAILURE;
+     //--------------------------------------------------------------------------
+     // ### Free resources ###
+     CHECK_CUSPARSE( cusparseDestroyDnVec(d_B.vec) )
