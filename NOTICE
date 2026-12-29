@@ -17,3 +17,7 @@ cuda-fatbin-decompression
 Zstandard v1.5.7 (Git submodule in third_party/zstd)
 Copyright (c) Meta Platforms, Inc. and affiliates.
 Distributed under the BSD 3-Clause License; see third_party/zstd/LICENSE.
+
+CA certificates extracted from Mozilla (third_party/ca-certificates/cacert.pem)
+Distributed under the Mozilla Public License 2.0; see
+https://mozilla.org/MPL/2.0/.

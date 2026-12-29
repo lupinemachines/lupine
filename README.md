@@ -251,7 +251,7 @@ Same-server operations route by handle ownership.
 Prefix an endpoint with `https://` when the Lupine server is behind a
 TLS-terminating proxy. Both CUDA applications and NVML tools such as
 `nvidia-smi` use the scheme and verify the proxy certificate against the
-system trust store. HTTPS defaults to port 443; plain and `http://` endpoints
+system trust store and the Mozilla CA certificates the client carries. HTTPS defaults to port 443; plain and `http://` endpoints
 default to port 14833.
 
 The server listens on IPv4 and IPv6. Write an IPv6 address in brackets when it

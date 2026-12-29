@@ -22,6 +22,7 @@
 #include <vector>
 
 #ifdef LUPINE_TLS_OPENSSL
+#include <openssl/pem.h>
 #include <openssl/ssl.h>
 #endif
 #ifndef _WIN32
@@ -270,6 +271,10 @@ int parse_endpoints(const char *servers, bool strict,
 }
 
 #ifdef LUPINE_TLS_OPENSSL
+const char *const kCaCertificates[] = {
+#include "ca_certificates.inc"
+};
+
 SSL_CTX *client_tls_context() {
   static SSL_CTX *context = [] {
     SSL_CTX *created = SSL_CTX_new(TLS_client_method());
@@ -284,6 +289,20 @@ SSL_CTX *client_tls_context() {
         SSL_CTX_load_verify_locations(created, "/etc/ssl/cert.pem", nullptr);
       }
 #endif
+#ifdef __linux__
+      // Where Red Hat's images keep their CAs, not all of which link it from
+      // OpenSSL's default path.
+      SSL_CTX_load_verify_locations(created, "/etc/pki/tls/certs/ca-bundle.crt",
+                                    nullptr);
+#endif
+      // An image may have no CAs at all.
+      for (const char *pem : kCaCertificates) {
+        BIO *bio = BIO_new_mem_buf(pem, -1);
+        X509 *certificate = PEM_read_bio_X509(bio, nullptr, nullptr, nullptr);
+        X509_STORE_add_cert(SSL_CTX_get_cert_store(created), certificate);
+        X509_free(certificate);
+        BIO_free(bio);
+      }
       SSL_CTX_set_verify(created, SSL_VERIFY_PEER, nullptr);
     }
     return created;

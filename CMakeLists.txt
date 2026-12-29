@@ -82,6 +82,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
             --prefix=${LUPINE_OPENSSL_PREFIX}
             --openssldir=/etc/ssl
             --libdir=lib
+            no-autoload-config # the image's openssl.cnf may not suit this build
             no-module
             no-shared
             no-tests
@@ -332,12 +333,27 @@ if(WIN32)
     target_link_libraries(lupine_rpc_core PUBLIC ws2_32)
 endif()
 
+# Mozilla's CA certificates, as string literals (one each: MSVC limits their
+# size), so the client verifies servers wherever it runs.
+set(LUPINE_CA_CERTIFICATES
+    ${CMAKE_CURRENT_SOURCE_DIR}/third_party/ca-certificates/cacert.pem)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    ${LUPINE_CA_CERTIFICATES})
+file(READ ${LUPINE_CA_CERTIFICATES} LUPINE_CA_PEM)
+string(REGEX MATCHALL
+    "-----BEGIN CERTIFICATE-----[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----"
+    LUPINE_CA_PEM "${LUPINE_CA_PEM}")
+list(TRANSFORM LUPINE_CA_PEM REPLACE "^(.+)$" "R\"(\\1)\",\n")
+string(JOIN "" LUPINE_CA_PEM ${LUPINE_CA_PEM})
+file(CONFIGURE OUTPUT ca_certificates.inc CONTENT "@LUPINE_CA_PEM@" @ONLY)
+
 add_library(lupine_client_transport STATIC
     ${CMAKE_CURRENT_SOURCE_DIR}/transport.cpp
     ${CMAKE_CURRENT_SOURCE_DIR}/monitor_client.cpp)
 lupine_internal_target(lupine_client_transport)
 target_include_directories(lupine_client_transport PUBLIC
-    ${CMAKE_CURRENT_SOURCE_DIR})
+    ${CMAKE_CURRENT_SOURCE_DIR}
+    PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
 target_link_libraries(lupine_client_transport PUBLIC lupine_rpc_core
     lupine_ipc ${CMAKE_DL_LIBS})
 
