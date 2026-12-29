@@ -22,6 +22,7 @@
 #include <vector>
 
 #ifdef LUPINE_TLS_OPENSSL
+#include <openssl/err.h>
 #include <openssl/pem.h>
 #include <openssl/ssl.h>
 #endif
