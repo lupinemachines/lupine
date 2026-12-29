@@ -649,6 +649,7 @@ def test_operators_follow_the_host_settings(torch):
         assert (x / 3).dtype == torch.float64
         torch.use_deterministic_algorithms(True)
         assert torch.empty(2, device="lupine").isnan().all()
+        assert torch.zeros(1, device="lupine").resize_(9)[1:].isnan().all()
         with pytest.raises(RuntimeError, match="deterministic"):
             torch.zeros(2, device="lupine").put_(index, x.double(), accumulate=False)
         torch.use_deterministic_algorithms(True, warn_only=True)
@@ -673,6 +674,8 @@ def test_arguments_on_the_wrong_device(torch):
         torch.zeros(3).set_(x)
     with pytest.raises(RuntimeError, match="storage"):
         x.set_(torch.zeros(3))
+    with pytest.raises(RuntimeError, match="of type"):
+        x.set_(x.int())
     with pytest.raises(RuntimeError, match="invalid device"):
         torch.zeros(3, device="lupine:1")
 

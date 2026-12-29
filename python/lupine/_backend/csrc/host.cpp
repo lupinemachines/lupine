@@ -12,6 +12,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/PrivateUse1HooksInterface.h>
 #include <ATen/native/DispatchStub.h>
+#include <ATen/native/ResizeCommon.h>
 #include <ATen/native/TensorFactories.h>
 #include <ATen/native/transformers/attention.h>
 #include <ATen/ops/_fused_sdp_choice.h>
@@ -283,10 +284,14 @@ c10::DeviceIndex resolve_index(const std::optional<c10::Device> &device) {
   return checked_device_index(d.has_index() ? d.index() : t_current_device);
 }
 
-// New memory, which deterministic mode has a value for.
+// Whether new memory has a set value.
+bool fills_memory() {
+  return at::globalContext().deterministicAlgorithms() &&
+         at::globalContext().deterministicFillUninitializedMemory();
+}
+
 at::Tensor filled(at::Tensor t) {
-  if (at::globalContext().deterministicAlgorithms() &&
-      at::globalContext().deterministicFillUninitializedMemory()) {
+  if (fills_memory()) {
     at::native::fill_empty_deterministic_(t);
   }
   return t;
@@ -314,8 +319,9 @@ at::Tensor empty_memory_format(c10::IntArrayRef size,
 at::Tensor _efficientzerotensor(c10::IntArrayRef size,
                                 std::optional<c10::ScalarType> dtype,
                                 std::optional<c10::Layout>,
-                                std::optional<c10::Device>,
+                                std::optional<c10::Device> device,
                                 std::optional<bool>) {
+  resolve_index(device);
   at::Tensor result = at::detail::empty_generic(
       {0}, &g_allocator,
       c10::DispatchKeySet(
@@ -384,7 +390,11 @@ const at::Tensor &resize_(const at::Tensor &self, c10::SymIntArrayRef size,
       *memory_format != c10::MemoryFormat::Contiguous) {
     impl->empty_tensor_restride(*memory_format);
   }
+  auto old_nbytes = static_cast<int64_t>(self.storage().nbytes());
   ensure_storage(self);
+  if (fills_memory()) {
+    at::native::fill_resize_deterministic_(self, old_nbytes);
+  }
   return self;
 }
 
@@ -415,6 +425,8 @@ at::Tensor &set_source_Storage(at::Tensor &self, c10::Storage storage) {
 }
 
 at::Tensor &set_source_Tensor(at::Tensor &self, const at::Tensor &source) {
+  TORCH_CHECK(self.dtype() == source.dtype(), "Could not set tensor of type ",
+              source.dtype(), " to a tensor of type ", self.dtype());
   return set_storage(self, source.storage(), source.storage_offset(),
                      source.sizes(), source.strides());
 }
