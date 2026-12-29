@@ -48,7 +48,7 @@ global visibility before CUDA initializes, so:
 ## ARM64 macOS CUDA runtime
 
 PyTorch on Apple silicon needs macOS 26 or newer, the Xcode Command Line Tools,
-and this one install, a 2.8 GB download:
+and this one install, a 2.9 GB download:
 
 ```bash
 pip install https://github.com/lupinemachines/lupine/releases/download/macos-runtime-1.0.0/lupine_macos_torch-1.0.0-py3-none-macosx_26_0_arm64.whl
