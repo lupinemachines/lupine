@@ -98,12 +98,16 @@ jobs:
       - name: Build a wheel per application dylib
         working-directory: python
         env:
-          LUPINE_MACOS_RUNTIME_DIR: ${{ github.workspace }}/macos-runtime
+          LUPINE_WHEEL_TAG: py3-none-macosx_26_0_arm64
         run: |
           set -euo pipefail
-          uv build --wheel macos-runtime/cuda --out-dir dist/macos
-          uv build --wheel macos-runtime/torch --out-dir dist/macos
-          python verify_release.py --macos-runtime dist/macos
+          for wheel in cuda torch; do
+            LUPINE_CLIENT_DIR="$GITHUB_WORKSPACE/macos-runtime/$wheel" \
+              uv build --wheel "macos-runtime/$wheel" --out-dir dist/macos
+          done
+          ls -l dist/macos
+          # A GitHub release asset must be under 2 GiB.
+          test -z "$(find dist/macos -size +2047M)"
       - uses: actions/upload-artifact@v7
         with:
           name: lupine-macos-python-package

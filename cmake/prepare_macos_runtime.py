@@ -12,7 +12,7 @@ sys.path.insert(0, str(ROOT / "third_party/machso"))
 from compile_bundle import prepare_bundle
 from aot.graph import Graph
 from machso import ELF
-from cuda_wheels import download_libraries, write_manifest
+from cuda_wheels import download_libraries, extract_licenses, write_manifest
 
 CUDA_RUNTIME_VERSION = "13.3.29"
 API_HEADERS = (
@@ -105,7 +105,7 @@ def main():
             requested.append("nvidia-cuda-runtime==" + args.version)
         libraries, packages = (
             download_libraries(
-                directory / "wheels", requested, inputs, args.output / "licenses", args.requirements,
+                directory / "wheels", requested, inputs, args.requirements,
                 headers if args.native_exports else None,
             )
             if requested or args.requirements
@@ -134,7 +134,6 @@ def main():
             operators = prepare_operators(
                 args.output / "torch-operators", report, interface, directory,
                 [headers, *args.api_include], paths, args.native_provider, provider,
-                args.output / "licenses",
             )
             report["torch_operators"] = operators["torch_input"]
         if args.runtime:
@@ -143,6 +142,7 @@ def main():
             package = next(p["package"] for p in packages if source.name in p["libraries"])
             name, version = package.split("==", 1)
             report["runtime_source"] = {"package": name, "version": version}
+        extract_licenses(directory.rglob("*.whl"), args.output / "licenses")
         write_manifest(args.output, report, packages)
 
 

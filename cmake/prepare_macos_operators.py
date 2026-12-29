@@ -8,7 +8,7 @@ import subprocess
 import urllib.request
 import zipfile
 
-from cuda_wheels import download_libraries, extract_licenses, write_manifest
+from cuda_wheels import download_libraries, write_manifest
 from compile_bundle import prepare_bundle
 from machso import ELF
 from aot.graph import exported
@@ -25,7 +25,7 @@ PACKAGES = (
 )
 
 
-def torch_inputs(directory, licenses):
+def torch_inputs(directory):
     wheel = directory / "torch.whl"
     digest = hashlib.sha256()
     with urllib.request.urlopen(TORCH_URL, timeout=60) as response, wheel.open(
@@ -37,7 +37,6 @@ def torch_inputs(directory, licenses):
     if digest.hexdigest() != TORCH_SHA256:
         raise ValueError("PyTorch CUDA wheel SHA256 mismatch")
     with zipfile.ZipFile(wheel) as archive:
-        extract_licenses(archive, licenses)
         for name in archive.namelist():
             if not name.startswith(("torch/include/", "torch/lib/")):
                 continue
@@ -45,7 +44,6 @@ def torch_inputs(directory, licenses):
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError(f"invalid PyTorch wheel member: {name}")
             archive.extract(name, directory)
-    wheel.unlink()
     return directory / "torch"
 
 
@@ -86,14 +84,13 @@ def prepare_operators(
     paths,
     providers,
     dependency_provider,
-    licenses,
 ):
     directory = inputs / "operators"
     directory.mkdir()
-    torch = torch_inputs(directory, licenses)
+    torch = torch_inputs(directory)
     libraries = directory / "libraries"
     libraries.mkdir()
-    _, packages = download_libraries(directory / "wheels", list(PACKAGES), libraries, licenses)
+    _, packages = download_libraries(directory / "wheels", list(PACKAGES), libraries)
     source = directory / "liblupine_aten.so"
     command = [
         "aarch64-linux-gnu-g++",

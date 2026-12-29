@@ -7,13 +7,11 @@ name = "lupine-macos-cuda"
 # See ../README.md before changing this.
 version = "1.0.0"
 description = "NVIDIA's CUDA libraries for the LUPINE client on Apple silicon"
-readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "NVIDIA proprietary, LGPL-2.1-or-later and others; see lupine_macos_runtime/licenses" }
+license = { text = "NVIDIA proprietary, LGPL-2.1-or-later and others; see lupine/_libs/licenses" }
 
 [tool.hatch.build.targets.wheel]
 bypass-selection = true
 
-[tool.hatch.build.targets.wheel.hooks.custom]
-path = "../hatch_build.py"
-library = "libcudart.dylib"
+[tool.hatch.build.hooks.custom]
+path = "../../hatch_build.py"

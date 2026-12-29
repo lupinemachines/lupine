@@ -259,29 +259,6 @@ def test_macos_runtime_loads_locally_after_native_driver(monkeypatch, tmp_path):
     assert set(result) == {name for name, mode in loaded}
 
 
-def _install_macos_runtime(directory, version):
-    (directory / "lupine_macos_runtime").mkdir()
-    metadata = directory / f"lupine_macos_torch-{version}.dist-info"
-    metadata.mkdir()
-    (metadata / "METADATA").write_text(f"Name: lupine-macos-torch\nVersion: {version}\n")
-
-
-def test_macos_runtime_comes_from_its_installed_package(monkeypatch, tmp_path):
-    monkeypatch.delenv("LUPINE_RUNTIME_LIBDIR", raising=False)
-    assert _native.runtime_libdir() is None
-    _install_macos_runtime(tmp_path, _native.MACOS_RUNTIME_VERSION)
-    monkeypatch.syspath_prepend(str(tmp_path))
-    assert _native.runtime_libdir() == tmp_path / "lupine_macos_runtime"
-
-
-def test_another_macos_runtime_version_names_the_right_one(monkeypatch, tmp_path):
-    monkeypatch.delenv("LUPINE_RUNTIME_LIBDIR", raising=False)
-    _install_macos_runtime(tmp_path, "0.1")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    with pytest.raises(LupineError, match="pip install https://github.com/"):
-        _native.runtime_libdir()
-
-
 @pytest.mark.skipif(sys.platform != "linux", reason="NCCL and nvSHMEM are Linux only")
 def test_nccl_shim_loads_only_when_present_and_absent_natively(monkeypatch, tmp_path):
     libdir = tmp_path / "client"

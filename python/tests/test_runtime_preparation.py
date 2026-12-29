@@ -54,7 +54,7 @@ def test_lock_replays_runtime_version_without_default_override(tmp_path, monkeyp
     output = tmp_path / "prepared"
     output.mkdir()
 
-    def download(directory, requested, destination, licenses, requirements, headers):
+    def download(directory, requested, destination, requirements, headers):
         assert requested == []
         assert requirements == lock
         return [binary], [{"package": "nvidia-cuda-runtime==99.1",

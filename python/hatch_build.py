@@ -3,7 +3,8 @@
 ``LUPINE_CLIENT_DIR`` names a client as native-clients.yml builds it (the
 driver and NVML shims, and on Linux NCCL and nvSHMEM), and ``LUPINE_WHEEL_TAG``
 the platform tag it runs on. Without a client the wheel is pure Python, for
-development against a ``LUPINE_LIBDIR``.
+development against a ``LUPINE_LIBDIR``. ``macos-runtime`` builds its wheels
+with this hook too.
 """
 
 import os
@@ -29,6 +30,11 @@ class PlatformHook(BuildHookInterface):
         ]
         if not paths:
             raise ValueError(f"{client} holds no native client")
+        licenses = Path(client).resolve() / "licenses"
+        if licenses.is_dir():
+            build_data["force_include"][str(licenses)] = (
+                f"lupine/_libs/licenses/{self.metadata.name}"
+            )
         for path in paths:
             build_data["force_include"][str(path)] = f"lupine/_libs/{path.name}"
         build_data["pure_python"] = False

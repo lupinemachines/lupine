@@ -228,5 +228,6 @@ lupine/
 
 `hatch_build.py` packages a platform's client into its wheel: the client
 native-clients.yml builds (`LUPINE_CLIENT_DIR`), with that platform's tag
-(`LUPINE_WHEEL_TAG`). `macos-runtime/` builds the macOS runtime wheels. The loader loads the driver, NVML, and the
-conditional NCCL / nvSHMEM shims by name.
+(`LUPINE_WHEEL_TAG`). `macos-runtime/` builds the macOS runtime wheels with it.
+The loader loads the driver, NVML, and the conditional NCCL / nvSHMEM shims by
+name.

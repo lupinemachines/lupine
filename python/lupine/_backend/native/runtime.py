@@ -9,6 +9,12 @@ import threading
 
 from ... import _native
 
+# Installs python/macos-runtime's wheels, which are too large for PyPI.
+MACOS_RUNTIME_URL = (
+    "https://github.com/lupinemachines/lupine/releases/download/macos-runtime-1.0.0/"
+    "lupine_macos_torch-1.0.0-py3-none-macosx_26_0_arm64.whl"
+)
+
 I = ct.c_int
 U = ct.c_uint
 Q = ct.c_int64
@@ -88,7 +94,7 @@ class Runtime:
         if "libcudart.dylib" not in loaded:
             raise RuntimeError(
                 "PyTorch on macOS needs Apple silicon and the Lupine runtime: "
-                f"pip install {_native.MACOS_RUNTIME_URL}"
+                f"pip install {MACOS_RUNTIME_URL}"
             )
         self.runtime = ct.CDLL(loaded["libcudart.dylib"], mode=ct.RTLD_LOCAL)
         self.export_abi = getattr(self.runtime, "machso_native_export_abi", None)

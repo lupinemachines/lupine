@@ -432,8 +432,12 @@ jobs:
       - name: Collect the application runtime
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime
         run: |
-          mkdir application-runtime
-          mv build/libcudart.dylib build/liblupine_aten.dylib build/macos-runtime/licenses application-runtime/
+          mkdir -p application-runtime/{cuda,torch}
+          mv build/libcudart.dylib application-runtime/cuda/
+          mv build/liblupine_aten.dylib application-runtime/torch/
+          for wheel in cuda torch; do
+            cp -R build/macos-runtime/licenses "application-runtime/$wheel/"
+          done
 
       - name: Upload the application runtime separately from the client
         if: matrix.tag == 'macosx-arm64' && inputs.include_runtime

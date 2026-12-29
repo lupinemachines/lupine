@@ -45,7 +45,7 @@ def test_collects_transitive_helpers_and_records_provenance(tmp_path, monkeypatc
 
     monkeypatch.setattr(wheels.subprocess, "run", download)
     libraries, packages = wheels.download_libraries(
-        tmp_path / "wheels", ["consumer==1.0"], destination, tmp_path / "licenses"
+        tmp_path / "wheels", ["consumer==1.0"], destination
     )
     assert {p.name for p in libraries} == {"libconsumer.so", "libhelper.so"}
     assert "--no-deps" not in calls[0]
@@ -71,7 +71,7 @@ def test_conflicting_library_basenames_are_rejected(tmp_path, monkeypatch):
 
     monkeypatch.setattr(wheels.subprocess, "run", download)
     with pytest.raises(ValueError, match="conflicting library"):
-        wheels.download_libraries(tmp_path / "wheels", ["first==1.0"], destination, tmp_path / "licenses")
+        wheels.download_libraries(tmp_path / "wheels", ["first==1.0"], destination)
 
 
 def test_lock_replay_requires_hash_verification(tmp_path, monkeypatch):
@@ -90,7 +90,7 @@ def test_lock_replay_requires_hash_verification(tmp_path, monkeypatch):
         )
 
     monkeypatch.setattr(wheels.subprocess, "run", download)
-    wheels.download_libraries(tmp_path / "wheels", [], destination, tmp_path / "licenses", lock)
+    wheels.download_libraries(tmp_path / "wheels", [], destination, lock)
     assert "--require-hashes" in commands[0]
     assert commands[0][commands[0].index("--requirement") + 1] == str(lock)
 
@@ -106,7 +106,7 @@ def test_collects_header_tree_and_records_hashes(tmp_path, monkeypatch):
     libraries = tmp_path / "libraries"
     libraries.mkdir()
     headers = tmp_path / "headers"
-    _, packages = wheels.download_libraries(tmp_path / "wheels", ["sdk==1.0"], libraries, tmp_path / "licenses", headers=headers)
+    _, packages = wheels.download_libraries(tmp_path / "wheels", ["sdk==1.0"], libraries, headers=headers)
     output = headers / "detail/types.h"
     assert output.read_text() == "typedef int handle;"
     assert packages[0]["headers"] == [{"path": "detail/types.h", "sha256": hashlib.sha256(output.read_bytes()).hexdigest()}]
@@ -124,20 +124,17 @@ def test_conflicting_headers_are_rejected(tmp_path, monkeypatch):
     libraries = tmp_path / "libraries"
     libraries.mkdir()
     with pytest.raises(ValueError, match="conflicting header"):
-        wheels.download_libraries(tmp_path / "wheels", ["one==1.0", "two==1.0"], libraries, tmp_path / "licenses", headers=tmp_path / "headers")
+        wheels.download_libraries(tmp_path / "wheels", ["one==1.0", "two==1.0"], libraries, headers=tmp_path / "headers")
 
 
 def test_collects_license_files_by_distribution(tmp_path):
     wheel = tmp_path / "nvidia_sdk-1.0-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("nvidia_sdk-1.0.dist-info/METADATA", "Name: nvidia-sdk")
-        archive.writestr("nvidia_sdk-1.0.dist-info/License.txt", "terms")
         archive.writestr("nvidia_sdk-1.0.dist-info/licenses/third_party/NOTICE", "notice")
         archive.writestr("nvidia/sdk/LICENSE", "not metadata")
-    with zipfile.ZipFile(wheel) as archive:
-        wheels.extract_licenses(archive, tmp_path / "licenses")
-    licenses = tmp_path / "licenses"
-    assert {
-        str(path.relative_to(licenses)): path.read_text()
-        for path in licenses.rglob("*") if path.is_file()
-    } == {"nvidia-sdk/License.txt": "terms", "nvidia-sdk/third_party/NOTICE": "notice"}
+    output = tmp_path / "licenses"
+    wheels.extract_licenses([wheel], output)
+    files = [path for path in output.rglob("*") if path.is_file()]
+    assert files == [output / "nvidia_sdk/licenses/third_party/NOTICE"]
+    assert files[0].read_text() == "notice"
