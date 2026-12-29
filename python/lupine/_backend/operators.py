@@ -4,6 +4,7 @@ import ctypes as ct
 from functools import cached_property
 
 from .. import LupineError, _native
+from .ext import torch_version
 
 # Installs python/macos-runtime's wheels, which are too large for PyPI.
 MACOS_RUNTIME_URL = (
@@ -19,6 +20,7 @@ class Operators:
     def __init__(self, library):
         self.library = library
         self.library.lupine_aten_error.restype = ct.c_char_p
+        self.library.lupine_aten_torch_version.restype = ct.c_char_p
         self.library.lupine_aten_device.argtypes = [ct.c_char_p, ct.c_int64, ct.c_void_p]
 
     def entry_points(self):
@@ -70,4 +72,12 @@ def load():
             "PyTorch on macOS needs Apple silicon and this version of the Lupine "
             f"runtime: pip install {MACOS_RUNTIME_URL}"
         )
-    return Operators(library)
+    loaded = Operators(library)
+    # Operators' arguments and dtypes change between PyTorch's minor releases.
+    installed, packaged = torch_version(), library.lupine_aten_torch_version().decode()
+    if installed.split(".")[:2] != packaged.split(".")[:2]:
+        raise LupineError(
+            f"the Lupine runtime is for PyTorch {packaged}, not {installed}: "
+            f"pip install torch=={packaged}"
+        )
+    return loaded

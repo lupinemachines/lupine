@@ -6,6 +6,7 @@
 #include <ATen/core/dispatch/Dispatcher.h>
 #include <ATen/detail/CUDAHooksInterface.h>
 #include <c10/cuda/CUDACachingAllocator.h>
+#include <torch/version.h>
 
 #include <algorithm>
 #include <mutex>
@@ -35,6 +36,8 @@ template <class F> int guarded(F work) {
       return error_type;
     if (dynamic_cast<const c10::NotImplementedError *>(&e))
       return error_unimplemented;
+    if (dynamic_cast<const c10::LinAlgError *>(&e))
+      return error_linalg;
     return error_other;
   } catch (const std::exception &e) {
     error = e.what();
@@ -202,6 +205,8 @@ void call(reader in, writer &reply) {
 extern "C" {
 
 const char *lupine_aten_error() { return error.c_str(); }
+
+const char *lupine_aten_torch_version() { return TORCH_VERSION; }
 
 int lupine_aten_call(const void *request, int64_t, const void **reply,
                      int64_t *reply_size) {

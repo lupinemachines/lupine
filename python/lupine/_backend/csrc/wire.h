@@ -42,7 +42,8 @@ enum error_kind {
   error_index,
   error_value,
   error_type,
-  error_unimplemented
+  error_unimplemented,
+  error_linalg
 };
 
 // aten_api::generator's actions. Generator 0 is the device's default one.

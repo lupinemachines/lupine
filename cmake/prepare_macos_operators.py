@@ -18,6 +18,7 @@ TORCH_URL = "https://download.pytorch.org/whl/cu130/torch-2.14.1%2Bcu130-cp312-c
 TORCH_SHA256 = "6afc5e5944fb0bd927e08d32a11f71d19154001f1c81fa00a6ed81a217451795"
 SIGNATURES = {
     "lupine_aten_error": ("ptr", []),
+    "lupine_aten_torch_version": ("ptr", []),
     "lupine_aten_call": ("i32", ["ptr", "i64", "ptr", "ptr"]),
     "lupine_aten_has_kernel": ("i32", ["ptr", "ptr"]),
     "lupine_aten_alloc": ("i32", ["i64", "ptr"]),

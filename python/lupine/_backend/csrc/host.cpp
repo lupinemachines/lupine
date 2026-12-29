@@ -31,6 +31,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <memory>
 #include <vector>
 
@@ -65,6 +66,7 @@ void check(int status) {
   TORCH_CHECK_VALUE(status != error_value, message);
   TORCH_CHECK_TYPE(status != error_type, message);
   TORCH_CHECK_NOT_IMPLEMENTED(status != error_unimplemented, message);
+  TORCH_CHECK_LINALG(status != error_linalg, message);
   TORCH_CHECK(false, message);
 }
 
@@ -225,7 +227,8 @@ torch::jit::Stack invoke(const c10::OperatorName &op,
   for (const at::Tensor &t : tensors) {
     auto offset = in.get<int64_t>();
     auto sizes = in.ints(), strides = in.ints();
-    if (t.sizes() != sizes || t.strides() != strides) {
+    if (t.sizes() != sizes || t.strides() != strides ||
+        t.storage_offset() != offset) {
       t.unsafeGetTensorImpl()->set_sizes_and_strides(sizes, strides, offset);
     }
   }
@@ -385,15 +388,16 @@ at::Tensor view_as_complex(const at::Tensor &self) {
 const at::Tensor &resize_(const at::Tensor &self, c10::SymIntArrayRef size,
                           std::optional<c10::MemoryFormat> memory_format) {
   c10::TensorImpl *impl = self.unsafeGetTensorImpl();
-  impl->set_sizes_contiguous(C10_AS_INTARRAYREF_SLOW(size));
-  if (memory_format.has_value() &&
-      *memory_format != c10::MemoryFormat::Contiguous) {
-    impl->empty_tensor_restride(*memory_format);
+  if (self.sym_sizes() != size) {
+    impl->set_sizes_contiguous(C10_AS_INTARRAYREF_SLOW(size));
+    auto old_nbytes = static_cast<int64_t>(self.storage().nbytes());
+    ensure_storage(self);
+    if (fills_memory()) {
+      at::native::fill_resize_deterministic_(self, old_nbytes);
+    }
   }
-  auto old_nbytes = static_cast<int64_t>(self.storage().nbytes());
-  ensure_storage(self);
-  if (fills_memory()) {
-    at::native::fill_resize_deterministic_(self, old_nbytes);
+  if (memory_format.has_value()) {
+    impl->empty_tensor_restride(*memory_format);
   }
   return self;
 }
@@ -463,21 +467,46 @@ int64_t sdp_choice(const at::Tensor &query, const at::Tensor &key,
              : choice;
 }
 
+// Flash attention takes heads of a multiple of 8, so PyTorch pads them, which
+// must not change the scale.
+int64_t pad_heads(torch::jit::Stack &arguments, at::ArrayRef<size_t> tensors,
+                  c10::IValue &scale) {
+  int64_t head = arguments[tensors[0]].toTensor().size(-1);
+  if (scale.isNone()) {
+    scale = 1 / std::sqrt(static_cast<double>(head));
+  }
+  if (head % 8 != 0) {
+    for (size_t i : tensors) {
+      arguments[i] = at::pad(arguments[i].toTensor(), {0, 8 - head % 8});
+    }
+  }
+  return head;
+}
+
 // Flash attention, which takes no mask (attn_bias).
 void run_attention(const c10::OperatorHandle &, torch::jit::Stack *stack) {
   auto a = torch::jit::pop(*stack, 8);
+  int64_t head = pad_heads(a, {0, 1, 2}, a[7]);
   auto results = invoke({"aten::_scaled_dot_product_flash_attention", ""},
                         {a[0], a[1], a[2], a[4], a[5], a[6], a[7]});
+  results[0] = results[0].toTensor().narrow(-1, 0, head);
   stack->insert(stack->end(), results.begin(), results.end());
 }
 
 void run_attention_backward(const c10::OperatorHandle &,
                             torch::jit::Stack *stack) {
   auto a = torch::jit::pop(*stack, 17);
+  // The gradient, query, key, value and output.
+  int64_t head = pad_heads(a, {0, 1, 2, 3, 6}, a[16]);
   auto results =
       invoke({"aten::_scaled_dot_product_flash_attention_backward", ""},
              {a[0], a[1], a[2], a[3], a[6], a[7], a[8], a[9], a[10], a[11],
               a[12], a[13], a[14], a[15], a[16]});
+  for (c10::IValue &gradient : results) {
+    if (gradient.toTensor().defined()) {
+      gradient = gradient.toTensor().narrow(-1, 0, head);
+    }
+  }
   stack->insert(stack->end(), results.begin(), results.end());
   stack->emplace_back(at::Tensor());
 }

@@ -366,6 +366,7 @@ OPERATORS = [
     'F.scaled_dot_product_attention(q, q, q, is_causal=True)',
     'F.scaled_dot_product_attention(q, q, q, attn_mask=torch.ones(8, 8, device=d).tril().bool())',
     'F.scaled_dot_product_attention(q.half(), q.half(), q.half(), is_causal=True)',
+    'F.scaled_dot_product_attention(q[..., :5].half(), q[..., :5].half(), q[..., :5].half(), is_causal=True)',
     'x @ y.T',
     'q @ q.transpose(-1, -2)',
     "torch.einsum('bhqd,bhkd->bhqk', q, q)",
@@ -593,6 +594,7 @@ def test_errors_are_pytorch_exceptions(torch):
         (torch.OutOfMemoryError, lambda: torch.empty(1 << 45, device="lupine")),
         (RuntimeError, lambda: x @ x),
         (RuntimeError, lambda: x + torch.zeros(3, 4)),
+        (torch.linalg.LinAlgError, lambda: torch.linalg.cholesky(x[:, :3])),
     ):
         with pytest.raises(error) as raised:
             call()
@@ -697,6 +699,13 @@ def test_checkpointing(torch):
     loaded = torch.load(file, map_location="lupine")
     assert loaded["0.weight"].device.type == "lupine"
     copy.deepcopy(model).load_state_dict(loaded)
+
+
+def test_resize_to_the_same_shape(torch):
+    x = torch.arange(12.0).reshape(3, 4).T
+    y = x.contiguous().to("lupine").T.contiguous().T
+    y.resize_(y.shape)
+    assert torch.equal(y.cpu(), x)
 
 
 def test_resized_storage(torch):
