@@ -186,6 +186,12 @@ if [[ " $LIBRARY_SAMPLES_LIBS " == *" MathDx "* &&
   echo "MathDx needs CUDA $MATHDX_CUDA_MIN_MAJOR or newer; its samples contribute no units on $((cuda_version / 1000)).$((cuda_version % 1000 / 10))" >&2
 fi
 
+# Before CUDA 12.3, cusparseSpSV_analysis's coloring kernel can spin forever when
+# other work shares the GPU, natively too; bicgstab is patched around it below.
+if [[ -n "$cuda_version" && "$cuda_version" -lt 12030 ]]; then
+  LIBRARY_SAMPLES_SKIP_LIST+=" cuSPARSE/cg/cg_example"
+fi
+
 if [[ "$BUILD_SAMPLES" != "0" ]]; then
   mkdir -p "$(dirname "$LIBRARY_SAMPLES_DIR")"
   if [[ ! -d "$LIBRARY_SAMPLES_DIR/.git" ]]; then
