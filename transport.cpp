@@ -527,12 +527,33 @@ int open_tunnel(conn_t *conn, const lupine_client_endpoint &endpoint,
   if (!endpoint.workload_id.empty()) {
     request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
   }
+  // With LUPINE_CONNECT_PROGRESS=1 the client asks the service to say why a
+  // CONNECT waits (x-lupine-progress: 1) and shows what it says. Off by
+  // default: a plain proxy never sends progress.
+  const char *progress_setting = getenv("LUPINE_CONNECT_PROGRESS");
+  if (progress_setting != nullptr && strcmp(progress_setting, "1") == 0) {
+    request += "x-lupine-progress: 1\r\n";
+  }
   std::string head;
-  if (!send_all(conn, request + headers + "\r\n") ||
-      !receive_head(conn, &head)) {
+  if (!send_all(conn, request + headers + "\r\n")) {
     return -1;
   }
-  int status = head.compare(0, 7, "HTTP/1.") == 0 ? atoi(head.c_str() + 9) : 0;
+  int status = 0;
+  for (;;) {
+    if (!receive_head(conn, &head)) {
+      return -1;
+    }
+    status = head.compare(0, 7, "HTTP/1.") == 0 ? atoi(head.c_str() + 9) : 0;
+    if (status < 100 || status >= 200 || status == 101) {
+      break;
+    }
+    // An interim answer (valid HTTP whatever the setting): the server is
+    // still working on the CONNECT. Show its progress, if it says any.
+    const std::string progress = head_field(head, "lupine-progress");
+    if (!progress.empty()) {
+      LUPINE_LOG_ERROR("lupine: " << progress);
+    }
+  }
   if (status >= 200 && status < 300) {
     return 0;
   }

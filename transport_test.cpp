@@ -173,7 +173,9 @@ struct mock_server {
           tunnel_request.push_back(byte);
         send(fd, tunnel, static_cast<int>(strlen(tunnel)),
              LUPINE_TEST_MSG_NOSIGNAL);
-        if (strncmp(tunnel, "HTTP/1.1 200 ", 13) != 0) {
+        // Interim (1xx) answers may come first: the tunnel opens if the
+        // script's final answer is a 200.
+        if (strstr(tunnel, "HTTP/1.1 200 ") == nullptr) {
           accepted = true;
           lupine_socket_close(fd);
           return;
@@ -471,6 +473,31 @@ void test_connection_library() {
           "the CONNECT and the HTTP/2 request carry the workload ID");
     lupine_test_unsetenv("LUPINE_WORKLOAD_ID");
     lupine_client_transport_close();
+  }
+  {
+    // Without LUPINE_CONNECT_PROGRESS the CONNECT doesn't ask for progress.
+    mock_server plain("0123456789abcdef0123456789abcdef", nullptr, AF_INET,
+                      "HTTP/1.1 200 OK\r\n\r\n");
+    check(open("http://127.0.0.1:" + plain.sock.port) == 0 &&
+              plain.tunnel_request.find("x-lupine-progress") == std::string::npos,
+          "by default the CONNECT doesn't ask for progress");
+    lupine_client_transport_close();
+  }
+  {
+    // A server that makes the CONNECT wait sends interim answers first; the
+    // client shows their progress and keeps waiting for the real one.
+    lupine_test_setenv("LUPINE_CONNECT_PROGRESS", "1");
+    mock_server waiting(
+        "0123456789abcdef0123456789abcdef", nullptr, AF_INET,
+        "HTTP/1.1 102 Processing\r\nLupine-Progress: waiting for a free GPU\r\n\r\n"
+        "HTTP/1.1 102 Processing\r\n\r\n"
+        "HTTP/1.1 200 OK\r\n\r\n");
+    check(open("http://127.0.0.1:" + waiting.sock.port) == 0 &&
+              waiting.tunnel_request.find("\r\nx-lupine-progress: 1\r\n") !=
+                  std::string::npos,
+          "the CONNECT says it reads progress, and interim answers are skipped");
+    lupine_client_transport_close();
+    lupine_test_unsetenv("LUPINE_CONNECT_PROGRESS");
   }
   {
     mock_server refusing(nullptr, nullptr, AF_INET,
