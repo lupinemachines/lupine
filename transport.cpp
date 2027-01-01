@@ -527,12 +527,28 @@ int open_tunnel(conn_t *conn, const lupine_client_endpoint &endpoint,
   if (!endpoint.workload_id.empty()) {
     request += "x-lupine-workload-id: " + endpoint.workload_id + "\r\n";
   }
+  // This client reads interim (1xx) answers and shows their progress, so a
+  // server that makes the CONNECT wait (for a free GPU, say) can say so.
+  request += "x-lupine-progress: 1\r\n";
   std::string head;
-  if (!send_all(conn, request + headers + "\r\n") ||
-      !receive_head(conn, &head)) {
+  if (!send_all(conn, request + headers + "\r\n")) {
     return -1;
   }
-  int status = head.compare(0, 7, "HTTP/1.") == 0 ? atoi(head.c_str() + 9) : 0;
+  int status = 0;
+  for (;;) {
+    if (!receive_head(conn, &head)) {
+      return -1;
+    }
+    status = head.compare(0, 7, "HTTP/1.") == 0 ? atoi(head.c_str() + 9) : 0;
+    if (status < 100 || status >= 200 || status == 101) {
+      break;
+    }
+    // An interim answer: the server is still working on the CONNECT.
+    const std::string progress = head_field(head, "lupine-progress");
+    if (!progress.empty()) {
+      LUPINE_LOG_ERROR("lupine: " << progress);
+    }
+  }
   if (status >= 200 && status < 300) {
     return 0;
   }

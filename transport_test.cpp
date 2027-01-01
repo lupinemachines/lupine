@@ -473,6 +473,20 @@ void test_connection_library() {
     lupine_client_transport_close();
   }
   {
+    // A server that makes the CONNECT wait sends interim answers first; the
+    // client shows their progress and keeps waiting for the real one.
+    mock_server waiting(
+        "0123456789abcdef0123456789abcdef", nullptr, AF_INET,
+        "HTTP/1.1 102 Processing\r\nLupine-Progress: waiting for a free GPU\r\n\r\n"
+        "HTTP/1.1 102 Processing\r\n\r\n"
+        "HTTP/1.1 200 OK\r\n\r\n");
+    check(open("http://127.0.0.1:" + waiting.sock.port) == 0 &&
+              waiting.tunnel_request.find("\r\nx-lupine-progress: 1\r\n") !=
+                  std::string::npos,
+          "the CONNECT says it reads progress, and interim answers are skipped");
+    lupine_client_transport_close();
+  }
+  {
     mock_server refusing(nullptr, nullptr, AF_INET,
                          "HTTP/1.1 403 Forbidden\r\nContent-Length: 15\r\n\r\n"
                          "not authorized\n");
