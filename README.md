@@ -431,6 +431,11 @@ workload ID too (see [Optional client id](#optional-client-id)). The library
 can also name the servers, with `lupine_client_servers_v1`, so that
 `LUPINE_SERVER` isn't needed.
 
+A service may hold a `CONNECT` until it can serve it. With
+`LUPINE_CONNECT_PROGRESS=1`, the client asks it to say why
+(`x-lupine-progress: 1`) and prints the `Lupine-Progress` field of each
+interim (1xx) answer to stderr while it waits. It is off by default.
+
 You can also use the local shell script to run your commands.
 
 ```
