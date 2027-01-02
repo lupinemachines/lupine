@@ -257,6 +257,7 @@ static lupine_capture_tracker &lupine_capture_resources() {
 }
 
 lupine_capture_id lupine_begin_stream_capture_resources(CUstream stream) {
+  stream = lupine_stream_key(stream);
   lupine_capture_id id = lupine_next_capture_id();
   auto &t = lupine_capture_resources();
   std::lock_guard<std::mutex> lock(t.mutex);
@@ -270,16 +271,23 @@ static lupine_capture_id lupine_captured_stream_resources(CUstream stream) {
   auto &t = lupine_capture_resources();
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0)
     return 0;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   auto it = t.stream_to_capture.find(stream);
   return it == t.stream_to_capture.end() ? 0 : it->second;
 }
 
+static void lupine_release_htod_capture_stream(lupine_capture_id capture_id,
+                                               bool erase_state);
+
 void lupine_discard_stream_capture_resources(lupine_capture_id capture_id) {
   if (capture_id != 0) {
-    auto &t = lupine_capture_resources();
-    std::lock_guard<std::mutex> lock(t.mutex);
-    t.erase_capture_locked(capture_id);
+    {
+      auto &t = lupine_capture_resources();
+      std::lock_guard<std::mutex> lock(t.mutex);
+      t.erase_capture_locked(capture_id);
+    }
+    lupine_release_htod_capture_stream(capture_id, true);
   }
 }
 
@@ -288,17 +296,22 @@ void lupine_finish_stream_capture_resources(CUstream stream, CUgraph graph,
   auto &t = lupine_capture_resources();
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0)
     return;
-  std::lock_guard<std::mutex> lock(t.mutex);
-  auto it = t.stream_to_capture.find(stream);
-  if (it == t.stream_to_capture.end() || it->second == 0)
-    return;
-  lupine_capture_id id = it->second;
-  t.erase_capture_locked(id);
-  if (success) {
-    t.graph_to_capture[graph] = id;
-    t.tracked_capture_graphs.store(t.graph_to_capture.size(),
-                                   std::memory_order_release);
+  stream = lupine_stream_key(stream);
+  lupine_capture_id id = 0;
+  {
+    std::lock_guard<std::mutex> lock(t.mutex);
+    auto it = t.stream_to_capture.find(stream);
+    if (it == t.stream_to_capture.end() || it->second == 0)
+      return;
+    id = it->second;
+    t.erase_capture_locked(id);
+    if (success) {
+      t.graph_to_capture[graph] = id;
+      t.tracked_capture_graphs.store(t.graph_to_capture.size(),
+                                     std::memory_order_release);
+    }
   }
+  lupine_release_htod_capture_stream(id, !success);
 }
 
 void lupine_record_event_capture_resources(CUevent event, CUstream stream) {
@@ -306,6 +319,7 @@ void lupine_record_event_capture_resources(CUevent event, CUstream stream) {
   if (t.active_stream_captures.load(std::memory_order_acquire) == 0 &&
       t.active_event_captures.load(std::memory_order_acquire) == 0)
     return;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   auto sit = t.stream_to_capture.find(stream);
   if (sit == t.stream_to_capture.end()) {
@@ -334,6 +348,7 @@ void lupine_wait_event_capture_resources(CUstream stream, CUevent event) {
   auto &t = lupine_capture_resources();
   if (t.active_event_captures.load(std::memory_order_acquire) == 0)
     return;
+  stream = lupine_stream_key(stream);
   std::lock_guard<std::mutex> lock(t.mutex);
   if (auto eit = t.event_to_capture.find(event);
       eit != t.event_to_capture.end() &&
@@ -1681,14 +1696,62 @@ struct lupine_htod_graph_state {
       const std::shared_ptr<lupine_htod_side_effect_ring> &ring)
       : execution(std::make_shared<lupine_htod_graph_execution>(ring)) {}
 
+  ~lupine_htod_graph_state() { destroy_capture_stream(); }
+
+  CUresult ensure_capture_stream(CUcontext context, CUstream *out) {
+    std::lock_guard<std::mutex> lock(callbacks_mutex);
+    if (capture_stream == nullptr) {
+      CUstreamCaptureMode mode = CU_STREAM_CAPTURE_MODE_RELAXED;
+      (void)cuThreadExchangeStreamCaptureMode(&mode);
+      CUresult result = cuStreamCreate(&capture_stream, CU_STREAM_NON_BLOCKING);
+      (void)cuThreadExchangeStreamCaptureMode(&mode);
+      if (result != CUDA_SUCCESS) {
+        capture_stream = nullptr;
+        return result;
+      }
+      capture_stream_context = context;
+    }
+    *out = capture_stream;
+    return CUDA_SUCCESS;
+  }
+
+  void destroy_capture_stream() {
+    CUstream stream = nullptr;
+    CUcontext context = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(callbacks_mutex);
+      stream = capture_stream;
+      context = capture_stream_context;
+      capture_stream = nullptr;
+      capture_stream_context = nullptr;
+    }
+    if (stream != nullptr) {
+      lupine_with_pushed_context(context,
+                                 [&] { (void)cuStreamDestroy_v2(stream); });
+    }
+  }
+
   std::shared_ptr<lupine_htod_graph_execution> execution;
   std::mutex callbacks_mutex;
   std::vector<std::shared_ptr<lupine_htod_callback_data>> callbacks;
+  CUstream capture_stream = nullptr;
+  CUcontext capture_stream_context = nullptr;
 };
 
 static auto &lupine_htod_graph_states() {
   return lupine_leaked<lupine_tracked_map<
       lupine_capture_id, std::shared_ptr<lupine_htod_graph_state>>>([] {});
+}
+
+static void lupine_release_htod_capture_stream(lupine_capture_id capture_id,
+                                               bool erase_state) {
+  std::shared_ptr<lupine_htod_graph_state> state;
+  if (lupine_htod_graph_states().find(capture_id, state)) {
+    state->destroy_capture_stream();
+    if (erase_state) {
+      lupine_htod_graph_states().erase(capture_id);
+    }
+  }
 }
 
 static std::shared_ptr<lupine_htod_graph_state> lupine_htod_graph_state_for(
@@ -2574,10 +2637,15 @@ static CUresult lupine_enqueue_client_htod_copy(
   lupine_capture_id capture_id = lupine_captured_stream_resources(stream);
   std::shared_ptr<lupine_htod_graph_state> graph_state;
   std::shared_ptr<lupine_htod_capture_events> capture_events;
+  CUstream transfer_stream = ring->transfer_stream();
   if (capture_id != 0) {
     graph_state = lupine_htod_graph_state_for(capture_id, ring);
     if (graph_state->execution->ring != ring) {
       return CUDA_ERROR_INVALID_CONTEXT;
+    }
+    result = graph_state->ensure_capture_stream(context, &transfer_stream);
+    if (result != CUDA_SUCCESS) {
+      return result;
     }
     result = lupine_make_htod_capture_events(context, capture_events);
     if (result != CUDA_SUCCESS) {
@@ -2585,8 +2653,7 @@ static CUresult lupine_enqueue_client_htod_copy(
     }
     result = cuEventRecord(capture_events->fork, stream);
     if (result == CUDA_SUCCESS) {
-      result =
-          cuStreamWaitEvent(ring->transfer_stream(), capture_events->fork, 0);
+      result = cuStreamWaitEvent(transfer_stream, capture_events->fork, 0);
     }
     if (result != CUDA_SUCCESS) {
       return result;
@@ -2595,8 +2662,7 @@ static CUresult lupine_enqueue_client_htod_copy(
     ring->acquire_execution();
     result = cuEventRecord(ring->ordering_event(), stream);
     if (result == CUDA_SUCCESS) {
-      result =
-          cuStreamWaitEvent(ring->transfer_stream(), ring->ordering_event(), 0);
+      result = cuStreamWaitEvent(transfer_stream, ring->ordering_event(), 0);
     }
     if (result != CUDA_SUCCESS) {
       ring->release_execution();
@@ -2611,12 +2677,11 @@ static CUresult lupine_enqueue_client_htod_copy(
     // The callback and its copy share one private stream. The callback only
     // fetches this bounded fragment, so it always returns without waiting for
     // CUDA; stream order then makes the filled slot visible to the copy.
-    result =
-        lupine_enqueue_htod_callback(graph_state, ring, copy, fragment,
-                                     capture_events, ring->transfer_stream());
+    result = lupine_enqueue_htod_callback(graph_state, ring, copy, fragment,
+                                          capture_events, transfer_stream);
     if (result == CUDA_SUCCESS) {
-      result = lupine_enqueue_htod_fragment(copy, fragment, ring,
-                                            ring->transfer_stream());
+      result =
+          lupine_enqueue_htod_fragment(copy, fragment, ring, transfer_stream);
     }
     if (result != CUDA_SUCCESS) {
       if (capture_id == 0) {
@@ -2630,7 +2695,7 @@ static CUresult lupine_enqueue_client_htod_copy(
 
   CUevent completion =
       capture_id == 0 ? ring->ordering_event() : capture_events->join;
-  result = cuEventRecord(completion, ring->transfer_stream());
+  result = cuEventRecord(completion, transfer_stream);
   if (result == CUDA_SUCCESS) {
     result = cuStreamWaitEvent(stream, completion, 0);
   }

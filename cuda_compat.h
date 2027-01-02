@@ -106,6 +106,7 @@ typedef struct CUkernel_st *CUkernel;
 typedef int CUlibraryOption;
 #define CU_LIBRARY_HOST_UNIVERSAL_FUNCTION_AND_DATA_TABLE ((CUlibraryOption)0)
 #define CU_LIBRARY_BINARY_IS_PRESERVED ((CUlibraryOption)1)
+#define CUDA_GRAPH_INSTANTIATE_FLAG_UPLOAD 2
 typedef struct CUDA_GRAPH_INSTANTIATE_PARAMS_st {
   unsigned long long flags;
   CUstream hUploadStream;
@@ -120,10 +121,20 @@ typedef struct CUgraphExecUpdateResultInfo_st {
   CUgraphNode errorNode;
 } CUgraphExecUpdateResultInfo;
 
+typedef int CUdriverProcAddressQueryResult;
+#define CU_GET_PROC_ADDRESS_SUCCESS 0
+#define CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND 1
+#define CU_GET_PROC_ADDRESS_VERSION_NOT_SUFFICIENT 2
+
 #ifdef LUPINE_CUDA_COMPAT_TYPES_ONLY
 #ifdef __cplusplus
 extern "C" {
 #endif
+CUresult cuStreamGetId(CUstream, unsigned long long *);
+CUresult cuGraphInstantiateWithParams(CUgraphExec *, CUgraph,
+                                      CUDA_GRAPH_INSTANTIATE_PARAMS *);
+CUresult cuGetProcAddress_v2(const char *, void **, int, cuuint64_t,
+                             CUdriverProcAddressQueryResult *);
 CUresult cuLibraryLoadData(CUlibrary *, const void *, CUjit_option *, void **,
                            unsigned int, CUlibraryOption *, void **,
                            unsigned int);
@@ -279,10 +290,9 @@ static inline CUresult cuGraphExecUpdate_v2(CUgraphExec, CUgraph,
 #endif
 #endif
 
-#if CUDA_VERSION < 12000
-typedef int CUdriverProcAddressQueryResult;
-#define CU_GET_PROC_ADDRESS_SUCCESS 0
-#define CU_GET_PROC_ADDRESS_SYMBOL_NOT_FOUND 1
+// CUgreenCtx was added in CUDA 12.4.
+#if CUDA_VERSION < 12040
+typedef struct CUgreenCtx_st *CUgreenCtx;
 #endif
 
 // cuKernelGetLibrary was added in CUDA 12.5.

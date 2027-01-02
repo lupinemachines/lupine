@@ -55,6 +55,9 @@ bool lupine_try_bulk_push(conn_t *conn, uint64_t copy_id, const void *data,
                           size_t bytes);
 // Whether a side-effect read source is device memory this client tracks.
 bool lupine_side_effect_source_is_device(const void *source);
+// Whether `ptr` refers to client host memory (not device or managed memory).
+bool lupine_ptr_is_host_memory(CUdeviceptr ptr);
+extern "C" CUresult lupine_ptds_reject_capture();
 bool lupine_prepare_mapped_host_pointer(CUdeviceptr pointer, bool *portable);
 void lupine_prepare_mapped_host_pointers(
     const uintptr_t *candidates, size_t count, bool *portable = nullptr,
