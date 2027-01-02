@@ -35,6 +35,7 @@
 #include "lupine_log.h"
 #include "monitoring.h"
 #include "process_handoff.h"
+#include "quota.h"
 #include "rpc.h"
 #include "rpc_server.h"
 #include "server_api.h"
@@ -152,6 +153,7 @@ lupine_reap_connection_children(std::unordered_set<pid_t> &children,
                        << child << " exited abnormally with status " << status);
     }
     lupine_monitoring_unregister_pid(child);
+    lupine_quota_unregister_pid(child);
     children.erase(child);
   }
   for (auto it = bulk_routes.begin(); it != bulk_routes.end();) {
@@ -174,6 +176,19 @@ struct lupine_lane {
   std::atomic<bool> done{false};
   std::thread worker;
 };
+
+static bool lupine_op_is_internal_lane(int op) {
+  if (op == LUPINE_HANDOFF_DRAIN_REQUEST || op == LUPINE_RPC_CLIENT_METADATA) {
+    return true;
+  }
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  if (op == LUPINE_RPC_lupineBulkChunk || op == LUPINE_RPC_lupineBulkRead ||
+      op == LUPINE_RPC_lupineDtohPush) {
+    return true;
+  }
+#endif
+  return false;
+}
 
 static int rpc_server_dispatch(conn_t *conn, int op) {
   LUPINE_TRACE_LOG("LUPINE server handling op " << op);
@@ -202,6 +217,24 @@ static int rpc_server_dispatch(conn_t *conn, int op) {
 
   // The registry holds only handlers of backends built into this server.
   static const char *const kBackendNames[] = {"CUDA", "NVML", "HIP", "NCCL"};
+  bool bypass_request_quota = lupine_op_is_internal_lane(op);
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  if (lupine_cuda_op_exempt_from_request_quota(op)) {
+    bypass_request_quota = true;
+  }
+#endif
+  lupine_quota_guard request_guard;
+  if (!bypass_request_quota && lupine_quota_enabled()) {
+    request_guard =
+        lupine_quota_acquire_guard(conn, LUPINE_QUOTA_OUTSTANDING_REQUESTS, 1);
+    if (!request_guard) {
+      LUPINE_LOG_ERROR(
+          "Closing session: per-session max_outstanding_requests quota "
+          "exceeded for op "
+          << op << ".");
+      return -1;
+    }
+  }
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   // Bulk sub-requests run under the gate entry of the copy RPC that waits on
   // them: chunks touch no CUDA state, and readers copy only between that RPC
@@ -216,7 +249,15 @@ static int rpc_server_dispatch(conn_t *conn, int op) {
     guard.emplace();
   }
 #endif
-  int result = found->handler(conn);
+  RequestHandler handler = found->handler;
+#ifdef LUPINE_BUILD_CUDA_BACKEND
+  if (lupine_quota_enabled() && found->backend == rpc_backend::cuda) {
+    if (RequestHandler quota_handler = lupine_cuda_quota_handler_lookup(op)) {
+      handler = quota_handler;
+    }
+  }
+#endif
+  int result = handler(conn);
   if (result >= 0)
     return 0;
   LUPINE_LOG_ERROR("Error handling "
@@ -247,10 +288,24 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
       LUPINE_LOG_ERROR("Too many active RPC lanes.");
       break;
     }
+    if (!bulk && lupine_quota_enabled()) {
+      // Bound idle open lanes before reading their first op while leaving room
+      // for internal control/DtoH-push lanes.
+      uint64_t lane_limit =
+          lupine_quota_effective_limit(&conn, LUPINE_QUOTA_LANES);
+      if (lane_limit != 0 && lanes.size() >= lane_limit + 2) {
+        lupine_quota_record_rejection(&conn, LUPINE_QUOTA_LANES);
+        LUPINE_LOG_ERROR(
+            "Closing session: per-session max_lanes quota exceeded.");
+        break;
+      }
+    }
 
     auto lane = std::make_shared<lupine_lane>();
     lane->id = stream_id;
     lane->worker = std::thread([&conn, lane, bulk]() {
+      lupine_quota_guard lane_guard;
+      bool lane_accounted = false;
       if (rpc_bind_http2_stream(&conn, lane->id) == 0) {
         while (!conn.closed) {
           int op = rpc_dispatch(&conn, 0);
@@ -266,6 +321,18 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
 #else
           (void)bulk;
 #endif
+          if (!bulk && !lane_accounted && lupine_quota_enabled() &&
+              !lupine_op_is_internal_lane(op)) {
+            lane_accounted = true;
+            lane_guard =
+                lupine_quota_acquire_guard(&conn, LUPINE_QUOTA_LANES, 1);
+            if (!lane_guard) {
+              LUPINE_LOG_ERROR(
+                  "Closing session: per-session max_lanes quota exceeded.");
+              rpc_shutdown_transport_socket(&conn);
+              break;
+            }
+          }
           if (rpc_server_dispatch(&conn, op) < 0) {
             // A failed async handler cannot satisfy another lane's prefix.
             rpc_shutdown_transport_socket(&conn);
@@ -279,6 +346,7 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
         }
         rpc_unbind_http2_stream(&conn);
       }
+      lane_guard.release();
       lane->done.store(true, std::memory_order_release);
     });
     lanes.emplace(stream_id, lane);
@@ -286,8 +354,12 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
 
   rpc_shutdown_transport_socket(&conn);
 #ifdef LUPINE_BUILD_CUDA_BACKEND
-  // The push lane waits for deliveries, not for the transport.
+  // The push lane and bulk copies wait for deliveries/chunks, not for the
+  // control transport.
   lupine_dtoh_wake(&conn);
+  if (!bulk) {
+    lupine_server_bulk_connection_lost();
+  }
 #endif
   for (auto &entry : lanes) {
     auto &lane = entry.second;
@@ -299,7 +371,13 @@ static void lupine_serve_lanes(conn_t &conn, bool bulk = false) {
 
 #ifndef _WIN32
 static void lupine_serve_bulk_connection(int fd,
-                                         rpc_http2_server_metadata metadata) {
+                                         rpc_http2_server_metadata metadata,
+                                         std::mutex *bulk_mutex,
+                                         std::unordered_set<int> *bulk_fds) {
+  auto untrack_fd = [&]() {
+    std::lock_guard<std::mutex> lock(*bulk_mutex);
+    bulk_fds->erase(fd);
+  };
   unsigned char preamble[LUPINE_BULK_PREAMBLE_BYTES];
   size_t consumed = 0;
   while (!metadata.bulk_tunnel && consumed < sizeof(preamble)) {
@@ -308,6 +386,7 @@ static void lupine_serve_bulk_connection(int fd,
       continue;
     }
     if (n <= 0) {
+      untrack_fd();
       close(fd);
       return;
     }
@@ -318,6 +397,7 @@ static void lupine_serve_bulk_connection(int fd,
                                       LUPINE_BULK_PREAMBLE_MAGIC_BYTES) == 0) {
     lupine_server_serve_raw_bulk(fd);
     lupine_server_bulk_connection_lost();
+    untrack_fd();
     close(fd);
     return;
   }
@@ -334,6 +414,7 @@ static void lupine_serve_bulk_connection(int fd,
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   lupine_server_bulk_connection_lost();
 #endif
+  untrack_fd();
   rpc_conn_destroy(&conn);
 }
 #endif
@@ -376,6 +457,8 @@ int client_handler(lupine_socket_t connfd) {
   lupine_metrics_handler metrics = nullptr;
 #ifdef LUPINE_MONITORING_ENABLED
   metrics = lupine_monitoring_render_metrics;
+#else
+  metrics = lupine_quota_render_metrics;
 #endif
   if (lupine_connection_dispatch(connfd, &metadata, metrics) != 0) {
     lupine_socket_close(connfd);
@@ -406,10 +489,16 @@ int client_handler(lupine_socket_t connfd) {
     return lupine_client_handler_exit();
   }
   lupine_monitoring_register_child();
+  if (!lupine_quota_register_session(&conn, rpc_http2_workload_id(&conn))) {
+    LUPINE_LOG_ERROR("Rejecting client: unable to register quota session.");
+    rpc_conn_destroy(&conn);
+    return lupine_client_handler_exit();
+  }
 #ifdef LUPINE_BUILD_CUDA_BACKEND
   lupine_handoff_on_resume(&conn, lupine_checkpoint_resume_cuda_calls);
   if (!lupine_server_initialize_connection(&conn)) {
     LUPINE_LOG_ERROR("Error initializing per-connection CUDA state.");
+    lupine_quota_unregister_session(&conn);
     rpc_conn_destroy(&conn);
     return lupine_server_checkpoint_child_finish();
   }
@@ -421,27 +510,60 @@ int client_handler(lupine_socket_t connfd) {
   if (!lupine_server_checkpoint_connection_ready(
           rpc_http2_workload_id(&conn))) {
     LUPINE_LOG_ERROR("Failed to restore connection checkpoint.");
+    lupine_quota_unregister_session(&conn);
     rpc_conn_destroy(&conn);
     return lupine_server_checkpoint_child_finish();
   }
 #endif
 
 #ifndef _WIN32
+  std::mutex bulk_threads_mutex;
+  std::unordered_set<int> bulk_fds;
+  std::vector<std::thread> bulk_workers;
+  std::thread bulk_acceptor;
   if (lupine_child_bulk_fd >= 0) {
-    std::thread([metadata]() {
-      for (;;) {
-        int fd = lupine_ipc_recv_fd(lupine_child_bulk_fd);
-        if (fd < 0) {
-          return;
-        }
-        std::thread(lupine_serve_bulk_connection, fd, metadata).detach();
-      }
-    }).detach();
+    bulk_acceptor = std::thread(
+        [metadata, &bulk_threads_mutex, &bulk_fds, &bulk_workers]() {
+          for (;;) {
+            int fd = lupine_ipc_recv_fd(lupine_child_bulk_fd);
+            if (fd < 0) {
+              return;
+            }
+            std::lock_guard<std::mutex> lock(bulk_threads_mutex);
+            bulk_fds.insert(fd);
+            bulk_workers.emplace_back(lupine_serve_bulk_connection, fd,
+                                      metadata, &bulk_threads_mutex, &bulk_fds);
+          }
+        });
   }
 #endif
 
   lupine_shm_lanes_serve(&conn);
   lupine_serve_lanes(conn);
+
+#ifndef _WIN32
+  if (lupine_child_bulk_fd >= 0) {
+    (void)shutdown(lupine_child_bulk_fd, SHUT_RDWR);
+  }
+  if (bulk_acceptor.joinable()) {
+    bulk_acceptor.join();
+  }
+  {
+    std::vector<std::thread> workers_to_join;
+    {
+      std::lock_guard<std::mutex> lock(bulk_threads_mutex);
+      for (int fd : bulk_fds) {
+        (void)shutdown(fd, SHUT_RDWR);
+      }
+      workers_to_join.swap(bulk_workers);
+    }
+    for (auto &worker : workers_to_join) {
+      if (worker.joinable()) {
+        worker.join();
+      }
+    }
+  }
+#endif
 
   int checkpoint_result = 0;
 #ifdef LUPINE_BUILD_CUDA_BACKEND
@@ -450,6 +572,7 @@ int client_handler(lupine_socket_t connfd) {
   lupine_server_cleanup_connection(&conn);
   lupine_server_cleanup_identity_allocations(&conn);
 #endif
+  lupine_quota_unregister_session(&conn);
   rpc_conn_destroy(&conn);
   return checkpoint_result;
 }
@@ -550,10 +673,16 @@ static lupine_socket_t lupine_bind_listener(int family, int port) {
   return sockfd;
 }
 
-int lupine_server_main() {
+int lupine_server_main_with_args(int argc, char **argv) {
   int port = DEFAULT_PORT;
   if (lupine_socket_init() < 0) {
     LUPINE_LOG_ERROR("Socket initialization failed.");
+    exit(EXIT_FAILURE);
+  }
+
+  std::string quota_error;
+  if (!lupine_quota_initialize_from_env_and_args(argc, argv, &quota_error)) {
+    LUPINE_LOG_ERROR("Invalid quota configuration: " << quota_error);
     exit(EXIT_FAILURE);
   }
 
@@ -605,6 +734,7 @@ int lupine_server_main() {
 
   if (!lupine_monitoring_initialize()) {
     lupine_socket_close(sockfd);
+    lupine_quota_shutdown();
     exit(EXIT_FAILURE);
   }
 
@@ -615,6 +745,7 @@ int lupine_server_main() {
     LUPINE_LOG_ERROR("Failed to install server signal handlers.");
     lupine_socket_close(sockfd);
     lupine_monitoring_shutdown();
+    lupine_quota_shutdown();
     exit(EXIT_FAILURE);
   }
   std::unordered_set<pid_t> connection_children;
@@ -930,9 +1061,13 @@ int lupine_server_main() {
     break;
   }
   lupine_monitoring_shutdown();
+  lupine_quota_shutdown();
   return shutdown_result;
 #else
   lupine_monitoring_shutdown();
+  lupine_quota_shutdown();
   return 0;
 #endif
 }
+
+int lupine_server_main() { return lupine_server_main_with_args(0, nullptr); }

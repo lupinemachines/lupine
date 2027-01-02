@@ -302,6 +302,8 @@ void rpc_conn_init(conn_t *conn, lupine_socket_t connfd, int request_id) {
   conn->connfd = connfd;
   conn->request_id = request_id;
   conn->local_request_parity = request_id & 1;
+  conn->quota_slot = -1;
+  conn->quota_generation = 0;
   // Default-attribute initialization cannot fail on any supported platform.
   pthread_mutex_init(&conn->write_mutex, nullptr);
   pthread_mutex_init(&conn->call_mutex, nullptr);

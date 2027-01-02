@@ -32,6 +32,7 @@
 
 #include "lupine_log.h"
 #include "nvml_runtime.h"
+#include "quota.h"
 
 #define LUPINE_STRINGIFY_INNER(value) #value
 #define LUPINE_STRINGIFY(value) LUPINE_STRINGIFY_INNER(value)
@@ -91,8 +92,7 @@ public:
   explicit shared_mutex_lock(pthread_mutex_t *mutex)
       : mutex_(mutex != nullptr && lock_shared_mutex(mutex) ? mutex : nullptr) {
   }
-  shared_mutex_lock(shared_mutex_lock &&other) noexcept
-      : mutex_(other.mutex_) {
+  shared_mutex_lock(shared_mutex_lock &&other) noexcept : mutex_(other.mutex_) {
     other.mutex_ = nullptr;
   }
   ~shared_mutex_lock() {
@@ -229,29 +229,9 @@ registry_snapshot snapshot_registry() {
   return result;
 }
 
-std::string prometheus_escape(const char *value) {
-  std::string result;
-  if (value == nullptr) {
-    return result;
-  }
-  for (const unsigned char *cursor =
-           reinterpret_cast<const unsigned char *>(value);
-       *cursor != '\0'; ++cursor) {
-    if (*cursor == '\\') {
-      result += "\\\\";
-    } else if (*cursor == '"') {
-      result += "\\\"";
-    } else if (*cursor == '\n') {
-      result += "\\n";
-    } else if (*cursor >= 0x20 && *cursor != 0x7f) {
-      result.push_back(static_cast<char>(*cursor));
-    }
-  }
-  return result;
-}
-
 std::string label(const char *name, const std::string &value) {
-  return std::string(name) + "=\"" + prometheus_escape(value.c_str()) + "\"";
+  return std::string(name) + "=\"" +
+         lupine_quota_prometheus_escape(value.c_str()) + "\"";
 }
 
 class nvml_session {
@@ -928,6 +908,7 @@ std::string lupine_monitoring_render_metrics() {
           << entry.second.sm_percent << "\n";
     }
   }
+  out << lupine_quota_render_metrics();
   return out.str();
 }
 

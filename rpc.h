@@ -249,6 +249,8 @@ struct conn_t : rpc_write_builder {
   int local_request_parity;
   int logical_index;
   int closed;
+  int quota_slot;
+  uint64_t quota_generation;
   void *http2;
   // Lanes carried in memory shared with a peer on the same host, if any.
   void *shm_lanes;

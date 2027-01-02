@@ -49,6 +49,27 @@ int main() {
   registry->slots[0].state = registry->slots[1].state = kSlotFree;
   metrics = lupine_monitoring_render_metrics();
   assert(metrics.find("lupine_server_connection_info{") == std::string::npos);
+
+  // Verify quota metrics integrate cleanly into
+  // lupine_monitoring_render_metrics.
+  lupine_quota_config qcfg;
+  qcfg.defaults.set(LUPINE_QUOTA_GPU_MEMORY_BYTES, 1024);
+  assert(lupine_quota_initialize(qcfg));
+  conn_t qconn{};
+  rpc_conn_init(&qconn, LUPINE_INVALID_SOCKET, 1);
+  assert(lupine_quota_register_session(&qconn, "job:quota"));
+  assert(lupine_quota_try_acquire(&qconn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 512));
+  assert(!lupine_quota_try_acquire(&qconn, LUPINE_QUOTA_GPU_MEMORY_BYTES, 600));
+  metrics = lupine_monitoring_render_metrics();
+  assert(metrics.find("lupine_quota_enabled 1") != std::string::npos);
+  assert(metrics.find("identity=\"job:quota\"") != std::string::npos);
+  assert(metrics.find(
+             "lupine_quota_rejected_total{quota=\"gpu_memory_bytes\"} 1") !=
+         std::string::npos);
+  lupine_quota_unregister_session(&qconn);
+  rpc_conn_destroy(&qconn);
+  lupine_quota_shutdown();
+
   pthread_mutex_destroy(&registry->registry_mutex);
   delete registry;
   registry = nullptr;

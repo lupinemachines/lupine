@@ -103,11 +103,17 @@ void lupine_finish_graph_exec_update(CUgraphExec exec,
                                      lupine_htod_graph_binding *binding,
                                      CUresult result,
                                      CUgraphExecUpdateResultInfo *info);
+#include "quota.h"
+
 // Adds a node pushing an explicit graph copy's bytes after `copy`.
 CUresult lupine_graph_add_dtoh_push(conn_t *conn, CUgraph graph,
                                     CUgraphNode copy,
                                     const lupine_host_rows &client,
-                                    void *server_src);
+                                    void *server_src, size_t quota_bytes = 0);
+void lupine_evict_dtoh_staging_pool(conn_t *conn);
+lupine_quota_guard
+lupine_acquire_host_staging_guard(conn_t *conn, size_t bytes,
+                                  bool record_rejection = true);
 
 // Where a copy's host destination rows sit in client memory.
 inline lupine_host_rows
@@ -154,6 +160,7 @@ void lupine_server_note_context(conn_t *conn, CUcontext context,
                                 CUresult result, CUdevice primary_device);
 void lupine_server_prepare_context_destroy(conn_t *conn, CUcontext context);
 void lupine_server_prepare_primary_context(conn_t *conn, CUdevice device);
+CUcontext lupine_server_primary_context(conn_t *conn, CUdevice device);
 CUresult lupine_server_prepare_htod_capture(conn_t *conn);
 int lupine_write_lifecycle_response(conn_t *conn, int request_id,
                                     CUresult result);

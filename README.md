@@ -69,6 +69,117 @@ the mapping between client identity, the Lupine connection child, and the host
 PID reported by NVML. Values are collected when `/metrics` is requested, so
 the server does no background NVML polling.
 
+## Per-Session Resource Quotas
+
+Servers can enforce per-session resource limits so a single client cannot
+exhaust GPU memory, host staging memory, handles, RPC lanes, callbacks, sidecar
+objects, or concurrent in-flight requests for the entire host. All limits
+default to unlimited (`0`) with negligible fast-path overhead when unconfigured.
+
+### Configuration
+
+Limits can be configured with environment variables, a config file, CLI flags,
+or a combination of all three. Byte limits accept integer bytes or binary
+suffixes (`K`/`KiB`, `M`/`MiB`, `G`/`GiB`, `T`/`TiB`); `0` or `unlimited`
+disables a limit.
+
+Global default environment variables and CLI flags:
+
+| Quota | Environment variable | CLI flag |
+|---|---|---|
+| GPU device & managed memory | `LUPINE_QUOTA_GPU_MEMORY_BYTES` | `--quota-gpu-memory-bytes` |
+| Host pinned & staging memory | `LUPINE_QUOTA_HOST_STAGING_BYTES` | `--quota-host-staging-bytes` |
+| Tracked CUDA handles | `LUPINE_QUOTA_MAX_HANDLES` | `--quota-max-handles` |
+| Active RPC lanes | `LUPINE_QUOTA_MAX_LANES` | `--quota-max-lanes` |
+| Pending / registered callbacks | `LUPINE_QUOTA_MAX_CALLBACKS` | `--quota-max-callbacks` |
+| Sidecar objects (ioctl fds, shared host mappings) | `LUPINE_QUOTA_MAX_SIDECAR_OBJECTS` | `--quota-max-sidecar-objects` |
+| Concurrent in-flight RPC requests | `LUPINE_QUOTA_MAX_OUTSTANDING_REQUESTS` | `--quota-max-outstanding-requests` |
+
+Per-identity / per-workload-id overrides match the session's
+`x-lupine-workload-id` header (set by `LUPINE_WORKLOAD_ID` or
+`LUPINE_SERVER=<host>#<workload-id>`). Provide overrides through a config file
+(`LUPINE_QUOTA_CONFIG` or `--quota-config`), the `LUPINE_QUOTA_OVERRIDES`
+environment variable, or repeatable `--quota-override` CLI flags:
+
+```ini
+# quotas.conf
+[default]
+gpu_memory_bytes = 2GiB
+host_staging_bytes = 256MiB
+max_handles = 4096
+max_lanes = 64
+max_callbacks = 128
+max_sidecar_objects = 512
+max_outstanding_requests = 128
+
+[identity:team-a:*]
+gpu_memory_bytes = 512MiB
+max_handles = 256
+
+[identity:team-a:worker-0]
+gpu_memory_bytes = 1GiB
+max_lanes = unlimited
+```
+
+Inline override syntax separates rules with `;` and fields with `,`:
+
+```bash
+LUPINE_QUOTA_OVERRIDES="identity=job-123:worker-0,gpu_memory_bytes=512MiB,max_handles=256;identity=team-b:*,max_lanes=16" \
+  ./build/lupine_driver_server
+```
+
+Precedence:
+1. Global defaults: config file `[default]` < `LUPINE_QUOTA_*` env vars < `--quota-*` CLI flags.
+2. Identity overrides merge onto global defaults: wildcard prefix rules (longest matching `*`-suffixed prefix wins) < exact identity match. Explicitly specifying `0` or `unlimited` in an override lifts a global default for that resource.
+3. For identical patterns, config file < `LUPINE_QUOTA_OVERRIDES` < `--quota-override`.
+
+### Error Behavior and Cleanup
+
+Quota rejections fail explicitly without corrupting other sessions, and quota
+enforcement fails closed if configuration is invalid or the session registry is
+full. Session identity is bound immutably from the transport
+`x-lupine-workload-id` header at connection registration.
+
+- **GPU memory (`gpu_memory_bytes`)**: CUDA allocation APIs (including VMM
+  `cuMemCreate` / `cuMemMap` / `cuMemUnmap` and `cuGraphAddMemAllocNode`)
+  return `CUDA_ERROR_OUT_OF_MEMORY`, and `cuMemGetInfo` reports capacity and
+  free memory clamped to the session's effective GPU memory limit.
+- **Host staging memory (`host_staging_bytes`)**: `cuMemHostAlloc`,
+  `cuMemAllocHost`, and copy/graph staging allocations evict idle pooled DtoH
+  staging buffers first, then return `CUDA_ERROR_OUT_OF_MEMORY`.
+- **Tracked handles (`handles`)**: Context, stream, event, module, library,
+  link state, graph, array, pool, texture/surface, and external/imported
+  resource creation APIs return `CUDA_ERROR_OUT_OF_MEMORY`.
+- **Callbacks (`callbacks`)**: `cuLaunchHostFunc`, `cuStreamAddCallback`,
+  `cuLogsRegisterCallback`, and graph host nodes return
+  `CUDA_ERROR_LAUNCH_OUT_OF_RESOURCES` (surfaced at the next synchronize for
+  fire-and-forget calls).
+- **Sidecar objects (`sidecar_objects`)**: Device ioctl descriptor opens return
+  `EMFILE`, shareable IPC broker exports return `CUDA_ERROR_OUT_OF_MEMORY`, and
+  excess shared-host publications fall back cleanly.
+- **Active lanes (`lanes`) & outstanding requests (`outstanding_requests`)**:
+  Internal control/DtoH-push/bulk-worker lanes and free/destroy/teardown RPCs
+  are exempt. When a session exceeds `max_lanes` or `max_outstanding_requests`,
+  the server logs the quota violation, increments the rejection counter, and
+  closes the offending session's connection cleanly so blocked writers, async
+  ticket waiters, and bulk workers unwind immediately without deadlocking or
+  disrupting any other session.
+
+Accounting is released automatically on normal free/destroy/completion,
+context teardown/reset (including context-bound host allocations), request
+cancellation, client disconnect, and abrupt connection child crash cleanup
+(reaped via `SIGCHLD` in the server parent).
+
+### Quota Prometheus Metrics
+
+When `/metrics` is scraped, the server exports:
+- `lupine_quota_enabled` (gauge): `1` when any quota is configured, `0` otherwise.
+- `lupine_quota_dropped_sessions_total` (counter): Sessions rejected because the quota registry was full.
+- `lupine_quota_usage{identity,server_pid,session,quota}` (gauge): Current resource usage for each active session across all 7 quota dimensions.
+- `lupine_quota_limit{identity,server_pid,session,quota}` (gauge): Effective per-session limit (`0` = unlimited).
+- `lupine_quota_rejected_total{quota}` (counter): Cumulative server-wide operations rejected by quota type.
+- `lupine_quota_session_rejected_total{identity,quota}` (counter): Cumulative rejected operations per identity and quota type (persists monotonically across session disconnects and crashes; identities beyond the 4,096-entry table aggregate under `identity="__other__"`).
+
 ## Client compatibility
 
 The client is the CUDA driver API (`libcuda.so.1` / `libcuda.dylib` /

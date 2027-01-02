@@ -363,6 +363,11 @@ lupine_internal_target(lupine_ipc)
 target_include_directories(lupine_ipc PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(lupine_ipc PUBLIC Threads::Threads)
 
+add_library(lupine_quota STATIC ${CMAKE_CURRENT_SOURCE_DIR}/quota.cpp)
+lupine_internal_target(lupine_quota)
+target_include_directories(lupine_quota PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(lupine_quota PUBLIC Threads::Threads)
+
 if(LUPINE_BUILD_CUDA)
     add_library(lupine_cuda_checkpoint STATIC
         ${CMAKE_CURRENT_SOURCE_DIR}/checkpoint.cpp)
@@ -613,6 +618,7 @@ if(LUPINE_BUILD_SERVER)
         add_library(lupine_cuda_server STATIC
             ${CMAKE_CURRENT_SOURCE_DIR}/server_checkpoint.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/cuda_server.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/cuda_quota_handlers.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/cuda_server_memcpy.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/codegen/gen_cuda_server.cpp
         )
@@ -636,7 +642,7 @@ if(LUPINE_BUILD_SERVER)
                 -Wno-deprecated-declarations)
         endif()
         target_link_libraries(lupine_cuda_server PRIVATE
-            lupine_rpc_core lupine_cuda_checkpoint lupine_ipc
+            lupine_rpc_core lupine_cuda_checkpoint lupine_ipc lupine_quota
             lupine_cuda_smemcpy_module CUDA::cuda_driver)
 
         if(LUPINE_BUILD_NCCL)
@@ -689,7 +695,7 @@ if(LUPINE_BUILD_SERVER)
         ${CMAKE_CURRENT_SOURCE_DIR}/codegen
         ${CUDAToolkit_INCLUDE_DIRS})
     target_link_libraries(lupine_server_runtime PRIVATE
-        lupine_rpc_core lupine_ipc ${CMAKE_DL_LIBS})
+        lupine_rpc_core lupine_ipc lupine_quota ${CMAKE_DL_LIBS})
     if(LUPINE_BUILD_CUDA)
         target_compile_definitions(lupine_server_runtime PRIVATE
             LUPINE_BUILD_CUDA_BACKEND
@@ -840,11 +846,18 @@ if(BUILD_TESTING)
     lupine_scaled_timeout(ckpt_timeout 10)
     set_tests_properties(checkpoint_test PROPERTIES TIMEOUT ${ckpt_timeout})
 
+    add_executable(quota_test ${CMAKE_CURRENT_SOURCE_DIR}/quota_test.cpp)
+    target_link_libraries(quota_test PRIVATE lupine_quota lupine_rpc_core)
+    lupine_apply_sanitizer(quota_test)
+    add_test(NAME quota_test COMMAND quota_test)
+    lupine_scaled_timeout(quota_timeout 15)
+    set_tests_properties(quota_test PROPERTIES TIMEOUT ${quota_timeout})
+
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND LUPINE_BUILD_CUDA AND LUPINE_BUILD_NVML)
         add_executable(monitor_server_test monitor_server_test.cpp nvml_runtime.cpp)
         target_compile_definitions(monitor_server_test PRIVATE LUPINE_MONITORING_ENABLED)
         target_include_directories(monitor_server_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-        target_link_libraries(monitor_server_test PRIVATE lupine_rpc_core ${CMAKE_DL_LIBS})
+        target_link_libraries(monitor_server_test PRIVATE lupine_rpc_core lupine_quota ${CMAKE_DL_LIBS})
         lupine_apply_sanitizer(monitor_server_test)
         add_test(NAME monitor_server_test COMMAND monitor_server_test)
     endif()
@@ -892,7 +905,7 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
             device_ioctl_client.cpp device_ioctl_proxy.cpp
             device_ioctl_server.cpp)
         target_include_directories(device_ioctl_rpc_test PRIVATE ${CUDAToolkit_INCLUDE_DIRS})
-        target_link_libraries(device_ioctl_rpc_test PRIVATE lupine_rpc_core)
+        target_link_libraries(device_ioctl_rpc_test PRIVATE lupine_rpc_core lupine_quota)
         lupine_apply_sanitizer(device_ioctl_rpc_test)
         add_test(NAME device_ioctl_rpc_test COMMAND device_ioctl_rpc_test)
         set_tests_properties(device_ioctl_rpc_test PROPERTIES TIMEOUT 15)
