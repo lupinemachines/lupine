@@ -192,8 +192,14 @@ struct client_transport_state {
   std::atomic<bool> shutting_down{false};
 };
 
+std::atomic<client_transport_state *> transport_instance{nullptr};
+
 client_transport_state &transport() {
-  static auto *state = new client_transport_state;
+  static auto *state = [] {
+    auto *created = new client_transport_state;
+    transport_instance.store(created, std::memory_order_release);
+    return created;
+  }();
   return *state;
 }
 
@@ -1320,45 +1326,56 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
 } // namespace
 
 void lupine_client_transport_close() {
-  auto &state = transport();
-  if (pthread_mutex_lock(&state.mutex) != 0) {
+  auto *state = transport_instance.load(std::memory_order_acquire);
+  if (state == nullptr) {
     return;
   }
-  if (state.shutting_down) {
-    pthread_mutex_unlock(&state.mutex);
+  if (pthread_mutex_lock(&state->mutex) != 0) {
     return;
   }
-  close_opened_locked(state, state.count);
+  if (state->shutting_down) {
+    pthread_mutex_unlock(&state->mutex);
+    return;
+  }
+  close_opened_locked(*state, state->count);
 }
 
-unsigned int lupine_client_transport_size() { return transport().count; }
+unsigned int lupine_client_transport_size() {
+  auto *state = transport_instance.load(std::memory_order_acquire);
+  return state != nullptr ? state->count.load() : 0;
+}
 
 conn_t *lupine_client_transport_connection(unsigned int index) {
-  auto &state = transport();
-  return index < state.count ? &state.connections[index] : nullptr;
+  auto *state = transport_instance.load(std::memory_order_acquire);
+  return state != nullptr && index < state->count ? &state->connections[index]
+                                                  : nullptr;
 }
 
 const lupine_client_endpoint *
 lupine_client_transport_endpoint(unsigned int index) {
-  auto &state = transport();
-  return index < state.count ? &state.endpoints[index] : nullptr;
+  auto *state = transport_instance.load(std::memory_order_acquire);
+  return state != nullptr && index < state->count ? &state->endpoints[index]
+                                                  : nullptr;
 }
 
 void lupine_client_transport_retire_lane(uint64_t lane_id) {
-  auto &state = transport();
-  if (pthread_mutex_lock(&state.mutex) != 0) {
+  auto *state = transport_instance.load(std::memory_order_acquire);
+  if (state == nullptr) {
+    return;
+  }
+  if (pthread_mutex_lock(&state->mutex) != 0) {
     return;
   }
   std::array<conn_t *, kTransportCapacity> active = {};
   unsigned int count = 0;
-  if (!state.shutting_down) {
-    for (unsigned int i = 0; i < state.count; ++i) {
-      if (!state.connections[i].closed) {
-        active[count++] = &state.connections[i];
+  if (!state->shutting_down) {
+    for (unsigned int i = 0; i < state->count; ++i) {
+      if (!state->connections[i].closed) {
+        active[count++] = &state->connections[i];
       }
     }
   }
-  pthread_mutex_unlock(&state.mutex);
+  pthread_mutex_unlock(&state->mutex);
 
   for (unsigned int i = 0; i < count; ++i) {
     rpc_write_lane_termination(active[i], lane_id);

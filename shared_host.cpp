@@ -56,7 +56,10 @@ struct published {
 };
 
 std::mutex published_mutex;
-std::unordered_map<uintptr_t, published> published_fds;
+std::unordered_map<uintptr_t, published> &published_fds() {
+  static auto *fds = new std::unordered_map<uintptr_t, published>();
+  return *fds;
+}
 std::atomic<bool> channel_active{false};
 
 socklen_t abstract_address(const char *name, sockaddr_un *address) {
@@ -92,8 +95,9 @@ void serve_channel(int channel) {
     }
     // Held while sending, so a free cannot close the fd mid-send.
     std::lock_guard<std::mutex> lock(published_mutex);
-    auto it = published_fds.find(static_cast<uintptr_t>(asked.address));
-    bool found = it != published_fds.end() && it->second.bytes >= asked.bytes;
+    auto &fds = published_fds();
+    auto it = fds.find(static_cast<uintptr_t>(asked.address));
+    bool found = it != fds.end() && it->second.bytes >= asked.bytes;
     reply answer = {found ? 0 : -1};
     if (!lupine_ipc::send_message(channel, answer,
                                   found ? it->second.fd : -1)) {
@@ -221,7 +225,7 @@ int lupine_shared_host_create(size_t bytes) {
 
 void lupine_shared_host_publish(uintptr_t address, size_t bytes, int fd) {
   std::lock_guard<std::mutex> lock(published_mutex);
-  auto inserted = published_fds.emplace(address, published{bytes, fd});
+  auto inserted = published_fds().emplace(address, published{bytes, fd});
   if (!inserted.second) {
     close(inserted.first->second.fd);
     inserted.first->second = {bytes, fd};
@@ -230,10 +234,11 @@ void lupine_shared_host_publish(uintptr_t address, size_t bytes, int fd) {
 
 void lupine_shared_host_forget(uintptr_t address) {
   std::lock_guard<std::mutex> lock(published_mutex);
-  auto it = published_fds.find(address);
-  if (it != published_fds.end()) {
+  auto &fds = published_fds();
+  auto it = fds.find(address);
+  if (it != fds.end()) {
     close(it->second.fd);
-    published_fds.erase(it);
+    fds.erase(it);
   }
 }
 
