@@ -1048,8 +1048,7 @@ extern "C" CUresult cuInit(unsigned int flags) {
     return first_error;
   }
   // A server is configured, or a connection library may name one.
-  return getenv("LUPINE_SERVER") != nullptr ||
-                 getenv("LUPINE_CONNECTION_LIBRARY") != nullptr
+  return lupine_client_transport_has_configured_server()
              ? CUDA_ERROR_DEVICE_UNAVAILABLE
              : CUDA_ERROR_NO_DEVICE;
 }
@@ -7682,6 +7681,48 @@ static void *lupine_lookup_shim_symbol(const char *symbol) {
   return lupine_get_unsupported_stub(symbol);
 }
 
+#ifdef _WIN32
+extern "C" CUresult lupine_gen_cuDeviceGetLuid(char *luid,
+                                               unsigned int *deviceNodeMask,
+                                               CUdevice dev);
+
+// Shared by both direct DLL exports and cuGetProcAddress: Windows CUDA Runtime
+// requires cuDeviceGetLuid to succeed for non-TCC devices, whereas Linux
+// servers return CUDA_ERROR_NOT_SUPPORTED. Synthesize a deterministic 8-byte
+// LUID from the remote GPU UUID only when the server returns NOT_SUPPORTED.
+extern "C" CUresult cuDeviceGetLuid(char *luid, unsigned int *deviceNodeMask,
+                                    CUdevice dev) {
+  CUresult rc = lupine_gen_cuDeviceGetLuid(luid, deviceNodeMask, dev);
+  if (rc != CUDA_ERROR_NOT_SUPPORTED) {
+    return rc;
+  }
+  if (luid != nullptr) {
+    CUuuid uuid = {};
+    if (cuDeviceGetUuid_v2(&uuid, dev) == CUDA_SUCCESS) {
+      memcpy(luid, uuid.bytes, 8);
+    } else {
+      memset(luid, 0, 8);
+      uint32_t tag = 0x4c555000u ^ static_cast<uint32_t>(dev + 1);
+      memcpy(luid, &tag, sizeof(tag));
+    }
+    bool all_zero = true;
+    for (int i = 0; i < 8; ++i) {
+      if (luid[i] != 0) {
+        all_zero = false;
+        break;
+      }
+    }
+    if (all_zero) {
+      luid[0] = 1;
+    }
+  }
+  if (deviceNodeMask != nullptr) {
+    *deviceNodeMask = 1u;
+  }
+  return CUDA_SUCCESS;
+}
+#endif
+
 CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
                              cuuint64_t flags,
                              CUdriverProcAddressQueryResult *symbolStatus) {
@@ -7774,6 +7815,12 @@ CUresult cuGetProcAddress_v2(const char *symbol, void **pfn, int cudaVersion,
   }
   if (cudaVersion >= 12020 && match("cuMemAdvise")) {
     return finish(reinterpret_cast<void *>(&cuMemAdvise_v2));
+  }
+#endif
+
+#ifdef _WIN32
+  if (match("cuDeviceGetLuid")) {
+    return finish(reinterpret_cast<void *>(&cuDeviceGetLuid));
   }
 #endif
 
