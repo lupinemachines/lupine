@@ -258,6 +258,7 @@ struct conn_t : rpc_write_builder {
   // Copies can outlive the session that owns the shared mapping.
   std::shared_ptr<struct lupine_shared_staging> shared_staging;
   void *tls_session; // SSL* for https:// client connections; otherwise null.
+  std::string tls_version; // Negotiated TLS protocol version (e.g. "TLSv1.3").
   // The workload ID a client connection identifies itself with, if any.
   std::string workload_id;
   // On an auxiliary HTTP/2 connection, identify the main session to join.
@@ -565,6 +566,26 @@ extern std::string rpc_http2_peer_bulk_tunnel(conn_t *conn);
 extern const char *rpc_http2_peer_shared_host(conn_t *conn);
 // The arena window the peer stated it can host. False when it stated none.
 extern bool rpc_http2_peer_va_window(conn_t *conn, lupine_va_window *window);
+// Point-in-time read-only snapshot of an HTTP/2 connection's negotiated state
+// and coarse health/drain flags. Safe to call without sending any RPC.
+struct rpc_http2_connection_info {
+  bool active = false;
+  bool transport_failed = false;
+  bool checkpoint_pending = false;
+  bool requests_paused = false;
+  bool has_bulk_token = false;
+  bool bulk_raw = false;
+  bool has_bulk_tunnel = false;
+  bool has_shared_host = false;
+  bool zstd_enabled = false;
+  int response_status = 0;
+  std::string backend_version;
+};
+extern bool rpc_http2_get_connection_info(conn_t *conn,
+                                          rpc_http2_connection_info *out);
+// Monotonic counter incremented when any HTTP/2 connection transitions health
+// or checkpoint/drain state.
+extern uint64_t rpc_http2_state_generation();
 // Returns -1 on failure, 0 for an RPC connection, and a positive value when
 // the HTTP layer has already handled the request.
 extern int

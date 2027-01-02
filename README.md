@@ -54,6 +54,28 @@ Inside the client container, `LD_LIBRARY_PATH=/opt/lupine/lib` is already set,
 so CUDA driver users pick up the LUPINE `libcuda.so.1` shim and NVML users such
 as `nvidia-smi` pick up the LUPINE `libnvidia-ml.so.1` shim automatically.
 
+## Session Topology & Health
+
+Applications and operators can inspect the process's virtual GPU topology,
+negotiated transport capabilities, TLS/connection status, locality, and coarse
+health/drain state via `Session.info()` or `lupine.info()` in Python (no
+PyTorch dependency) or via `lupine_session_info_capture_v1()` /
+`lupine_session_info_free_v1()` in [`client_api.h`](client_api.h):
+
+```python
+import lupine
+
+with lupine.connect(host=["gpu-a:14833", "gpu-b:14833"]) as session:
+    snap = session.info()
+    print(snap.health, snap.generation, snap.to_dict())
+```
+
+Each call returns an immutable point-in-time snapshot; call `info()` again
+after a drain, disconnect, or reconnect and compare `generation` to observe
+changes. Sensitive infrastructure details (URL credentials, auth headers, bulk
+and tunnel tokens, shared-memory socket paths, workload IDs, and raw VA arena
+pointers) are omitted.
+
 ## Prometheus Metrics
 
 Linux servers built with CUDA and NVML expose Prometheus metrics on the RPC

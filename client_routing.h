@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 #define LUPINE_CUDA_COMPAT_TYPES_ONLY
 #include "cuda_compat.h"
@@ -31,8 +32,24 @@ lupine_route lupine_route_from_identity(int route_id);
 // Only then can a module or library handle be used on a route other than the
 // one that loaded it.
 bool lupine_devices_span_routes();
-CUresult lupine_set_current_context_on_route(lupine_route route, CUcontext ctx);
 bool lupine_local_cuda_available();
+bool lupine_cuda_is_initialized();
+
+struct lupine_virtual_device_mapping {
+  uint32_t virtual_index = 0;
+  bool local = false;
+  int32_t conn_index = -1; // Transport connection index, or -1 if local
+  int32_t backend_device_index = 0;
+  CUdevice route_device = 0;
+};
+
+// Returns a point-in-time copy of CUDA's immutable virtual device table. When
+// allow_connect is false, returns only an already-populated table without
+// dialing or running RPCs.
+std::vector<lupine_virtual_device_mapping>
+lupine_snapshot_virtual_devices(bool allow_connect);
+uint64_t lupine_device_table_generation();
+CUresult lupine_set_current_context_on_route(lupine_route route, CUcontext ctx);
 extern "C" CUcontext lupine_current_context_hint();
 CUcontext lupine_default_context_hint_value();
 CUcontext lupine_global_default_context_hint_value();

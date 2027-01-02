@@ -177,19 +177,53 @@ struct shared_channel {
   }
 };
 
+struct bulk_lane_summary {
+  std::atomic<unsigned int> count{0};
+  std::atomic<bool> failed{false};
+  std::atomic<bool> raw{false};
+  std::atomic<bool> tunneled{false};
+};
+
+struct configured_server_slot {
+  lupine_client_endpoint endpoint;
+  int conn_index = -1; // -1 if the endpoint failed to dial
+};
+
+struct pthread_mutex_guard {
+  pthread_mutex_t *m = nullptr;
+  explicit pthread_mutex_guard(pthread_mutex_t *mutex) : m(mutex) {
+    if (m != nullptr && pthread_mutex_lock(m) != 0) {
+      m = nullptr;
+    }
+  }
+  ~pthread_mutex_guard() {
+    if (m != nullptr) {
+      pthread_mutex_unlock(m);
+    }
+  }
+  explicit operator bool() const { return m != nullptr; }
+  pthread_mutex_guard(const pthread_mutex_guard &) = delete;
+  pthread_mutex_guard &operator=(const pthread_mutex_guard &) = delete;
+};
+
 struct client_transport_state {
   lupine_client_transport_config config;
   pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
   pthread_cond_t teardown_cv = PTHREAD_COND_INITIALIZER;
   std::array<conn_t, kTransportCapacity> connections = {};
   std::array<lupine_client_endpoint, kTransportCapacity> endpoints;
+  std::vector<configured_server_slot> configured_servers;
   std::array<lupine_bulk_lanes, kTransportCapacity> bulk = {};
+  std::array<bulk_lane_summary, kTransportCapacity> bulk_summary = {};
   std::array<bool, kTransportCapacity> bulk_dialed = {};
   std::array<bool, kTransportCapacity> bulk_dialing = {};
   std::array<shared_channel, kTransportCapacity> shared;
   std::array<std::thread, kTransportCapacity> checkpoint_threads;
+  unsigned int active_pins = 0; // protected by mutex
   std::atomic<unsigned int> count{0};
   std::atomic<bool> shutting_down{false};
+  std::atomic<uint64_t> open_generation{0};
+  std::atomic<uint64_t> state_generation{0};
 };
 
 client_transport_state &transport() {
@@ -409,6 +443,10 @@ int initialize_tls(conn_t *conn, const lupine_client_endpoint &endpoint) {
       SSL_set_fd(session, static_cast<int>(conn->connfd)) == 1 &&
       SSL_connect(session) == 1) {
     conn->tls_session = session;
+    const char *version = SSL_get_version(session);
+    if (version != nullptr) {
+      conn->tls_version = version;
+    }
     return 0;
   }
   if (session != nullptr) {
@@ -772,6 +810,7 @@ int connect_endpoint(client_transport_state &state,
   }
   rpc_conn_init(conn, dialed.connfd, 0);
   conn->tls_session = dialed.tls_session;
+  conn->tls_version = std::move(dialed.tls_version);
   conn->workload_id = endpoint.workload_id;
   conn->logical_index = static_cast<int>(index);
   conn->w_offset = state.config.w_offset;
@@ -842,7 +881,10 @@ int connect_endpoint(client_transport_state &state,
   state.endpoints[index] = endpoint;
   if (endpoint.tls && endpoint.connect_headers &&
       !endpoint.workload_id.empty()) {
-    state.bulk[index].tunneled = rpc_http2_peer_bulk_tunnel(conn).size() == 32;
+    bool tunneled = rpc_http2_peer_bulk_tunnel(conn).size() == 32;
+    state.bulk[index].tunneled = tunneled;
+    state.bulk_summary[index].tunneled.store(tunneled,
+                                             std::memory_order_release);
   }
   attach_shm_lanes(state, index, conn);
   if (state.config.connection_kind != nullptr &&
@@ -1020,7 +1062,16 @@ void dial_bulk_lanes(client_transport_state &state, conn_t *conn,
   if (lanes.failed || conn->closed || state.shutting_down) {
     shutdown_bulk_locked(lanes);
   }
-  bool empty = lanes.count == 0;
+  const bool empty = lanes.count == 0;
+  // Dialing was attempted (count > 0); landing with 0 usable lanes is a failure.
+  const bool degraded = lanes.failed || empty;
+  state.bulk_summary[index].raw.store(lanes.raw, std::memory_order_release);
+  state.bulk_summary[index].tunneled.store(lanes.tunneled,
+                                           std::memory_order_release);
+  state.bulk_summary[index].failed.store(degraded, std::memory_order_release);
+  state.bulk_summary[index].count.store(degraded ? 0 : lanes.count,
+                                        std::memory_order_release);
+  state.state_generation.fetch_add(1, std::memory_order_acq_rel);
   pthread_mutex_unlock(&lanes.mutex);
   if (empty) {
     LUPINE_LOG_DEBUG("No bulk connections to " << state.endpoints[index].label
@@ -1179,6 +1230,8 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
 #ifdef _WIN32
   pin_current_module_once();
 #endif
+  std::vector<configured_server_slot> configured;
+  configured.reserve(endpoints.size());
   unsigned int opened = 0;
   for (const auto &endpoint : endpoints) {
     if (opened == kTransportCapacity) {
@@ -1186,10 +1239,13 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
       break;
     }
     if (connect_endpoint(state, endpoint, opened) == 0) {
+      configured.push_back({endpoint, static_cast<int>(opened)});
       ++opened;
     } else if (config.strict_endpoints) {
       close_opened_locked(state, opened);
       return -1;
+    } else {
+      configured.push_back({endpoint, -1});
     }
   }
   if (opened == 0) {
@@ -1197,7 +1253,10 @@ int lupine_client_transport_open(const lupine_client_transport_config &config,
     pthread_mutex_unlock(&state.mutex);
     return -1;
   }
+  state.configured_servers = std::move(configured);
   state.count = opened;
+  state.open_generation.fetch_add(1, std::memory_order_acq_rel);
+  state.state_generation.fetch_add(1, std::memory_order_acq_rel);
   pthread_mutex_unlock(&state.mutex);
   return 0;
 }
@@ -1242,7 +1301,25 @@ void lupine_client_transport_shutdown_bulk(conn_t *conn) {
     return;
   }
   shutdown_bulk_locked(lanes);
+  state.bulk_summary[index].failed.store(true, std::memory_order_release);
+  state.bulk_summary[index].count.store(0, std::memory_order_release);
+  state.state_generation.fetch_add(1, std::memory_order_acq_rel);
   pthread_mutex_unlock(&lanes.mutex);
+}
+
+void lupine_client_transport_note_bulk_failed(lupine_bulk_lanes *lanes) {
+  if (lanes == nullptr) {
+    return;
+  }
+  lanes->failed = true;
+  auto &state = transport();
+  const auto *base = state.bulk.data();
+  if (lanes >= base && lanes < base + kTransportCapacity) {
+    const auto index = static_cast<unsigned int>(lanes - base);
+    state.bulk_summary[index].failed.store(true, std::memory_order_release);
+    state.bulk_summary[index].count.store(0, std::memory_order_release);
+    state.state_generation.fetch_add(1, std::memory_order_acq_rel);
+  }
 }
 
 void lupine_client_transport_close_connection(conn_t *conn) {
@@ -1255,6 +1332,7 @@ void lupine_client_transport_close_connection(conn_t *conn) {
   }
   lupine_client_transport_shutdown_bulk(conn);
   rpc_shutdown_transport_socket(conn);
+  state.state_generation.fetch_add(1, std::memory_order_acq_rel);
 }
 
 namespace {
@@ -1262,10 +1340,16 @@ namespace {
 void close_opened_locked(client_transport_state &state, unsigned int count) {
   state.shutting_down = true;
   state.count = 0;
+  state.configured_servers.clear();
+  state.open_generation.fetch_add(1, std::memory_order_acq_rel);
+  state.state_generation.fetch_add(1, std::memory_order_acq_rel);
   for (unsigned int i = 0; i < count; ++i) {
     lupine_client_transport_close_connection(&state.connections[i]);
   }
-  while (std::any_of(state.bulk_dialing.begin(), state.bulk_dialing.end(),
+  // Wait for any in-flight bulk dials or pinned metadata probes to finish
+  // after socket shutdown wakes them, before destroying connections below.
+  while (state.active_pins != 0 ||
+         std::any_of(state.bulk_dialing.begin(), state.bulk_dialing.end(),
                      [](bool dialing) { return dialing; })) {
     pthread_cond_wait(&state.teardown_cv, &state.mutex);
   }
@@ -1302,6 +1386,10 @@ void close_opened_locked(client_transport_state &state, unsigned int count) {
     lanes.failed = false;
     lanes.raw = false;
     lanes.tunneled = false;
+    state.bulk_summary[i].count.store(0, std::memory_order_release);
+    state.bulk_summary[i].failed.store(false, std::memory_order_release);
+    state.bulk_summary[i].raw.store(false, std::memory_order_release);
+    state.bulk_summary[i].tunneled.store(false, std::memory_order_release);
     pthread_mutex_unlock(&lanes.mutex);
     state.shared[i].reset();
     state.bulk_dialed[i] = false;
@@ -1342,6 +1430,81 @@ const lupine_client_endpoint *
 lupine_client_transport_endpoint(unsigned int index) {
   auto &state = transport();
   return index < state.count ? &state.endpoints[index] : nullptr;
+}
+
+uint64_t lupine_client_transport_open_generation() {
+  return transport().open_generation.load(std::memory_order_acquire);
+}
+
+uint64_t lupine_client_transport_state_generation() {
+  return transport().state_generation.load(std::memory_order_acquire);
+}
+
+std::vector<lupine_client_server_snapshot>
+lupine_client_transport_snapshot_servers() {
+  std::vector<lupine_client_server_snapshot> servers;
+  auto &state = transport();
+  pthread_mutex_guard lock(&state.mutex);
+  if (!lock || state.shutting_down) {
+    return servers;
+  }
+  const unsigned int conn_count = state.count.load(std::memory_order_acquire);
+  servers.reserve(state.configured_servers.size());
+  for (size_t i = 0; i < state.configured_servers.size(); ++i) {
+    const auto &slot = state.configured_servers[i];
+    lupine_client_server_snapshot snap;
+    snap.index = static_cast<unsigned int>(i);
+    snap.conn_index = slot.conn_index;
+    snap.endpoint = slot.endpoint;
+    snap.tls_enabled = slot.endpoint.tls;
+    if (slot.conn_index >= 0 &&
+        static_cast<unsigned int>(slot.conn_index) < conn_count) {
+      const auto ci = static_cast<unsigned int>(slot.conn_index);
+      conn_t *conn = &state.connections[ci];
+      snap.closed = __atomic_load_n(&conn->closed, __ATOMIC_ACQUIRE) != 0;
+      snap.tls_enabled = snap.endpoint.tls || conn->tls_session != nullptr;
+      snap.tls_version = conn->tls_version;
+      snap.shm_lanes_attached =
+          __atomic_load_n(&conn->shm_lanes, __ATOMIC_ACQUIRE) != nullptr;
+      snap.hairpin = conn->hairpin;
+      {
+        std::lock_guard<std::mutex> slock(state.shared[ci].mutex);
+        snap.shared_host_active = state.shared[ci].fd >= 0;
+      }
+      snap.bulk_failed =
+          state.bulk_summary[ci].failed.load(std::memory_order_acquire);
+      snap.bulk_raw =
+          state.bulk_summary[ci].raw.load(std::memory_order_acquire);
+      snap.bulk_tunneled =
+          state.bulk_summary[ci].tunneled.load(std::memory_order_acquire);
+      snap.bulk_lane_count =
+          state.bulk_summary[ci].count.load(std::memory_order_acquire);
+      snap.va_arena_bytes = conn->va_size;
+      rpc_http2_get_connection_info(conn, &snap.h2);
+    }
+    servers.push_back(std::move(snap));
+  }
+  return servers;
+}
+
+conn_t *lupine_client_transport_pin_connection(unsigned int conn_index) {
+  auto &state = transport();
+  pthread_mutex_guard lock(&state.mutex);
+  if (!lock || state.shutting_down ||
+      conn_index >= state.count.load(std::memory_order_acquire)) {
+    return nullptr;
+  }
+  ++state.active_pins;
+  return &state.connections[conn_index];
+}
+
+void lupine_client_transport_unpin_connection() {
+  auto &state = transport();
+  pthread_mutex_guard lock(&state.mutex);
+  if (lock && state.active_pins > 0 && --state.active_pins == 0 &&
+      state.shutting_down) {
+    pthread_cond_broadcast(&state.teardown_cv);
+  }
 }
 
 void lupine_client_transport_retire_lane(uint64_t lane_id) {

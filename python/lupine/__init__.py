@@ -30,6 +30,13 @@ from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
+from ._info import (
+    DeviceInfo,
+    NegotiatedCapabilities,
+    ServerInfo,
+    SessionInfo,
+)
+
 DEFAULT_PORT = 14833
 
 
@@ -194,6 +201,25 @@ class Session:
             )
         return torch.device(self._device_type(), range(count)[index])
 
+    def info(self, *, connect: bool = True) -> SessionInfo:
+        """Return a point-in-time snapshot of session topology and server health.
+
+        Does not require PyTorch. Each call returns an immutable
+        :class:`SessionInfo` snapshot; call ``info()`` again after a reconnect,
+        drain, or topology change and compare ``generation`` to observe updates.
+
+        Pass ``connect=False`` to inspect only already-open state without
+        dialing new server connections.
+        """
+
+        if self.servers and not self._loaded and not _native_loaded():
+            raise LupineError(
+                "Session is not active; use 'with lupine.connect(...) as s:'."
+            )
+        from . import _info
+
+        return _info.capture(connect=connect)
+
 
 def _native_loaded() -> bool:
     from . import _backend, _native
@@ -237,6 +263,21 @@ def devices() -> list[Any]:
     return [torch.device("cuda", index) for index in range(count)]
 
 
+def info(*, connect: bool = True) -> SessionInfo:
+    """Return a point-in-time snapshot of the process's LUPINE session state.
+
+    Works both after :func:`connect` and in processes launched with preloaded
+    LUPINE shims (such as ``lupine run``). Loads packaged native shims lazily
+    if they are not already loaded.
+    """
+
+    from . import _info, _native
+
+    if _native.driver_handle() is None:
+        _native.load(missing_ok=True)
+    return _info.capture(connect=connect)
+
+
 def servers() -> tuple[str, ...]:
     """Return configured LUPINE servers from ``LUPINE_SERVER``."""
 
@@ -267,10 +308,15 @@ def libdir() -> Any:
 
 __all__ = [
     "DEFAULT_PORT",
+    "DeviceInfo",
     "LupineError",
+    "NegotiatedCapabilities",
+    "ServerInfo",
     "Session",
+    "SessionInfo",
     "connect",
     "devices",
+    "info",
     "is_configured",
     "libdir",
     "load_native",

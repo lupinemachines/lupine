@@ -4,6 +4,7 @@
 #include "rpc.h"
 
 #include <string>
+#include <vector>
 
 #if defined(__GNUC__) && !defined(_WIN32)
 #define LUPINE_TRANSPORT_INTERNAL __attribute__((visibility("hidden")))
@@ -83,6 +84,10 @@ LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_close_connection(conn_t *conn);
 LUPINE_TRANSPORT_INTERNAL void
 lupine_client_transport_shutdown_bulk(conn_t *conn);
+// Marks `lanes` failed (caller holds lanes->mutex), updating the observable
+// bulk-lane health summary and bumping the transport state generation.
+LUPINE_TRANSPORT_INTERNAL void
+lupine_client_transport_note_bulk_failed(lupine_bulk_lanes *lanes);
 LUPINE_TRANSPORT_INTERNAL unsigned int lupine_client_transport_size();
 LUPINE_TRANSPORT_INTERNAL conn_t *
 lupine_client_transport_connection(unsigned int index);
@@ -102,6 +107,42 @@ lupine_client_transport_shared_host(conn_t *conn);
 LUPINE_TRANSPORT_INTERNAL int
 lupine_client_transport_shared_host_fd(conn_t *conn, uintptr_t address,
                                        size_t bytes);
+
+// Point-in-time snapshot of one configured server in the transport pool.
+// Holds pure value fields (no raw conn_t* pointers) captured under the
+// transport mutex; conn_index is -1 for endpoints that failed to dial.
+struct lupine_client_server_snapshot {
+  unsigned int index = 0; // 0-based configured server order
+  int conn_index = -1;    // Active connection slot, or -1 if dial failed
+  lupine_client_endpoint endpoint;
+  bool closed = true;
+  bool tls_enabled = false;
+  std::string tls_version;
+  bool shm_lanes_attached = false;
+  bool hairpin = false;
+  bool shared_host_active = false;
+  bool bulk_failed = false;
+  bool bulk_raw = false;
+  bool bulk_tunneled = false;
+  unsigned int bulk_lane_count = 0;
+  size_t va_arena_bytes = 0;
+  rpc_http2_connection_info h2;
+};
+
+// Monotonic counter incremented when the transport fleet opens or closes.
+LUPINE_TRANSPORT_INTERNAL uint64_t lupine_client_transport_open_generation();
+// Monotonic counter incremented after fleet open, close, connection drop, or
+// bulk-lane failure transitions are published.
+LUPINE_TRANSPORT_INTERNAL uint64_t lupine_client_transport_state_generation();
+// Captures a consistent snapshot of all configured servers (including endpoints
+// that failed to dial under non-strict open).
+LUPINE_TRANSPORT_INTERNAL std::vector<lupine_client_server_snapshot>
+lupine_client_transport_snapshot_servers();
+// Pins an active connection slot against concurrent teardown while a caller
+// runs a metadata probe. Release every non-null return with unpin.
+LUPINE_TRANSPORT_INTERNAL conn_t *
+lupine_client_transport_pin_connection(unsigned int conn_index);
+LUPINE_TRANSPORT_INTERNAL void lupine_client_transport_unpin_connection();
 
 #undef LUPINE_TRANSPORT_INTERNAL
 

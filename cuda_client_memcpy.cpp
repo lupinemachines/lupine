@@ -231,7 +231,7 @@ bool lupine_try_bulk_push(conn_t *conn, uint64_t copy_id, const void *data,
   if (!lupine_push_chunks(lanes, copy_id,
                           static_cast<const unsigned char *>(data), bytes,
                           lupine_bulk_chunk_for(bytes, lanes->count))) {
-    lanes->failed = true;
+    lupine_client_transport_note_bulk_failed(lanes);
   }
   pthread_mutex_unlock(&lanes->mutex);
   return true;
@@ -1603,7 +1603,7 @@ static bool lupine_read_bulk_lanes(lupine_bulk_lanes *lanes, unsigned readers,
   };
   lupine_run_lanes(lanes, readers, pull);
   if (!received) {
-    lanes->failed = true;
+    lupine_client_transport_note_bulk_failed(lanes);
   }
   return received;
 }
@@ -1821,7 +1821,9 @@ struct lupine_push_pipeline {
       }
       lock.lock();
       if (striped) {
-        lanes.failed |= stopped;
+        if (stopped) {
+          lupine_client_transport_note_bulk_failed(&lanes);
+        }
         pthread_mutex_unlock(&lanes.mutex);
         striped = false;
       }
@@ -5904,7 +5906,7 @@ static CUresult lupine_bulk_push(conn_t *conn, lupine_bulk_lanes *lanes,
                                    static_cast<const unsigned char *>(source),
                                    bytes, chunk_size);
   if (!queued) {
-    lanes->failed = true;
+    lupine_client_transport_note_bulk_failed(lanes);
   }
   pthread_mutex_unlock(&lanes->mutex);
   if (!answered) {
