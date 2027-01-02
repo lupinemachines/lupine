@@ -7,9 +7,11 @@
 // RPC/non-RPC split is decided by the request route, not the HTTP version:
 // this file only detects the framing.
 //
-// Protocol detection blocks until enough bytes arrive to classify the
-// connection. Once classified as HTTP/1.x, reads and writes use a short
-// application deadline so a stalled scrape only occupies its own child briefly.
+// Protocol detection blocks until the first bytes arrive. Once a partial
+// HTTP/2 preface arrives, peer close or a short deadline fails dispatch so a
+// truncated preface cannot park a connection handler indefinitely. Once
+// classified as HTTP/1.x, reads and writes use a short application deadline so
+// a stalled scrape only occupies its own child briefly.
 
 #include "dispatch.h"
 
@@ -25,6 +27,26 @@ namespace {
 constexpr char kH2Preface[] = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 constexpr size_t kH2PrefaceLength = sizeof(kH2Preface) - 1;
 constexpr size_t kMaxHttp1RequestBytes = 8192;
+constexpr auto kPartialPrefaceTimeout = std::chrono::seconds(2);
+
+// Non-blocking check for whether the peer closed or errored while a partial
+// preface remains unread in the socket buffer.
+bool peer_closed_write(lupine_socket_t fd) {
+#ifdef _WIN32
+  WSAPOLLFD pfd = {fd, POLLRDNORM, 0};
+  return WSAPoll(&pfd, 1, 0) > 0 &&
+         (pfd.revents & (POLLHUP | POLLERR | POLLNVAL)) != 0;
+#else
+#ifdef POLLRDHUP
+  constexpr short kRdHup = POLLRDHUP;
+#else
+  constexpr short kRdHup = 0;
+#endif
+  pollfd pfd = {fd, static_cast<short>(POLLIN | kRdHup), 0};
+  return poll(&pfd, 1, 0) > 0 &&
+         (pfd.revents & (kRdHup | POLLHUP | POLLERR | POLLNVAL)) != 0;
+#endif
+}
 
 ssize_t peek_bytes(lupine_socket_t fd, unsigned char *data, size_t size) {
 #ifdef _WIN32
@@ -150,6 +172,7 @@ int lupine_h2_preface_check(const unsigned char *data, size_t len) {
 int lupine_connection_dispatch(lupine_socket_t connfd,
                                const rpc_http2_server_metadata *metadata,
                                lupine_metrics_handler metrics) {
+  std::chrono::steady_clock::time_point partial_deadline{};
   for (;;) {
     unsigned char data[kH2PrefaceLength];
     ssize_t received = peek_bytes(connfd, data, sizeof(data));
@@ -165,6 +188,15 @@ int lupine_connection_dispatch(lupine_socket_t connfd,
     }
     if (verdict < 0) {
       return serve_http1(connfd, metadata, metrics);
+    }
+    if (peer_closed_write(connfd)) {
+      return -1;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (partial_deadline == std::chrono::steady_clock::time_point{}) {
+      partial_deadline = now + kPartialPrefaceTimeout;
+    } else if (now >= partial_deadline) {
+      return -1;
     }
     // A preface prefix shorter than 24 bytes: the bytes stay queued because
     // of MSG_PEEK, so another blocking peek returns immediately. Sleep

@@ -868,20 +868,22 @@ int lupine_server_main() {
     }
 #endif
 
-#ifndef _WIN32
     // TCP_NODELAY keeps small RPC frames latency-low; keepalive (and optional
     // buffer sizing) keeps this long-lived connection from being silently
     // reaped by a NAT/load-balancer/firewall during idle gaps. See
     // lupine_socket_apply_transport_options.
     lupine_socket_apply_transport_options(connfd);
+#ifndef _WIN32
     pending.push_back(
         {connfd, std::chrono::steady_clock::now() + kPendingFirstByteTimeout});
 #else
     // Windows has no fork; connections share the server process.
-    std::thread client_thread(client_handler, connfd);
-
-    // detach the thread so it runs independently
-    client_thread.detach();
+    try {
+      std::thread(client_handler, connfd).detach();
+    } catch (...) {
+      LUPINE_LOG_ERROR("Failed to start client handler thread.");
+      lupine_socket_close(connfd);
+    }
 #endif
   }
 

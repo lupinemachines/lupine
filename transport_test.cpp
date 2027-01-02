@@ -3,6 +3,7 @@
 // so nothing exercised the Windows dial path until a server was in front of it:
 // the client never started Winsock, and every connect failed at runtime while
 // CI stayed green. Everything here goes over loopback TCP for that reason.
+#include "dispatch.h"
 #include "lupine_log.h"
 #include "process_handoff.h"
 #include "rpc.h"
@@ -560,6 +561,178 @@ void test_connection_library() {
 }
 #endif
 
+// Mirrors the Windows server's detached-thread accept loop: repeated abrupt
+// mid-handshake disconnects (SO_LINGER=0 RST after 200/probe, or truncated
+// prefaces with FIN/RST) must neither stall later clients nor leak handler
+// threads.
+void test_server_accept_loop_survives_abrupt_disconnects() {
+  listener sock;
+  if (!open_listener(&sock, 16)) {
+    check(false, "accept-loop listener");
+    return;
+  }
+  struct accept_state {
+    rpc_http2_server_metadata meta = {"12.5-test"};
+    std::atomic<int> active_handlers{0};
+    std::atomic<bool> option_failed{false};
+  };
+  auto state = std::make_shared<accept_state>();
+  std::atomic<bool> stop{false};
+  std::thread accept_loop([&sock, &stop, state] {
+    while (!stop.load(std::memory_order_acquire)) {
+      if (!lupine_test_wait_readable(sock.fd, 10)) {
+        continue;
+      }
+      lupine_socket_t connfd = accept(sock.fd, nullptr, nullptr);
+      if (connfd == LUPINE_INVALID_SOCKET) {
+        continue;
+      }
+      if (lupine_socket_apply_transport_options(connfd) < 0) {
+        state->option_failed.store(true, std::memory_order_release);
+      }
+      state->active_handlers.fetch_add(1, std::memory_order_acq_rel);
+      std::thread([connfd, state] {
+        if (lupine_connection_dispatch(connfd, &state->meta) == 0) {
+          conn_t conn = {};
+          rpc_conn_init(&conn, connfd, 1);
+          int init = rpc_http2_server_init_with_metadata(&conn, &state->meta);
+          if (init > 0) {
+            (void)rpc_http2_server_graceful_shutdown(&conn);
+          } else if (init == 0) {
+            while (!conn.closed && rpc_http2_accept_stream(&conn) >= 0) {
+            }
+            rpc_shutdown_transport_socket(&conn);
+          }
+          rpc_conn_destroy(&conn);
+        } else {
+          lupine_socket_close(connfd);
+        }
+        state->active_handlers.fetch_sub(1, std::memory_order_acq_rel);
+      }).detach();
+    }
+  });
+
+  lupine_client_transport_config cfg;
+  cfg.dial_policy = lupine_client_dial_policy::single_attempt;
+  cfg.strict_endpoints = true;
+  const std::string addr = "127.0.0.1:" + sock.port;
+
+  auto run_bounded = [](auto &&fn) {
+    auto fut = std::async(std::launch::async, std::forward<decltype(fn)>(fn));
+    if (fut.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+      check(false, "accept-loop step timed out");
+      std::exit(1);
+    }
+    return fut.get();
+  };
+  auto check_healthy = [&] {
+    return run_bounded([&] {
+      if (lupine_client_transport_open(cfg, addr.c_str()) != 0) {
+        return false;
+      }
+      lupine_client_transport_close();
+      return true;
+    });
+  };
+
+  bool ok = check_healthy();
+  for (int i = 0; i < 6 && ok; ++i) {
+    ok = run_bounded([&] {
+      lupine_socket_t fd =
+          lupine_tcp_connect("127.0.0.1", sock.port.c_str(), 0);
+      if (fd == LUPINE_INVALID_SOCKET) {
+        return false;
+      }
+      conn_t conn = {};
+      rpc_conn_init(&conn, fd, 0);
+      bool done = false;
+      if (i % 3 == 0) {
+        done = rpc_http2_client_init(&conn) == 0 &&
+               rpc_http2_client_await_ready(&conn) == 0;
+      } else if (i % 3 == 1) {
+        done = rpc_http2_client_probe(&conn) != nullptr;
+      } else {
+        const char partial[] = "PRI * HTTP";
+        const int partial_len = static_cast<int>(sizeof(partial) - 1);
+        done = send(fd, partial, partial_len, LUPINE_TEST_MSG_NOSIGNAL) ==
+               partial_len;
+        if (i == 2) {
+          (void)shutdown(fd, LUPINE_TEST_SHUT_WR);
+          lupine_socket_close(fd);
+          conn.connfd = LUPINE_INVALID_SOCKET;
+        }
+      }
+      // rpc_conn_destroy uses SO_LINGER=0 (abortive RST) when connfd is live.
+      rpc_conn_destroy(&conn);
+      return done;
+    });
+    if (ok) {
+      ok = check_healthy();
+    }
+  }
+  check(ok && !state->option_failed.load(std::memory_order_acquire),
+        "accept loop serves new clients after repeated abrupt disconnects");
+
+  stop.store(true, std::memory_order_release);
+  accept_loop.join();
+  lupine_socket_close(sock.fd);
+
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while (state->active_handlers.load(std::memory_order_acquire) != 0 &&
+         std::chrono::steady_clock::now() < deadline) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  check(state->active_handlers.load(std::memory_order_acquire) == 0,
+        "abrupt disconnects leave no wedged server handler threads");
+}
+
+// Concurrent callers racing rpc_close_transport_socket must serialize http2
+// teardown and socket closure under one owner so a loser cannot invoke
+// CancelIoEx or join against a closed or reused socket handle.
+void test_concurrent_close_transport_socket() {
+  bool ok = true;
+  for (int iter = 0; iter < 16 && ok; ++iter) {
+    lupine_socket_t fds[2];
+    if (!lupine_test_connected_pair(fds)) {
+      ok = false;
+      break;
+    }
+    conn_t client = {}, server = {};
+    rpc_conn_init(&client, fds[0], 0);
+    rpc_conn_init(&server, fds[1], 1);
+    std::thread srv(
+        [&] { (void)rpc_http2_server_init_with_metadata(&server, nullptr); });
+    ok = rpc_http2_client_init(&client) == 0 &&
+         rpc_http2_client_await_ready(&client) == 0;
+    srv.join();
+
+    std::atomic<int> ready{0};
+    std::atomic<bool> go{false};
+    std::thread closers[4];
+    for (auto &t : closers) {
+      t = std::thread([&] {
+        ready.fetch_add(1, std::memory_order_acq_rel);
+        while (!go.load(std::memory_order_acquire)) {
+          std::this_thread::yield();
+        }
+        rpc_close_transport_socket(&client);
+      });
+    }
+    while (ready.load(std::memory_order_acquire) < 4) {
+      std::this_thread::yield();
+    }
+    go.store(true, std::memory_order_release);
+    for (auto &t : closers) {
+      t.join();
+    }
+    ok =
+        ok && client.connfd == LUPINE_INVALID_SOCKET && client.http2 == nullptr;
+    rpc_conn_destroy(&client);
+    rpc_conn_destroy(&server);
+  }
+  check(ok, "concurrent rpc_close_transport_socket tears down once cleanly");
+}
+
 } // namespace
 
 int main() {
@@ -571,6 +744,8 @@ int main() {
         "lifecycle lane-retirement hook installs cleanly");
   test_client_dial_starts_the_socket_layer();
   test_teardown_completes_after_an_abrupt_peer_close();
+  test_server_accept_loop_survives_abrupt_disconnects();
+  test_concurrent_close_transport_socket();
   test_fleet_publication_and_bulk_lanes();
   test_workload_id();
   test_ipv6_endpoints();

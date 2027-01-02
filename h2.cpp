@@ -1632,12 +1632,12 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
     return fail();
   }
 
-  conn->http2 = transport;
+  __atomic_store_n(&conn->http2, transport, __ATOMIC_RELEASE);
   h2_own_tls_socket(transport, true);
   if (pthread_create(&transport->write_thread, nullptr, h2_write_main,
                      transport) != 0) {
     h2_own_tls_socket(transport, false);
-    conn->http2 = nullptr;
+    __atomic_store_n(&conn->http2, nullptr, __ATOMIC_RELEASE);
     return fail();
   }
   pthread_mutex_lock(&transport->session_mutex);
@@ -1645,7 +1645,7 @@ int h2_init_direct(conn_t *conn, bool server, bool probe,
   pthread_mutex_unlock(&transport->session_mutex);
   if (flush_result < 0 || pthread_create(&transport->read_thread, nullptr,
                                          h2_read_main, transport) != 0) {
-    conn->http2 = nullptr;
+    __atomic_store_n(&conn->http2, nullptr, __ATOMIC_RELEASE);
     h2_stop_write_thread(transport);
     h2_own_tls_socket(transport, false);
     return fail();
@@ -2322,11 +2322,7 @@ int lupine_handoff_receive_control(conn_t *conn, char *command,
   return result;
 }
 
-static void h2_shutdown(conn_t *conn, bool abandon) {
-  if (conn == nullptr || conn->http2 == nullptr) {
-    return;
-  }
-  auto *transport = static_cast<h2_transport *>(conn->http2);
+static void h2_shutdown(h2_transport *transport, bool abandon) {
   transport->tls_read_stop.store(true, std::memory_order_release);
   pthread_mutex_lock(&transport->session_mutex);
   transport->read_stop = true;
@@ -2348,15 +2344,27 @@ static void h2_shutdown(conn_t *conn, bool abandon) {
   }
 }
 
-void rpc_http2_shutdown(conn_t *conn) { h2_shutdown(conn, true); }
-
-void rpc_http2_destroy(conn_t *conn) {
-  if (conn == nullptr || conn->http2 == nullptr) {
+void rpc_http2_shutdown(conn_t *conn) {
+  if (conn == nullptr) {
     return;
   }
-  h2_shutdown(conn, false);
-  auto *transport = static_cast<h2_transport *>(conn->http2);
-  conn->http2 = nullptr;
+  auto *transport = static_cast<h2_transport *>(
+      __atomic_load_n(&conn->http2, __ATOMIC_ACQUIRE));
+  if (transport != nullptr) {
+    h2_shutdown(transport, true);
+  }
+}
+
+void rpc_http2_destroy(conn_t *conn) {
+  if (conn == nullptr) {
+    return;
+  }
+  auto *transport = static_cast<h2_transport *>(
+      __atomic_exchange_n(&conn->http2, nullptr, __ATOMIC_ACQ_REL));
+  if (transport == nullptr) {
+    return;
+  }
+  h2_shutdown(transport, false);
   if (transport->heartbeat_thread != 0) {
     pthread_join(transport->heartbeat_thread, nullptr);
     transport->heartbeat_thread = 0;
@@ -2364,14 +2372,14 @@ void rpc_http2_destroy(conn_t *conn) {
   if (transport->write_thread != 0) {
     h2_stop_write_thread(transport);
   }
-#ifdef _WIN32
-  // SD_RECEIVE rejects future receives but leaves an already pending recv
-  // blocked. Cancel it before joining the reader and before the socket can be
-  // closed or reused. Drain and stop the writer first because this
-  // cancellation also covers pending sends.
-  (void)CancelIoEx(reinterpret_cast<HANDLE>(transport->netfd), nullptr);
-#endif
   if (transport->read_thread != 0) {
+#ifdef _WIN32
+    // Cancellation also covers sends, so the writer is stopped first. Repeat:
+    // a recv already starting can post after a single CancelIoEx.
+    do {
+      (void)CancelIoEx(reinterpret_cast<HANDLE>(transport->netfd), nullptr);
+    } while (WaitForSingleObject(transport->read_thread, 10) == WAIT_TIMEOUT);
+#endif
     pthread_join(transport->read_thread, nullptr);
     transport->read_thread = 0;
   }

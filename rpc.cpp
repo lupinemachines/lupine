@@ -243,7 +243,7 @@ void rpc_shutdown_transport_socket(conn_t *conn) {
   const lupine_socket_t socket =
       __atomic_load_n(&conn->connfd, __ATOMIC_ACQUIRE);
   rpc_cancel_async_waits(conn);
-  if (conn->http2 != nullptr) {
+  if (__atomic_load_n(&conn->http2, __ATOMIC_ACQUIRE) != nullptr) {
     rpc_http2_shutdown(conn);
   } else if (socket != LUPINE_INVALID_SOCKET) {
     lupine_socket_shutdown_read(socket);
@@ -259,8 +259,6 @@ void rpc_close_transport_socket(conn_t *conn) {
       &conn->connfd, LUPINE_INVALID_SOCKET, __ATOMIC_ACQ_REL);
   rpc_cancel_async_waits(conn);
   if (socket == LUPINE_INVALID_SOCKET) {
-    // A session parked for a checkpoint reconnect has no socket of its own.
-    rpc_http2_destroy(conn);
     return;
   }
   struct linger abortive = {};
