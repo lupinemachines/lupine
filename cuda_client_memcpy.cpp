@@ -8,7 +8,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
-#include <deque>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -99,7 +98,9 @@ static void lupine_run_lanes(lupine_bulk_lanes *lanes, unsigned used,
                              Work &work) {
   lupine_bulk_lanes_run(
       lanes, used,
-      [](void *context, unsigned lane) { (*static_cast<Work *>(context))(lane); },
+      [](void *context, unsigned lane) {
+        (*static_cast<Work *>(context))(lane);
+      },
       &work);
 }
 
@@ -273,6 +274,9 @@ struct lupine_host_allocation {
   // A client view of a host-located cuMemMap mapping at its own address.
   bool vmm_mapping = false;
   void *io_alias = nullptr;
+  // Identity-mapped at a server-chosen address outside conn's VA arena (e.g.
+  // Windows cuMemHostAlloc); io_alias is mapped at a kernel-chosen address.
+  bool external_identity = false;
   bool managed = false;
   bool managed_global = false;
   lupine_managed_advice advice;
@@ -474,6 +478,8 @@ static inline bool lupine_range_in_tracked_host_bounds(uintptr_t start,
          start + size > lo;
 }
 
+static std::atomic<size_t> lupine_external_identity_count{0};
+
 static void
 lupine_index_host_allocation_locked(lupine_host_allocation_map::iterator it,
                                     bool add) {
@@ -495,6 +501,13 @@ lupine_index_host_allocation_locked(lupine_host_allocation_map::iterator it,
       lupine_host_allocation_aliases_locked()[alias] = it->first;
     } else {
       lupine_host_allocation_aliases_locked().erase(alias);
+    }
+  }
+  if (it->second.external_identity) {
+    if (add) {
+      lupine_external_identity_count.fetch_add(1, std::memory_order_release);
+    } else {
+      lupine_external_identity_count.fetch_sub(1, std::memory_order_release);
     }
   }
 }
@@ -604,6 +617,26 @@ bool lupine_host_range_is_protected(uintptr_t start, size_t size) {
     }
   }
   return false;
+}
+
+void *lupine_host_allocation_alias(uintptr_t start, size_t size) {
+  if (lupine_external_identity_count.load(std::memory_order_acquire) == 0 ||
+      size == 0) {
+    return nullptr;
+  }
+  std::lock_guard<std::mutex> lock(lupine_host_allocation_mutex());
+  auto it = lupine_find_host_allocation_locked(reinterpret_cast<void *>(start));
+  if (it == lupine_mutable_host_allocations_locked().end() ||
+      !it->second.external_identity || it->second.io_alias == nullptr) {
+    return nullptr;
+  }
+  const auto &alloc = it->second;
+  if (start < alloc.host_base || size > alloc.storage_size ||
+      start - alloc.host_base > alloc.storage_size - size) {
+    return nullptr;
+  }
+  return static_cast<unsigned char *>(alloc.io_alias) +
+         (start - alloc.host_base);
 }
 
 static size_t lupine_page_size() {
@@ -720,11 +753,21 @@ static void lupine_restore_host_allocation_reservation(void *address,
 #endif
 
 // Maps `backing` when it is a memfd, which the views then own, or new storage.
+// When `allow_external` is true and `server` falls outside `conn`'s VA arena
+// (e.g. a Windows server's driver-chosen cuMemHostAlloc), mirrors `server` at
+// its exact address with MAP_FIXED_NOREPLACE and maps a separate writable alias
+// at a kernel-chosen address so identity pointers remain valid without
+// clobbering.
 static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
                                        size_t size, void **host_view,
-                                       void **io_alias, int backing = -1) {
+                                       void **io_alias, int backing = -1,
+                                       bool allow_external = false,
+                                       bool *external_identity = nullptr) {
   *host_view = nullptr;
   *io_alias = nullptr;
+  if (external_identity != nullptr) {
+    *external_identity = false;
+  }
 #ifndef _WIN32
   struct backing_guard {
     int fd;
@@ -735,19 +778,32 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
     }
   } guard{backing};
 #endif
-  if (!lupine_server_range(conn, server, size)) {
-    LUPINE_TRACE_LOG("LUPINE host views rejected server="
-                     << reinterpret_cast<void *>(server) << " size=" << size
-                     << " arena=" << (conn ? conn->va_size : 0));
-    return false;
-  }
   bool identity = conn != nullptr && conn->va_size != 0;
+  bool external = false;
+  if (!lupine_server_range(conn, server, size)) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    size_t page_size = lupine_page_size();
+    if (identity && allow_external && server != 0 &&
+        (server & (page_size - 1)) == 0 && size <= UINTPTR_MAX - server) {
+      external = true;
+    } else
+#else
+    (void)allow_external;
+#endif
+    {
+      LUPINE_TRACE_LOG("LUPINE host views rejected server="
+                       << reinterpret_cast<void *>(server) << " size=" << size
+                       << " arena=" << (conn ? conn->va_size : 0));
+      return false;
+    }
+  }
   uintptr_t host_address =
       identity ? server : server + LUPINE_HOST_ALLOCATION_R_OFFSET;
   uintptr_t alias_address = identity ? server + conn->w_offset
                                      : server + LUPINE_HOST_ALLOCATION_W_OFFSET;
 #if defined(_WIN32)
   (void)backing;
+  (void)external;
   ULARGE_INTEGER mapping_size = {};
   mapping_size.QuadPart = size;
   HANDLE mapping =
@@ -795,18 +851,30 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
 #if defined(__APPLE__)
   void *host_hint = nullptr;
   void *alias_hint = nullptr;
-  int shared_flags = MAP_SHARED;
+  int host_flags = MAP_SHARED;
+  int alias_flags = MAP_SHARED;
 #else
   void *host_hint = reinterpret_cast<void *>(host_address);
-  void *alias_hint = reinterpret_cast<void *>(alias_address);
-  int shared_flags = MAP_SHARED | MAP_FIXED;
+  void *alias_hint =
+      external ? nullptr : reinterpret_cast<void *>(alias_address);
+  int host_flags = MAP_SHARED | (external ?
+#ifdef MAP_FIXED_NOREPLACE
+                                          MAP_FIXED_NOREPLACE
+#else
+                                          0x100000
 #endif
-  void *host =
-      mmap(host_hint, size, PROT_READ | PROT_WRITE, shared_flags, fd, 0);
+                                          : MAP_FIXED);
+  int alias_flags = external ? MAP_SHARED : (MAP_SHARED | MAP_FIXED);
+#endif
+  void *host = mmap(host_hint, size, PROT_READ | PROT_WRITE, host_flags, fd, 0);
+  if (host != MAP_FAILED && external && host != host_hint) {
+    munmap(host, size);
+    host = MAP_FAILED;
+  }
   void *alias =
       host == MAP_FAILED
           ? MAP_FAILED
-          : mmap(alias_hint, size, PROT_READ | PROT_WRITE, shared_flags, fd, 0);
+          : mmap(alias_hint, size, PROT_READ | PROT_WRITE, alias_flags, fd, 0);
   close(fd);
   if (host == MAP_FAILED || alias == MAP_FAILED) {
     LUPINE_TRACE_LOG("LUPINE host views mapping failed host="
@@ -814,21 +882,34 @@ static bool lupine_create_shared_views(conn_t *conn, uintptr_t server,
                      << " server=" << reinterpret_cast<void *>(server)
                      << " size=" << size);
     if (host != MAP_FAILED) {
-      lupine_restore_host_allocation_reservation(host, size);
+      if (external) {
+        munmap(host, size);
+      } else {
+        lupine_restore_host_allocation_reservation(host, size);
+      }
     }
     if (alias != MAP_FAILED) {
-      lupine_restore_host_allocation_reservation(alias, size);
+      if (external) {
+        munmap(alias, size);
+      } else {
+        lupine_restore_host_allocation_reservation(alias, size);
+      }
     }
     return false;
   }
 #endif
   *host_view = host;
   *io_alias = alias;
+  if (external_identity != nullptr) {
+    *external_identity = external;
+  }
   return true;
 }
 
-static void lupine_release_shared_views(void *host, void *alias, size_t size) {
+static void lupine_release_shared_views(void *host, void *alias, size_t size,
+                                        bool external_identity = false) {
 #if defined(_WIN32)
+  (void)external_identity;
   if (host != nullptr) {
     UnmapViewOfFile(host);
   }
@@ -837,10 +918,18 @@ static void lupine_release_shared_views(void *host, void *alias, size_t size) {
   }
 #else
   if (host != nullptr) {
-    lupine_restore_host_allocation_reservation(host, size);
+    if (external_identity) {
+      munmap(host, size);
+    } else {
+      lupine_restore_host_allocation_reservation(host, size);
+    }
   }
   if (alias != nullptr) {
-    lupine_restore_host_allocation_reservation(alias, size);
+    if (external_identity) {
+      munmap(alias, size);
+    } else {
+      lupine_restore_host_allocation_reservation(alias, size);
+    }
   }
 #endif
 }
@@ -1591,12 +1680,11 @@ static bool lupine_read_bulk_lanes(lupine_bulk_lanes *lanes, unsigned readers,
   auto pull = [&](unsigned int lane) {
     bool read =
 #ifndef _WIN32
-        lanes->raw
-            ? lupine_raw_bulk_read(lanes->fd[lane], copy_id, data, bytes)
-            :
+        lanes->raw ? lupine_raw_bulk_read(lanes->fd[lane], copy_id, data, bytes)
+                   :
 #endif
-            lupine_bulk_read_stream(lanes->conn[lane], lanes->stream[lane],
-                                    copy_id, data);
+                   lupine_bulk_read_stream(lanes->conn[lane],
+                                           lanes->stream[lane], copy_id, data);
     if (!read) {
       received = false;
     }
@@ -1848,9 +1936,8 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
                  bytes) < 0) {
       return -1;
     }
-    return lupine_note_pushed_write(conn, destination, bytes,
-                                    foreign_alias != nullptr,
-                                    pinned_destination);
+    return lupine_note_pushed_write(
+        conn, destination, bytes, foreign_alias != nullptr, pinned_destination);
   } else {
     void *alias = foreign_alias != nullptr
                       ? foreign_alias
@@ -1870,8 +1957,9 @@ static int lupine_read_pushed_span(conn_t *conn, void *destination,
     // Fall back to the receiver's own stream without waiting for the lock.
     auto *lanes = receiver->bulk;
     if (lanes->tunneled && pthread_mutex_trylock(&lanes->mutex) == 0) {
-      bool ok = !lanes->failed && lupine_read_bulk_lanes(
-          lanes, lanes->count, copy_id, landing, bytes);
+      bool ok =
+          !lanes->failed &&
+          lupine_read_bulk_lanes(lanes, lanes->count, copy_id, landing, bytes);
       pthread_mutex_unlock(&lanes->mutex);
       if (!ok) {
         return -1;
@@ -1937,8 +2025,8 @@ static int lupine_read_pushed_rows(conn_t *conn, lupine_dtoh_receiver *receiver,
   }
   for (size_t index = 0; index < rows.height * rows.depth; ++index) {
     if (lupine_read_pushed_span(conn, rows.row(index), rows.width,
-                                pinned_destination, alias_offset, receiver,
-                                0, number) < 0) {
+                                pinned_destination, alias_offset, receiver, 0,
+                                number) < 0) {
       return -1;
     }
   }
@@ -1982,9 +2070,8 @@ static void lupine_dtoh_receiver_main(conn_t *conn) {
     uint64_t ticket;
     uint64_t bulk_reader;
   } request = {2, LUPINE_RPC_lupineDtohPush, ~uint64_t{0},
-               receiver->bulk != nullptr || receiver->pipeline != nullptr
-                   ? 1u
-                   : 0u};
+               receiver->bulk != nullptr || receiver->pipeline != nullptr ? 1u
+                                                                          : 0u};
   rpc_write_cursor cursors[] = {rpc_write_cursor(&request, sizeof(request))};
   int32_t stream_id = rpc_http2_lane_stream(conn, lane);
   if (stream_id >= 0 &&
@@ -3922,7 +4009,8 @@ static CUresult lupine_register_host(void *p, size_t bytesize,
 
 static void lupine_release_owned_host_storage(void *host, void *io_alias,
                                               size_t storage_size,
-                                              bool owned_mmap = true) {
+                                              bool owned_mmap = true,
+                                              bool external_identity = false) {
   if (host == nullptr) {
     return;
   }
@@ -3931,7 +4019,8 @@ static void lupine_release_owned_host_storage(void *host, void *io_alias,
     return;
   }
   if (io_alias != nullptr) {
-    lupine_release_shared_views(host, io_alias, storage_size);
+    lupine_release_shared_views(host, io_alias, storage_size,
+                                external_identity);
   } else {
     munmap(host, storage_size);
   }
@@ -3969,6 +4058,7 @@ lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
       bytesize == 0 ? page_size : lupine_round_up(bytesize, page_size);
   bool mapped = false;
   bool shared = false;
+  bool external_identity = false;
   if (bytesize == 0) {
     ptr = mmap(nullptr, storage_size, PROT_READ | PROT_WRITE,
                MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
@@ -3985,12 +4075,12 @@ lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
     shared = backing >= 0;
     mapped = lupine_create_shared_views(
         conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
-        &io_alias, backing);
+        &io_alias, backing, !managed, &external_identity);
     if (!mapped && shared) {
       shared = false;
       mapped = lupine_create_shared_views(
           conn, reinterpret_cast<uintptr_t>(remote_host), storage_size, &ptr,
-          &io_alias);
+          &io_alias, -1, !managed, &external_identity);
     }
   }
   if (!mapped) {
@@ -4005,6 +4095,7 @@ lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
     allocation.owned = true;
     allocation.owned_mmap = true;
     allocation.io_alias = io_alias;
+    allocation.external_identity = external_identity;
     allocation.shared = shared;
     allocation.managed = managed;
     allocation.device_alloc_base = managed ? device_ptr : 0;
@@ -4012,13 +4103,15 @@ lupine_adopt_host_allocation(conn_t *conn, void **host, void *remote_host,
     auto inserted = allocations.emplace(ptr, std::move(allocation));
     __atomic_add_fetch(&lupine_host_allocation_generation, 1, __ATOMIC_RELEASE);
     if (!inserted.second) {
-      lupine_release_owned_host_storage(ptr, io_alias, storage_size);
+      lupine_release_owned_host_storage(ptr, io_alias, storage_size, true,
+                                        external_identity);
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
     if (managed &&
         !lupine_enable_dirty_tracking_locked(ptr, &inserted.first->second)) {
       allocations.erase(inserted.first);
-      lupine_release_owned_host_storage(ptr, io_alias, storage_size);
+      lupine_release_owned_host_storage(ptr, io_alias, storage_size, true,
+                                        external_identity);
       return CUDA_ERROR_OUT_OF_MEMORY;
     }
     lupine_index_host_allocation_locked(inserted.first, true);
@@ -4237,7 +4330,8 @@ lupine_retire_and_release_host_allocation(void *p, bool owned_allocation,
   }
   if (allocation.owned) {
     lupine_release_owned_host_storage(
-        p, allocation.io_alias, allocation.storage_size, allocation.owned_mmap);
+        p, allocation.io_alias, allocation.storage_size, allocation.owned_mmap,
+        allocation.external_identity);
   }
   return result;
 }
@@ -4746,9 +4840,9 @@ extern "C" CUresult cuMemFree_v2(CUdeviceptr dptr) {
   lupine_forget_deviceptr_owner(allocation.server_host_ptr);
   lupine_forget_deviceptr_owner(allocation.device_ptr);
   if (allocation.owned) {
-    lupine_release_owned_host_storage(host, allocation.io_alias,
-                                      allocation.storage_size,
-                                      allocation.owned_mmap);
+    lupine_release_owned_host_storage(
+        host, allocation.io_alias, allocation.storage_size,
+        allocation.owned_mmap, allocation.external_identity);
   }
   return result;
 }
@@ -5163,9 +5257,9 @@ static CUresult lupine_bulk_pull(conn_t *conn, lupine_bulk_lanes *lanes,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   uint64_t copy_id = next_copy_id.fetch_add(1);
-  uint32_t readers = lupine_lanes_for_chunks(
-      lanes, (bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
-                 LUPINE_BULK_CHUNK_MIN_BYTES);
+  uint32_t readers =
+      lupine_lanes_for_chunks(lanes, (bytes + LUPINE_BULK_CHUNK_MIN_BYTES - 1) /
+                                         LUPINE_BULK_CHUNK_MIN_BYTES);
   int request_id = -1;
   if (lupine_rpc_start_on_stream(conn, LUPINE_RPC_lupineMemcpyDtoHBulk,
                                  stream) < 0 ||
@@ -5531,8 +5625,9 @@ static bool lupine_stream_settled(conn_t *conn, CUstream stream) {
          context == lupine_settled.context;
 }
 
-// Query or wait on the copy's connection, which can differ from the default route.
-// rpc_read_end identifies this response even if another request followed it.
+// Query or wait on the copy's connection, which can differ from the default
+// route. rpc_read_end identifies this response even if another request followed
+// it.
 static CUresult lupine_check_copy_stream(conn_t *conn, CUstream stream,
                                          int &sync_id, bool query = false) {
   CUresult result;
@@ -5548,7 +5643,8 @@ static CUresult lupine_check_copy_stream(conn_t *conn, CUstream stream,
     return CUDA_ERROR_DEVICE_UNAVAILABLE;
   }
   if (result == CUDA_SUCCESS) {
-    lupine_upload_chain = {conn, stream, lupine_current_context_hint(), sync_id};
+    lupine_upload_chain = {conn, stream, lupine_current_context_hint(),
+                           sync_id};
   }
   return result;
 }

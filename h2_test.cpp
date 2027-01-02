@@ -5,6 +5,7 @@
 #include "shm_lanes.h"
 #include "test_platform.h"
 #include "third_party/zstd/lib/common/xxhash.h"
+#include "va_arena.h"
 #include <zstd.h>
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <future>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <nghttp2/nghttp2.h>
 #include <string>
 #include <thread>
@@ -38,6 +40,7 @@
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <unistd.h>
 #endif
 
@@ -1251,6 +1254,490 @@ void test_va_window_and_aliases_are_disjoint() {
   require(LUPINE_VA_WRITE_BASE >= window.base + window.size ||
               LUPINE_VA_WRITE_BASE + window.size <= window.base,
           "writable aliases overlap the arena window");
+}
+
+static std::atomic<uintptr_t> test_external_alias_host{0};
+static std::atomic<uintptr_t> test_external_alias_write{0};
+static std::atomic<size_t> test_external_alias_size{0};
+
+static void *test_host_allocation_alias_hook(uintptr_t start, size_t size) {
+  uintptr_t host = test_external_alias_host.load(std::memory_order_acquire);
+  size_t len = test_external_alias_size.load(std::memory_order_acquire);
+  uintptr_t alias = test_external_alias_write.load(std::memory_order_acquire);
+  if (host == 0 || alias == 0 || size == 0 || size > len || start < host ||
+      start - host > len - size) {
+    return nullptr;
+  }
+  return reinterpret_cast<void *>(alias + (start - host));
+}
+
+void test_va_free_list_reuse_and_coalescing() {
+  constexpr uintptr_t kBase = UINT64_C(0x2000000000);
+  constexpr size_t kArenaSize = UINT64_C(0x800000000); // 32 GiB
+  constexpr size_t k2MiB = 2 * 1024 * 1024;
+  constexpr size_t k1GiB = size_t{1} << 30;
+
+  lupine_va_free_list arena;
+  arena.init(kBase, kArenaSize);
+
+  // Over 32 GiB cumulative 2 MiB alloc/free cycles must reuse reclaimed space.
+  for (size_t i = 0; i < 20000; ++i) {
+    uintptr_t ptr = 0;
+    require(arena.claim(k2MiB, k2MiB, &ptr) && ptr == kBase,
+            "2 MiB alloc/free cycle did not reclaim the arena base");
+    arena.release(ptr, k2MiB);
+  }
+  require(arena.range_count() == 1,
+          "repeated 2 MiB releases did not coalesce back into one range");
+
+  // Over 32 GiB cumulative 1 GiB alloc/free cycles.
+  for (size_t i = 0; i < 64; ++i) {
+    uintptr_t ptr = 0;
+    require(arena.claim(k1GiB, k2MiB, &ptr) && ptr == kBase,
+            "1 GiB alloc/free cycle did not reclaim the arena base");
+    arena.release(ptr, k1GiB);
+  }
+
+  // Verify left, right, and 3-way coalescing plus rollback reclamation.
+  uintptr_t a = 0, b = 0, c = 0;
+  require(arena.claim(k1GiB, k2MiB, &a) && a == kBase, "claim a failed");
+  require(arena.claim(k1GiB, k2MiB, &b) && b == kBase + k1GiB,
+          "claim b failed");
+  require(arena.claim(k1GiB, k2MiB, &c) && c == kBase + 2 * k1GiB,
+          "claim c failed");
+  arena.release(a, k1GiB);
+  arena.release(c, k1GiB);
+  require(arena.range_count() == 2, "expected two free ranges around b");
+  arena.release(b, k1GiB);
+  require(arena.range_count() == 1,
+          "3-way coalescing did not merge back into the full 32 GiB range");
+
+  // Full-arena claim succeeds after coalescing; invalid claims fail cleanly.
+  uintptr_t full = 0;
+  require(arena.claim(kArenaSize, k2MiB, &full) && full == kBase,
+          "full 32 GiB claim failed after coalescing");
+  uintptr_t extra = 0;
+  require(!arena.claim(k2MiB, k2MiB, &extra), "exhausted arena accepted claim");
+  arena.release(full, kArenaSize);
+  require(!arena.claim(0, k2MiB, &extra), "zero-sized claim was accepted");
+  require(!arena.claim(k2MiB, 3 * k2MiB, &extra),
+          "non-power-of-two alignment was accepted");
+}
+
+void test_vmm_failed_free_preserves_metadata() {
+  constexpr uintptr_t kBase = UINT64_C(0x2000000000);
+  constexpr size_t kArenaSize = UINT64_C(0x800000000);
+  constexpr size_t k2MiB = 2 * 1024 * 1024;
+
+  lupine_va_free_list arena;
+  arena.init(kBase, kArenaSize);
+  uintptr_t ptr = 0;
+  require(arena.claim(k2MiB, k2MiB, &ptr) && ptr == kBase, "claim failed");
+
+  lupine_vmm_release_progress progress;
+  int sync_calls = 0;
+  int unmap_calls = 0;
+  int release_calls = 0;
+
+  // Step 1: unmap fails -> sync ran, handle release did NOT run, VA stays held.
+  int rc = lupine_vmm_complete_free(
+      &progress, 0, [&] { ++sync_calls; },
+      [&] {
+        ++unmap_calls;
+        return 700;
+      },
+      [&] {
+        ++release_calls;
+        return 0;
+      });
+  require(rc == 700 && !progress.unmapped && sync_calls == 1 &&
+              unmap_calls == 1 && release_calls == 0,
+          "failed unmap did not preserve mapping progress");
+  uintptr_t next = 0;
+  require(arena.claim(k2MiB, k2MiB, &next) && next == kBase + k2MiB,
+          "failed unmap prematurely returned VA span to free list");
+  arena.release(next, k2MiB);
+
+  // Step 2: unmap succeeds, handle release fails -> unmapped=true preserved.
+  rc = lupine_vmm_complete_free(
+      &progress, 0, [&] { ++sync_calls; },
+      [&] {
+        ++unmap_calls;
+        return 0;
+      },
+      [&] {
+        ++release_calls;
+        return 1;
+      });
+  require(rc == 1 && progress.unmapped && sync_calls == 2 && unmap_calls == 2 &&
+              release_calls == 1,
+          "failed handle release did not preserve unmapped state");
+
+  // Step 3: retry skips sync + unmap and completes handle release, then frees
+  // VA.
+  rc = lupine_vmm_complete_free(
+      &progress, 0, [&] { ++sync_calls; },
+      [&] {
+        ++unmap_calls;
+        return 0;
+      },
+      [&] {
+        ++release_calls;
+        return 0;
+      });
+  require(rc == 0 && sync_calls == 2 && unmap_calls == 2 && release_calls == 2,
+          "retry after unmap re-ran sync or unmap");
+  arena.release(ptr, k2MiB);
+  require(arena.range_count() == 1,
+          "VA span did not coalesce after completed free");
+}
+
+void test_vmm_context_teardown_order() {
+  constexpr uintptr_t kBase = UINT64_C(0x2000000000);
+  constexpr size_t kArenaSize = UINT64_C(0x800000000);
+  constexpr size_t k2MiB = 2 * 1024 * 1024;
+
+  struct mock_flush {
+    std::mutex mutex;
+    bool destroyed = false;
+    std::vector<std::string> *log = nullptr;
+
+    void flush_with_barrier(std::atomic<bool> &entered,
+                            std::atomic<bool> &allow_exit) {
+      std::lock_guard<std::mutex> lock(mutex);
+      entered.store(true, std::memory_order_release);
+      while (!allow_exit.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+      }
+      log->push_back("flush_done");
+    }
+
+    void destroy() {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (!destroyed) {
+        destroyed = true;
+        log->push_back("flush_destroyed");
+      }
+    }
+  };
+
+  lupine_va_free_list arena;
+  arena.init(kBase, kArenaSize);
+  uintptr_t ctx1_ptr = 0, ctx2_ptr = 0;
+  require(arena.claim(k2MiB, k2MiB, &ctx1_ptr), "ctx1 claim failed");
+  require(arena.claim(k2MiB, k2MiB, &ctx2_ptr), "ctx2 claim failed");
+
+  std::vector<std::string> events;
+  auto ctx1_flush = std::make_shared<mock_flush>();
+  ctx1_flush->log = &events;
+  std::atomic<bool> entered{false};
+  std::atomic<bool> allow_exit{false};
+
+  std::thread flusher(
+      [&] { ctx1_flush->flush_with_barrier(entered, allow_exit); });
+  while (!entered.load(std::memory_order_acquire)) {
+    std::this_thread::yield();
+  }
+
+  std::thread releaser([&] {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    allow_exit.store(true, std::memory_order_release);
+  });
+
+  // Teardown waits for in-flight flush, destroys flush resources, then syncs +
+  // unmaps + releases ctx1's mapping while leaving ctx2's mapping intact.
+  ctx1_flush->destroy();
+  lupine_vmm_release_progress progress;
+  int rc = lupine_vmm_complete_free(
+      &progress, 0, [&] { events.push_back("ctx_sync"); },
+      [&] {
+        events.push_back("unmap");
+        return 0;
+      },
+      [&] {
+        events.push_back("release_handle");
+        return 0;
+      });
+  require(rc == 0, "teardown free failed");
+  arena.release(ctx1_ptr, k2MiB);
+  flusher.join();
+  releaser.join();
+
+  require(events.size() == 5 && events[0] == "flush_done" &&
+              events[1] == "flush_destroyed" && events[2] == "ctx_sync" &&
+              events[3] == "unmap" && events[4] == "release_handle",
+          "context teardown ran out of order");
+  uintptr_t reused = 0;
+  require(arena.claim(k2MiB, k2MiB, &reused) && reused == ctx1_ptr,
+          "teardown did not reclaim ctx1 VA span");
+  arena.release(reused, k2MiB);
+  arena.release(ctx2_ptr, k2MiB);
+  require(arena.range_count() == 1, "arena did not coalesce after ctx2 free");
+}
+
+#if !defined(_WIN32) && !defined(__APPLE__)
+void test_out_of_arena_host_alias_read() {
+  long page_size_long = sysconf(_SC_PAGESIZE);
+  require(page_size_long > 0, "could not query page size");
+  size_t page_size = static_cast<size_t>(page_size_long);
+
+  int fd = -1;
+#ifdef SYS_memfd_create
+  fd = static_cast<int>(syscall(SYS_memfd_create, "lupine-ext-alias", 0));
+#endif
+  if (fd < 0) {
+    return;
+  }
+  require(ftruncate(fd, static_cast<off_t>(page_size)) == 0,
+          "ftruncate failed for out-of-arena alias test");
+
+  // Pick a free address outside the synthetic arena and re-map it via
+  // MAP_FIXED_NOREPLACE, mirroring a Windows server's driver-chosen host ptr.
+  void *probe =
+      mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  require(probe != MAP_FAILED, "probe mmap failed");
+  munmap(probe, page_size);
+  int fixed_flags = MAP_SHARED;
+#ifdef MAP_FIXED_NOREPLACE
+  fixed_flags |= MAP_FIXED_NOREPLACE;
+#else
+  fixed_flags |= 0x100000;
+#endif
+  void *host =
+      mmap(probe, page_size, PROT_READ | PROT_WRITE, fixed_flags, fd, 0);
+  void *alias =
+      mmap(nullptr, page_size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  close(fd);
+  require(host == probe && alias != MAP_FAILED && alias != host,
+          "out-of-arena shared views failed to map");
+  require(mprotect(host, page_size, PROT_READ) == 0,
+          "failed to write-protect primary out-of-arena host view");
+
+  test_external_alias_host.store(reinterpret_cast<uintptr_t>(host),
+                                 std::memory_order_release);
+  test_external_alias_write.store(reinterpret_cast<uintptr_t>(alias),
+                                  std::memory_order_release);
+  test_external_alias_size.store(page_size, std::memory_order_release);
+
+  h2_pair pair;
+  init_pair(&pair);
+  // Give the client connection an arena that does NOT contain `host`.
+  pair.client.va_base = UINT64_C(0x2000000000);
+  pair.client.va_size = UINT64_C(0x800000000);
+  pair.client.w_offset = static_cast<intptr_t>(LUPINE_VA_WRITE_BASE) -
+                         static_cast<intptr_t>(pair.client.va_base);
+
+  const std::string payload = "out-of-arena-identity-host-payload";
+  void *resolved = rpc_host_allocation_alias(
+      &pair.client, static_cast<unsigned char *>(host) + 16, payload.size());
+  require(resolved == static_cast<unsigned char *>(alias) + 16,
+          "rpc_host_allocation_alias did not resolve per-allocation alias");
+
+  std::thread server([&] {
+    int32_t stream = rpc_http2_accept_stream(&pair.server);
+    require(stream > 0 && rpc_bind_http2_stream(&pair.server, stream) == 0,
+            "server stream bind failed");
+    require(rpc_dispatch(&pair.server, 0) == 0x777, "server dispatch failed");
+    int req_id = rpc_read_end(&pair.server);
+    require(req_id > 0, "server read_end failed");
+    require(rpc_write_start_response(&pair.server, req_id) == 0 &&
+                rpc_write(&pair.server, payload.data(), payload.size()) == 0 &&
+                rpc_write_end(&pair.server) > 0,
+            "server response write failed");
+    rpc_unbind_http2_stream(&pair.server);
+  });
+
+  require(rpc_write_start_request(&pair.client, 0x777) == 0 &&
+              rpc_wait_for_response(&pair.client) == 0 &&
+              rpc_read(&pair.client, static_cast<unsigned char *>(host) + 16,
+                       payload.size()) == 0 &&
+              rpc_read_end(&pair.client) > 0,
+          "rpc_read into PROT_READ out-of-arena host view failed");
+  server.join();
+
+  require(std::memcmp(static_cast<unsigned char *>(host) + 16, payload.data(),
+                      payload.size()) == 0,
+          "primary out-of-arena host view did not observe alias-written bytes");
+
+  // Clear synthetic arena fields so teardown does not munmap unreserved VA.
+  pair.client.va_base = 0;
+  pair.client.va_size = 0;
+  pair.client.w_offset = 0;
+  test_external_alias_host.store(0, std::memory_order_release);
+  test_external_alias_write.store(0, std::memory_order_release);
+  test_external_alias_size.store(0, std::memory_order_release);
+  munmap(host, page_size);
+  munmap(alias, page_size);
+}
+#endif
+
+// A backend that must reserve arenas through its own driver replaces both the
+// stated window and the reservation itself, so the core has to defer to it
+// rather than to its own fixed mapping. Installation is one-shot.
+constexpr uintptr_t kMockWinVaBase = UINT64_C(0x2000000000);
+constexpr size_t kMockWinVaSize = UINT64_C(0x4000000000);
+constexpr size_t kMockWinArenaSize = kMockWinVaSize / LUPINE_VA_ARENA_COUNT;
+
+lupine_va_window provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+bool provider_window_called = false;
+bool provider_allow_reserve = false;
+uintptr_t provider_colliding_base = 0;
+std::vector<std::pair<uintptr_t, size_t>> provider_reserve_attempts;
+std::vector<std::pair<uintptr_t, size_t>> provider_releases;
+
+bool provider_window(lupine_va_window *window) {
+  provider_window_called = true;
+  *window = provider_window_value;
+  return provider_window_value.size != 0;
+}
+
+int provider_reserve(conn_t *, uintptr_t base, size_t size) {
+  provider_reserve_attempts.emplace_back(base, size);
+  if (!provider_allow_reserve || size == 0 ||
+      size > provider_window_value.size || base < provider_window_value.base ||
+      base - provider_window_value.base > provider_window_value.size - size ||
+      base == provider_colliding_base) {
+    return -1;
+  }
+  return 0;
+}
+
+void provider_release(conn_t *conn) {
+  require(conn != nullptr && conn->va_provider_owned,
+          "a non-provider arena was released through the provider");
+  provider_releases.emplace_back(conn->va_base, conn->va_size);
+}
+
+// Installing a provider is process-wide and one-shot, so these run last.
+void test_va_provider_supplies_window() {
+  const lupine_va_window builtin = lupine_va_local_window();
+  static const rpc_va_provider provider = {provider_window, provider_reserve,
+                                           provider_release};
+  require(rpc_set_va_provider(nullptr) == -1, "null provider was not rejected");
+  require(rpc_set_va_provider(&provider) == 0, "provider install failed");
+  require(rpc_set_va_provider(&provider) == -1,
+          "provider install was not one-shot");
+
+  provider_window_called = false;
+  provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+  const lupine_va_window stated = lupine_va_local_window();
+  require(provider_window_called, "core did not consult the provider");
+  require(stated.base == provider_window_value.base &&
+              stated.size == provider_window_value.size,
+          "core did not adopt the provider's window");
+  require(stated.base != builtin.base || stated.size != builtin.size,
+          "provider window was indistinguishable from the built-in one");
+  require(LUPINE_VA_WRITE_BASE >= stated.base + stated.size ||
+              LUPINE_VA_WRITE_BASE + stated.size <= stated.base,
+          "provider window overlaps the client writable alias region");
+
+  // A provider that states no window must not leak the built-in range, or the
+  // core would advertise arenas the backend cannot hand out.
+  provider_window_value = {};
+  require(lupine_va_local_window().size == 0,
+          "an empty provider window leaked a non-empty local window");
+}
+
+// Simulates a Linux client negotiating with a Windows WDDM server: initial
+// out-of-window slot -> 409 carrying the Windows window -> slot 0 collision ->
+// 409 -> slot 1 accepted on the same HTTP/2 connection -> aligned claims ->
+// provider release on connection teardown.
+void test_va_provider_negotiation_collision_claim_and_release() {
+  provider_window_value = {kMockWinVaBase, kMockWinVaSize};
+  provider_allow_reserve = true;
+  provider_colliding_base = kMockWinVaBase;
+  provider_reserve_attempts.clear();
+  provider_releases.clear();
+
+  {
+    h2_pair pair;
+    init_pair_sockets(&pair);
+
+    // Attempt 1: optimistic Linux high-window slot outside the WDDM window.
+    pair.client.va_base = LUPINE_VA_FIRST_BASE;
+    pair.client.va_size = LUPINE_VA_ARENA_SIZE;
+    lupine_socket_t socket = pair.client.connfd;
+
+    int server_result = -1;
+    std::thread server([&] {
+      server_result =
+          rpc_http2_server_init_with_metadata(&pair.server, nullptr);
+    });
+
+    require(rpc_http2_client_init(&pair.client) == LUPINE_RPC_HTTP2_VA_CONFLICT,
+            "server did not reject an out-of-window arena");
+    lupine_va_window peer = {};
+    require(rpc_http2_peer_va_window(&pair.client, &peer) &&
+                peer.base == kMockWinVaBase && peer.size == kMockWinVaSize,
+            "409 response did not advertise the provider window");
+
+    // Attempt 2: slot 0 inside the advertised window collides on the server.
+    const size_t arena = peer.size / LUPINE_VA_ARENA_COUNT;
+    require(arena == kMockWinArenaSize, "unexpected arena slot size");
+    pair.client.va_base = peer.base;
+    pair.client.va_size = arena;
+    pair.client.va_next = 0;
+    require(rpc_http2_client_retry_handshake(&pair.client) ==
+                LUPINE_RPC_HTTP2_VA_CONFLICT,
+            "server did not report collision on slot 0");
+
+    // Attempt 3: slot 1 inside the advertised window succeeds on the same H2.
+    pair.client.va_base = peer.base + arena;
+    pair.client.va_size = arena;
+    pair.client.va_next = 0;
+    require(rpc_http2_client_retry_handshake(&pair.client) == 0,
+            "server did not accept slot 1 after collision retry");
+    server.join();
+
+    require(server_result == 0, "server handshake did not succeed");
+    require(pair.client.connfd == socket,
+            "window adoption and collision retry replaced the connection");
+    require(provider_reserve_attempts.size() == 3,
+            "unexpected number of provider reserve attempts");
+    require(pair.server.va_base == kMockWinVaBase + arena &&
+                pair.server.va_size == arena &&
+                pair.server.va_next == kMockWinVaBase + arena &&
+                pair.server.va_provider_owned,
+            "server arena state did not match the accepted slot");
+
+    // Reject duplicate reservation and zero-sized reservation.
+    require(lupine_va_reserve_server(&pair.server, kMockWinVaBase + 2 * arena,
+                                     arena) == -1,
+            "duplicate server reservation was accepted");
+    conn_t empty = {};
+    require(lupine_va_reserve_server(&empty, kMockWinVaBase + 2 * arena, 0) ==
+                -1,
+            "zero-sized server reservation was accepted");
+
+    // Verify 2 MiB VMM-granularity claims inside the provider-owned arena.
+    constexpr size_t kVmmGranularity = 2 * 1024 * 1024;
+    uintptr_t first = 0;
+    uintptr_t second = 0;
+    require(lupine_va_claim(&pair.server, kVmmGranularity, kVmmGranularity,
+                            &first) &&
+                first == pair.server.va_base,
+            "first claim in provider arena did not land at va_base");
+    require(lupine_va_claim(&pair.server, kVmmGranularity, kVmmGranularity,
+                            &second) &&
+                second == first + kVmmGranularity,
+            "second claim in provider arena did not advance by granularity");
+    require(!lupine_va_claim(&pair.server, arena, kVmmGranularity, &second),
+            "oversized claim in provider arena was accepted");
+
+    // Clear the synthetic client-side fields so pair teardown does not unmap
+    // unreserved addresses; leave pair.server intact to verify rpc_conn_destroy
+    // releases through the provider.
+    pair.client.va_base = 0;
+    pair.client.va_size = 0;
+    pair.client.va_next = 0;
+  }
+
+  require(provider_releases.size() == 1 &&
+              provider_releases[0].first ==
+                  kMockWinVaBase + kMockWinArenaSize &&
+              provider_releases[0].second == kMockWinArenaSize,
+          "connection destroy did not release the provider arena exactly once");
+  provider_allow_reserve = false;
 }
 
 void test_fragmented_cursors() {
@@ -3133,7 +3620,8 @@ int main() {
   RUN_CASE(test_writer_poll_decays_and_recovers());
   RUN_CASE(test_writer_poll_ceiling());
   const rpc_lifecycle_hooks hooks = {nullptr, nullptr,
-                                     test_response_completed_hook};
+                                     test_response_completed_hook, nullptr,
+                                     test_host_allocation_alias_hook};
   require(rpc_set_lifecycle_hooks(&hooks) == 0,
           "failed to install RPC test lifecycle hooks");
   RUN_CASE(test_server_rejects_unsupported_request_encoding());
@@ -3201,6 +3689,12 @@ int main() {
   RUN_CASE(test_va_window_and_aliases_are_disjoint());
   RUN_CASE(test_va_claim_bumps_within_arena());
   RUN_CASE(test_va_claim_is_disjoint_under_contention());
+  RUN_CASE(test_va_free_list_reuse_and_coalescing());
+  RUN_CASE(test_vmm_failed_free_preserves_metadata());
+  RUN_CASE(test_vmm_context_teardown_order());
+#if !defined(_WIN32) && !defined(__APPLE__)
+  RUN_CASE(test_out_of_arena_host_alias_read());
+#endif
   RUN_CASE(test_fragmented_cursors());
   RUN_CASE(test_fragmented_frames_direct());
   RUN_CASE(test_partial_read_stages_only_overflow());
@@ -3230,6 +3724,8 @@ int main() {
   RUN_CASE(test_read_larger_than_int_max());
 #endif
   RUN_CASE(test_reset_wakes_flow_controlled_writer());
+  RUN_CASE(test_va_provider_supplies_window());
+  RUN_CASE(test_va_provider_negotiation_collision_claim_and_release());
   std::cout << "h2_test: PASS" << std::endl;
   return 0;
 }

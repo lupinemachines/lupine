@@ -24,6 +24,8 @@
 
 namespace {
 
+std::atomic<const rpc_va_provider *> lupine_va_provider{nullptr};
+
 #if !defined(_WIN32) && !defined(__APPLE__)
 void *lupine_va_reserve_exact(uintptr_t base, size_t size) {
   int flags = MAP_PRIVATE | MAP_ANONYMOUS;
@@ -50,6 +52,18 @@ void lupine_va_release(conn_t *conn) {
   if (conn == nullptr || conn->va_size == 0) {
     return;
   }
+  if (conn->va_provider_owned) {
+    const rpc_va_provider *provider =
+        lupine_va_provider.load(std::memory_order_acquire);
+    if (provider != nullptr && provider->release != nullptr) {
+      provider->release(conn);
+    }
+    conn->va_provider_owned = false;
+    conn->va_base = 0;
+    conn->va_size = 0;
+    conn->va_next = 0;
+    return;
+  }
 #if !defined(_WIN32) && !defined(__APPLE__)
   munmap(reinterpret_cast<void *>(conn->va_base + conn->w_offset),
          conn->va_size);
@@ -60,9 +74,33 @@ void lupine_va_release(conn_t *conn) {
   conn->va_next = 0;
 }
 
+int rpc_set_va_provider(const rpc_va_provider *provider) {
+  if (provider == nullptr) {
+    return -1;
+  }
+  const rpc_va_provider *expected = nullptr;
+  return lupine_va_provider.compare_exchange_strong(expected, provider,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)
+             ? 0
+             : -1;
+}
+
 lupine_va_window lupine_va_local_window(void) {
+  // An installed provider is authoritative, including when it states no window:
+  // falling back to the built-in range would advertise arenas the backend that
+  // owns reservations cannot actually hand out.
+  const rpc_va_provider *provider =
+      lupine_va_provider.load(std::memory_order_acquire);
+  if (provider != nullptr) {
+    lupine_va_window stated = {};
+    if (provider->window != nullptr && provider->window(&stated)) {
+      return stated;
+    }
+    return {};
+  }
 #if defined(_WIN32) || defined(__APPLE__)
-  // No arena can be hosted here, so state none and let the peer fall back.
+  // Nothing here can host an arena without a backend provider, so state none.
   return {};
 #else
   return {LUPINE_VA_FIRST_BASE, LUPINE_VA_ARENA_SIZE * LUPINE_VA_ARENA_COUNT};
@@ -126,8 +164,21 @@ bool lupine_va_claim(conn_t *conn, size_t size, size_t alignment,
 }
 
 int lupine_va_reserve_server(conn_t *conn, uintptr_t base, size_t size) {
-  if (conn == nullptr || conn->va_size != 0) {
+  if (conn == nullptr || conn->va_size != 0 || size == 0) {
     return -1;
+  }
+  const rpc_va_provider *provider =
+      lupine_va_provider.load(std::memory_order_acquire);
+  if (provider != nullptr) {
+    if (provider->reserve == nullptr ||
+        provider->reserve(conn, base, size) < 0) {
+      return -1;
+    }
+    conn->va_base = base;
+    conn->va_size = size;
+    conn->va_next = base;
+    conn->va_provider_owned = true;
+    return 0;
   }
 #if defined(_WIN32) || defined(__APPLE__)
   return -1;
@@ -426,12 +477,14 @@ using rpc_connection_closed_hook = void (*)(conn_t *);
 using rpc_thread_lane_destroyed_hook = void (*)(uint64_t);
 using rpc_response_completed_hook = void (*)(conn_t *, int32_t);
 using rpc_host_range_is_protected_hook = bool (*)(uintptr_t, size_t);
+using rpc_host_allocation_alias_hook = void *(*)(uintptr_t, size_t);
 
 std::atomic<rpc_connection_closed_hook> connection_closed_hook{nullptr};
 std::atomic<rpc_thread_lane_destroyed_hook> thread_lane_destroyed_hook{nullptr};
 std::atomic<rpc_response_completed_hook> response_completed_hook{nullptr};
 std::atomic<rpc_host_range_is_protected_hook> host_range_is_protected_hook{
     nullptr};
+std::atomic<rpc_host_allocation_alias_hook> host_allocation_alias_hook{nullptr};
 std::atomic_flag lifecycle_hooks_set = ATOMIC_FLAG_INIT;
 
 } // namespace
@@ -449,6 +502,8 @@ int rpc_set_lifecycle_hooks(const rpc_lifecycle_hooks *hooks) {
                                 std::memory_order_release);
   host_range_is_protected_hook.store(hooks->host_range_is_protected,
                                      std::memory_order_release);
+  host_allocation_alias_hook.store(hooks->host_allocation_alias,
+                                   std::memory_order_release);
   return 0;
 }
 
@@ -745,6 +800,13 @@ void *rpc_host_allocation_alias(conn_t *conn, void *data, size_t size) {
         address - read_base <= LUPINE_HOST_ALLOCATION_WINDOW_SIZE - size) {
       uintptr_t server_address = address - LUPINE_HOST_ALLOCATION_R_OFFSET;
       return reinterpret_cast<void *>(server_address + conn->w_offset);
+    }
+  }
+  if (conn->va_size != 0) {
+    auto alias_hook =
+        host_allocation_alias_hook.load(std::memory_order_acquire);
+    if (alias_hook != nullptr) {
+      return alias_hook(address, size);
     }
   }
   return nullptr;
